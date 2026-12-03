@@ -12,8 +12,9 @@
 #include <wasm_simd128.h>
 #elif defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__SSE2__)
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#define HVC_OPENJPEG_SSE2 1
 #endif
 
 static uint32_t ceil_div_pow2(uint32_t value, uint32_t power) {
@@ -267,7 +268,7 @@ static void pack_rgb(const opj_image_comp_t *const comps[3], size_t start, size_
                 wasm_v128_store(dst + 48, wasm_i16x8_shuffle(rg1, ba1, 4,12, 5,13, 6,14, 7,15));
             }
         }
-#elif defined(__SSE2__)
+#elif defined(HVC_OPENJPEG_SSE2)
         if (stride == 4) {
             __m128i vb0 = _mm_set1_epi32(b0), vb1 = _mm_set1_epi32(b1), vb2 = _mm_set1_epi32(b2);
             __m128i va = _mm_set1_epi8((char)-1);

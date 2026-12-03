@@ -41,18 +41,8 @@
 #define OPJ_SKIP_POISON
 #include "opj_includes.h"
 #include "t1_cache.h"
+#include "simd_128.h"
 
-#ifdef __wasm_simd128__
-#include <wasm_simd128.h>
-#elif defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-#ifdef __SSE__
-#include <xmmintrin.h>
-#endif
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
 #if (defined(__AVX2__) || defined(__AVX512F__))
 #include <immintrin.h>
 #endif
@@ -1877,52 +1867,18 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
         } else {        /* if (tccp->qmfbid == 0) */
             const float stepsize = 0.5f * band->stepsize;
             i = 0;
-#if defined(__SSE2__)
+#ifdef OPJ_SIMD_128
             {
-                const __m128 xmm_stepsize = _mm_set1_ps(stepsize);
+                const opj_simd_f32x4_t vstep = opj_simd_f32_splat(stepsize);
                 for (; i < (cblk_size & ~15U); i += 16) {
-                    __m128 xmm0_data = _mm_cvtepi32_ps(_mm_load_si128((__m128i * const)(
-                                                           datap + 0)));
-                    __m128 xmm1_data = _mm_cvtepi32_ps(_mm_load_si128((__m128i * const)(
-                                                           datap + 4)));
-                    __m128 xmm2_data = _mm_cvtepi32_ps(_mm_load_si128((__m128i * const)(
-                                                           datap + 8)));
-                    __m128 xmm3_data = _mm_cvtepi32_ps(_mm_load_si128((__m128i * const)(
-                                                           datap + 12)));
-                    _mm_store_ps((float*)(datap +  0), _mm_mul_ps(xmm0_data, xmm_stepsize));
-                    _mm_store_ps((float*)(datap +  4), _mm_mul_ps(xmm1_data, xmm_stepsize));
-                    _mm_store_ps((float*)(datap +  8), _mm_mul_ps(xmm2_data, xmm_stepsize));
-                    _mm_store_ps((float*)(datap + 12), _mm_mul_ps(xmm3_data, xmm_stepsize));
-                    datap += 16;
-                }
-            }
-#elif defined(__aarch64__)
-            {
-                const float32x4_t vstep = vdupq_n_f32(stepsize);
-                for (; i < (cblk_size & ~15U); i += 16) {
-                    float32x4_t d0 = vcvtq_f32_s32(vld1q_s32(datap + 0));
-                    float32x4_t d1 = vcvtq_f32_s32(vld1q_s32(datap + 4));
-                    float32x4_t d2 = vcvtq_f32_s32(vld1q_s32(datap + 8));
-                    float32x4_t d3 = vcvtq_f32_s32(vld1q_s32(datap + 12));
-                    vst1q_f32((float*)(datap + 0), vmulq_f32(d0, vstep));
-                    vst1q_f32((float*)(datap + 4), vmulq_f32(d1, vstep));
-                    vst1q_f32((float*)(datap + 8), vmulq_f32(d2, vstep));
-                    vst1q_f32((float*)(datap + 12), vmulq_f32(d3, vstep));
-                    datap += 16;
-                }
-            }
-#elif defined(__wasm_simd128__)
-            {
-                const v128_t vstep = wasm_f32x4_splat(stepsize);
-                for (; i < (cblk_size & ~15U); i += 16) {
-                    v128_t d0 = wasm_f32x4_convert_i32x4(wasm_v128_load(datap + 0));
-                    v128_t d1 = wasm_f32x4_convert_i32x4(wasm_v128_load(datap + 4));
-                    v128_t d2 = wasm_f32x4_convert_i32x4(wasm_v128_load(datap + 8));
-                    v128_t d3 = wasm_f32x4_convert_i32x4(wasm_v128_load(datap + 12));
-                    wasm_v128_store(datap + 0, wasm_f32x4_mul(d0, vstep));
-                    wasm_v128_store(datap + 4, wasm_f32x4_mul(d1, vstep));
-                    wasm_v128_store(datap + 8, wasm_f32x4_mul(d2, vstep));
-                    wasm_v128_store(datap + 12, wasm_f32x4_mul(d3, vstep));
+                    opj_simd_f32x4_t d0 = opj_simd_i32_to_f32(opj_simd_i32_load(datap + 0));
+                    opj_simd_f32x4_t d1 = opj_simd_i32_to_f32(opj_simd_i32_load(datap + 4));
+                    opj_simd_f32x4_t d2 = opj_simd_i32_to_f32(opj_simd_i32_load(datap + 8));
+                    opj_simd_f32x4_t d3 = opj_simd_i32_to_f32(opj_simd_i32_load(datap + 12));
+                    opj_simd_f32_store(datap + 0, opj_simd_f32_mul(d0, vstep));
+                    opj_simd_f32_store(datap + 4, opj_simd_f32_mul(d1, vstep));
+                    opj_simd_f32_store(datap + 8, opj_simd_f32_mul(d2, vstep));
+                    opj_simd_f32_store(datap + 12, opj_simd_f32_mul(d3, vstep));
                     datap += 16;
                 }
             }

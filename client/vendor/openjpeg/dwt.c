@@ -42,6 +42,7 @@
 
 #define OPJ_SKIP_POISON
 #include "opj_includes.h"
+#include "simd_128.h"
 
 #ifdef __wasm_simd128__
 #include "wasm-dwt-simd.h"
@@ -74,6 +75,10 @@
 #ifdef __SSE2__
 #define OPJ_DWT_SIMD_I32
 #endif
+#endif
+
+#if defined(OPJ_DWT_SIMD_I32) && !defined(OPJ_SIMD_128)
+#error "OPJ_DWT_SIMD_I32 requires OPJ_SIMD_128 from simd_128.h"
 #endif
 
 #if defined(__GNUC__)
@@ -164,14 +169,22 @@ typedef struct {
     OPJ_SIZE_T stride;
     OPJ_INT32 lo, hi, add;
     OPJ_UINT32 shr;
-} opj_dwt53_gray8_t;
+} opj_dwt_gray8_t;
+
+static INLINE int opj_dwt_num_threads(opj_thread_pool_t *tp)
+{
+    /* The waiting caller runs a job too when a core is free for it. */
+    const int num_workers = opj_thread_pool_get_thread_count(tp);
+    return num_workers > 1 && opj_get_num_cpus() > num_workers ?
+           num_workers + 1 : num_workers;
+}
 
 /**
 Inverse wavelet transform in 2-D.
 */
 static OPJ_BOOL opj_dwt_decode_tile(opj_thread_pool_t* tp,
                                     opj_tcd_tilecomp_t* tilec, OPJ_UINT32 i,
-                                    const opj_dwt53_gray8_t* gray8_out,
+                                    const opj_dwt_gray8_t* gray8_out,
                                     OPJ_BOOL* gray8_done);
 
 static OPJ_BOOL opj_dwt_decode_partial_tile(
@@ -600,21 +613,18 @@ static void opj_idwt53_h_cas0_to(OPJ_INT32* OPJ_RESTRICT out,
                                  _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(hf0, hf1), two), 2));
 #if defined(__aarch64__)
             const __m128i even_m1 = vextq_s32(prev_v, even, 3);
-            const __m128i odd = _mm_add_epi32(hf0,
-                                _mm_srai_epi32(_mm_add_epi32(even_m1, even), 1));
-            int32x4x2_t pair = {{ even_m1, odd }};
-            vst2q_s32(out_ptr, pair);
 #elif defined(__wasm_simd128__)
             const __m128i even_m1 = wasm_i32x4_shuffle(prev_v, even, 3, 4, 5, 6);
-            const __m128i odd = _mm_add_epi32(hf0,
-                                _mm_srai_epi32(_mm_add_epi32(even_m1, even), 1));
-            _mm_storeu_si128((__m128i*)(out_ptr + 0), _mm_unpacklo_epi32(even_m1, odd));
-            _mm_storeu_si128((__m128i*)(out_ptr + 4), _mm_unpackhi_epi32(even_m1, odd));
 #else
             const __m128i even_m1 = _mm_or_si128(_mm_slli_si128(even, 4),
                                                  _mm_srli_si128(prev_v, 12));
+#endif
             const __m128i odd = _mm_add_epi32(hf0,
                                 _mm_srai_epi32(_mm_add_epi32(even_m1, even), 1));
+#if defined(__aarch64__)
+            int32x4x2_t pair = {{ even_m1, odd }};
+            vst2q_s32(out_ptr, pair);
+#else
             _mm_storeu_si128((__m128i*)(out_ptr + 0), _mm_unpacklo_epi32(even_m1, odd));
             _mm_storeu_si128((__m128i*)(out_ptr + 4), _mm_unpackhi_epi32(even_m1, odd));
 #endif
@@ -872,118 +882,12 @@ void opj_idwt53_v_final_memcpy(OPJ_INT32* tiledp_col,
     }
 }
 
-/** Vertical inverse 5x3 wavelet transform for 8 columns in SSE2, or
- * 16 in AVX2, when top-most pixel is on even coordinate */
-static void opj_idwt53_v_cas0_mcols_SSE2_OR_AVX2(
-    OPJ_INT32* tmp,
-    const OPJ_INT32 sn,
-    const OPJ_INT32 len,
-    OPJ_INT32* tiledp_col,
-    const OPJ_SIZE_T stride)
-{
-    const OPJ_INT32* in_even = &tiledp_col[0];
-    const OPJ_INT32* in_odd = &tiledp_col[(OPJ_SIZE_T)sn * stride];
-
-    OPJ_INT32 i;
-    OPJ_SIZE_T j;
-    VREG d1c_0, d1n_0, s1n_0, s0c_0, s0n_0;
-    VREG d1c_1, d1n_1, s1n_1, s0c_1, s0n_1;
-    const VREG one = LOAD_CST(1);
-    const VREG two = LOAD_CST(2);
-
-    assert(len > 1);
-#if defined(__AVX512F__)
-    assert(PARALLEL_COLS_53 == 32);
-    assert(VREG_INT_COUNT == 16);
-#elif defined(__AVX2__)
-    assert(PARALLEL_COLS_53 == 16);
-    assert(VREG_INT_COUNT == 8);
-#else
-    assert(PARALLEL_COLS_53 == 8);
-    assert(VREG_INT_COUNT == 4);
-#endif
-
-//For AVX512 code aligned load/store is set to it's unaligned equivalents
-#if !defined(__AVX512F__)
-    /* Note: loads of input even/odd values must be done in a unaligned */
-    /* fashion. But stores in tmp can be done with aligned store, since */
-    /* the temporary buffer is properly aligned */
-    assert((OPJ_SIZE_T)tmp % (sizeof(OPJ_INT32) * VREG_INT_COUNT) == 0);
-#endif
-
-    s1n_0 = LOADU(in_even + 0);
-    s1n_1 = LOADU(in_even + VREG_INT_COUNT);
-    d1n_0 = LOADU(in_odd);
-    d1n_1 = LOADU(in_odd + VREG_INT_COUNT);
-
-    /* s0n = s1n - ((d1n + 1) >> 1) without 2*d1n+2 overflow. */
-    s0n_0 = SUB(s1n_0, HALF_ROUND_UP(d1n_0, one));
-    s0n_1 = SUB(s1n_1, HALF_ROUND_UP(d1n_1, one));
-
-    for (i = 0, j = 1; i < (len - 3); i += 2, j++) {
-        d1c_0 = d1n_0;
-        s0c_0 = s0n_0;
-        d1c_1 = d1n_1;
-        s0c_1 = s0n_1;
-
-        s1n_0 = LOADU(in_even + j * stride);
-        s1n_1 = LOADU(in_even + j * stride + VREG_INT_COUNT);
-        d1n_0 = LOADU(in_odd + j * stride);
-        d1n_1 = LOADU(in_odd + j * stride + VREG_INT_COUNT);
-
-        /*s0n = s1n - ((d1c + d1n + 2) >> 2);*/
-        s0n_0 = SUB(s1n_0, SAR(ADD3(d1c_0, d1n_0, two), 2));
-        s0n_1 = SUB(s1n_1, SAR(ADD3(d1c_1, d1n_1, two), 2));
-
-        STORE(tmp + PARALLEL_COLS_53 * (i + 0), s0c_0);
-        STORE(tmp + PARALLEL_COLS_53 * (i + 0) + VREG_INT_COUNT, s0c_1);
-
-        /* d1c + ((s0c + s0n) >> 1) */
-        STORE(tmp + PARALLEL_COLS_53 * (i + 1) + 0,
-              ADD(d1c_0, SAR(ADD(s0c_0, s0n_0), 1)));
-        STORE(tmp + PARALLEL_COLS_53 * (i + 1) + VREG_INT_COUNT,
-              ADD(d1c_1, SAR(ADD(s0c_1, s0n_1), 1)));
-    }
-
-    STORE(tmp + PARALLEL_COLS_53 * (i + 0) + 0, s0n_0);
-    STORE(tmp + PARALLEL_COLS_53 * (i + 0) + VREG_INT_COUNT, s0n_1);
-
-    if (len & 1) {
-        VREG tmp_len_minus_1;
-        s1n_0 = LOADU(in_even + (OPJ_SIZE_T)((len - 1) / 2) * stride);
-        /* tmp_len_minus_1 = s1n - ((d1n + 1) >> 1); */
-        tmp_len_minus_1 = SUB(s1n_0, HALF_ROUND_UP(d1n_0, one));
-        STORE(tmp + PARALLEL_COLS_53 * (len - 1), tmp_len_minus_1);
-        /* d1n + ((s0n + tmp_len_minus_1) >> 1) */
-        STORE(tmp + PARALLEL_COLS_53 * (len - 2),
-              ADD(d1n_0, SAR(ADD(s0n_0, tmp_len_minus_1), 1)));
-
-        s1n_1 = LOADU(in_even + (OPJ_SIZE_T)((len - 1) / 2) * stride + VREG_INT_COUNT);
-        /* tmp_len_minus_1 = s1n - ((d1n + 1) >> 1); */
-        tmp_len_minus_1 = SUB(s1n_1, HALF_ROUND_UP(d1n_1, one));
-        STORE(tmp + PARALLEL_COLS_53 * (len - 1) + VREG_INT_COUNT,
-              tmp_len_minus_1);
-        /* d1n + ((s0n + tmp_len_minus_1) >> 1) */
-        STORE(tmp + PARALLEL_COLS_53 * (len - 2) + VREG_INT_COUNT,
-              ADD(d1n_1, SAR(ADD(s0n_1, tmp_len_minus_1), 1)));
-
-
-    } else {
-        STORE(tmp + PARALLEL_COLS_53 * (len - 1) + 0,
-              ADD(d1n_0, s0n_0));
-        STORE(tmp + PARALLEL_COLS_53 * (len - 1) + VREG_INT_COUNT,
-              ADD(d1n_1, s0n_1));
-    }
-
-    opj_idwt53_v_final_memcpy(tiledp_col, tmp, len, stride);
-}
-
 #define HVC_53_V_MAX_COLS 64U
 
 /** Wide-strip vertical inverse 5x3 wavelet transform for `cols` columns
  * (multiple of PARALLEL_COLS_53, <= HVC_53_V_MAX_COLS) to avoid TLB and
  * cache-line thrashing on wide power-of-two strides. */
-static void opj_idwt53_v_cas0_wide(
+static INLINE void opj_idwt53_v_cas0_wide(
     OPJ_INT32* OPJ_RESTRICT tmp,
     const OPJ_INT32 sn,
     const OPJ_INT32 len,
@@ -1342,17 +1246,16 @@ static void opj_idwt53_v(const opj_dwt_t *dwt,
         /* If len == 1, unmodified value */
 
 #if (defined(OPJ_DWT_SIMD_I32) || defined(__AVX2__) || defined(__AVX512F__))
+        if (len > 1 && nb_cols == PARALLEL_COLS_53) {
+            opj_idwt53_v_cas0_wide(dwt->mem, sn, len, tiledp_col, stride,
+                                   PARALLEL_COLS_53);
+            return;
+        }
         if (len > 1 && nb_cols > PARALLEL_COLS_53 &&
                 (OPJ_UINT32)nb_cols <= HVC_53_V_MAX_COLS &&
                 ((OPJ_UINT32)nb_cols % PARALLEL_COLS_53) == 0U) {
             opj_idwt53_v_cas0_wide(dwt->mem, sn, len, tiledp_col, stride,
                                    (OPJ_UINT32)nb_cols);
-            return;
-        }
-        if (len > 1 && nb_cols == PARALLEL_COLS_53) {
-            /* Same as below general case, except that thanks to SSE2/AVX2 */
-            /* we can efficiently process 8/16 columns in parallel */
-            opj_idwt53_v_cas0_mcols_SSE2_OR_AVX2(dwt->mem, sn, len, tiledp_col, stride);
             return;
         }
 #endif
@@ -2361,6 +2264,39 @@ OPJ_BOOL opj_dwt_encode(opj_tcd_t *p_tcd,
                                     opj_dwt_encode_and_deinterleave_h_one_row);
 }
 
+static OPJ_BOOL opj_dwt_prepare_gray8(const opj_tcd_t *p_tcd,
+                                      const opj_tcd_tilecomp_t *tilec,
+                                      OPJ_UINT32 numres,
+                                      opj_dwt_gray8_t *g8)
+{
+    const OPJ_UINT32 compno = (OPJ_UINT32)(tilec - p_tcd->tcd_image->tiles->comps);
+    if (p_tcd->gray8 != NULL && compno == p_tcd->gray8_compno &&
+            p_tcd->tcp->mct == 0 && numres >= 2U) {
+        const opj_image_comp_t *img_comp = &p_tcd->image->comps[compno];
+        const opj_tccp_t *tccp = &p_tcd->tcp->tccps[compno];
+        OPJ_INT32 shift = tccp->m_dc_level_shift;
+        if (img_comp->prec >= 8U && img_comp->prec <= 16U &&
+                shift >= 0 && shift <= 65536) {
+            OPJ_INT32 minv, maxv;
+            g8->out = p_tcd->gray8;
+            g8->stride = 0;
+            if (img_comp->sgnd) {
+                minv = -(1 << (img_comp->prec - 1U));
+                maxv = (1 << (img_comp->prec - 1U)) - 1;
+            } else {
+                minv = 0;
+                maxv = (OPJ_INT32)((1U << img_comp->prec) - 1U);
+            }
+            g8->lo = minv - shift;
+            g8->hi = maxv - shift;
+            g8->add = shift - minv;
+            g8->shr = img_comp->prec - 8U;
+            return OPJ_TRUE;
+        }
+    }
+    return OPJ_FALSE;
+}
+
 /* <summary>                            */
 /* Inverse 5-3 wavelet transform in 2-D. */
 /* </summary>                           */
@@ -2368,33 +2304,9 @@ OPJ_BOOL opj_dwt_decode(opj_tcd_t *p_tcd, opj_tcd_tilecomp_t* tilec,
                         OPJ_UINT32 numres)
 {
     if (p_tcd->whole_tile_decoding) {
-        opj_dwt53_gray8_t g8;
-        const opj_dwt53_gray8_t *gray8_out = NULL;
-        const OPJ_UINT32 compno = (OPJ_UINT32)(tilec - p_tcd->tcd_image->tiles->comps);
-        if (p_tcd->gray8 != NULL && compno == p_tcd->gray8_compno &&
-                p_tcd->tcp->mct == 0 && numres >= 2U) {
-            const opj_image_comp_t *img_comp = &p_tcd->image->comps[compno];
-            const opj_tccp_t *tccp = &p_tcd->tcp->tccps[compno];
-            OPJ_INT32 shift = tccp->m_dc_level_shift;
-            if (img_comp->prec >= 8U && img_comp->prec <= 16U &&
-                    shift >= 0 && shift <= 65536) {
-                OPJ_INT32 minv, maxv;
-                g8.out = p_tcd->gray8;
-                g8.stride = 0;
-                if (img_comp->sgnd) {
-                    minv = -(1 << (img_comp->prec - 1U));
-                    maxv = (1 << (img_comp->prec - 1U)) - 1;
-                } else {
-                    minv = 0;
-                    maxv = (OPJ_INT32)((1U << img_comp->prec) - 1U);
-                }
-                g8.lo = minv - shift;
-                g8.hi = maxv - shift;
-                g8.add = shift - minv;
-                g8.shr = img_comp->prec - 8U;
-                gray8_out = &g8;
-            }
-        }
+        opj_dwt_gray8_t g8;
+        const opj_dwt_gray8_t *gray8_out =
+            opj_dwt_prepare_gray8(p_tcd, tilec, numres, &g8) ? &g8 : NULL;
         return opj_dwt_decode_tile(p_tcd->thread_pool, tilec, numres,
                                    gray8_out, &p_tcd->gray8_done);
     } else {
@@ -2492,19 +2404,8 @@ static OPJ_UINT32 opj_dwt_max_resolution(opj_tcd_resolution_t* OPJ_RESTRICT r,
 #define HVC_DWT53_MIN_JOB_AREA 65536U
 
 #if !defined(STANDARD_SLOW_VERSION)
-#if defined(__SSE2__) && !defined(__aarch64__) && !defined(__wasm_simd128__)
-static INLINE __m128i opj_dwt53_sse2_clamp_i32(__m128i x, __m128i lo, __m128i hi)
-{
-    __m128i m_lo = _mm_cmpgt_epi32(x, lo);
-    __m128i m_hi;
-    x = _mm_or_si128(_mm_and_si128(m_lo, x), _mm_andnot_si128(m_lo, lo));
-    m_hi = _mm_cmpgt_epi32(hi, x);
-    return _mm_or_si128(_mm_and_si128(m_hi, x), _mm_andnot_si128(m_hi, hi));
-}
-#endif
-
 static INLINE OPJ_BYTE opj_dwt53_pack_gray8_scalar(OPJ_INT32 val,
-        const opj_dwt53_gray8_t *g)
+        const opj_dwt_gray8_t *g)
 {
     if (val < g->lo) {
         val = g->lo;
@@ -2517,62 +2418,10 @@ static INLINE OPJ_BYTE opj_dwt53_pack_gray8_scalar(OPJ_INT32 val,
 static void opj_dwt53_pack_gray8_row(const OPJ_INT32* OPJ_RESTRICT src,
                                      OPJ_BYTE* OPJ_RESTRICT out,
                                      OPJ_UINT32 n,
-                                     const opj_dwt53_gray8_t *g)
+                                     const opj_dwt_gray8_t *g)
 {
-    OPJ_UINT32 i = 0;
-#if defined(__wasm_simd128__)
-    const v128_t lo = wasm_i32x4_splat(g->lo);
-    const v128_t hi = wasm_i32x4_splat(g->hi);
-    const v128_t add = wasm_i32x4_splat(g->add);
-    const OPJ_UINT32 shr = g->shr;
-    for (; i + 16U <= n; i += 16U) {
-        v128_t v[4];
-        OPJ_UINT32 k;
-        for (k = 0; k < 4U; ++k) {
-            v128_t x = wasm_v128_load(src + i + 4U * k);
-            x = wasm_i32x4_min(wasm_i32x4_max(x, lo), hi);
-            v[k] = wasm_i32x4_shr(wasm_i32x4_add(x, add), shr);
-        }
-        wasm_v128_store(out + i,
-                        wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(v[0], v[1]),
-                                                wasm_i16x8_narrow_i32x4(v[2], v[3])));
-    }
-#elif defined(__aarch64__)
-    const int32x4_t lo = vdupq_n_s32(g->lo);
-    const int32x4_t hi = vdupq_n_s32(g->hi);
-    const int32x4_t add = vdupq_n_s32(g->add);
-    const int32x4_t shift = vdupq_n_s32(-(OPJ_INT32)g->shr);
-    for (; i + 16U <= n; i += 16U) {
-        int32x4_t v[4];
-        OPJ_UINT32 k;
-        for (k = 0; k < 4U; ++k) {
-            int32x4_t x = vld1q_s32(src + i + 4U * k);
-            x = vminq_s32(vmaxq_s32(x, lo), hi);
-            v[k] = vshlq_s32(vaddq_s32(x, add), shift);
-        }
-        vst1q_u8(out + i, vcombine_u8(
-                     vqmovun_s16(vcombine_s16(vmovn_s32(v[0]), vmovn_s32(v[1]))),
-                     vqmovun_s16(vcombine_s16(vmovn_s32(v[2]), vmovn_s32(v[3])))));
-    }
-#elif defined(__SSE2__)
-    const __m128i lo = _mm_set1_epi32(g->lo);
-    const __m128i hi = _mm_set1_epi32(g->hi);
-    const __m128i add = _mm_set1_epi32(g->add);
-    const __m128i shift = _mm_cvtsi32_si128((int)g->shr);
-    for (; i + 16U <= n; i += 16U) {
-        __m128i v[4];
-        OPJ_UINT32 k;
-        for (k = 0; k < 4U; ++k) {
-            __m128i x = _mm_loadu_si128((const __m128i*)(src + i + 4U * k));
-            x = opj_dwt53_sse2_clamp_i32(x, lo, hi);
-            v[k] = _mm_sra_epi32(_mm_add_epi32(x, add), shift);
-        }
-        _mm_storeu_si128((__m128i*)(out + i),
-                         _mm_packus_epi16(_mm_packs_epi32(v[0], v[1]),
-                                          _mm_packs_epi32(v[2], v[3])));
-    }
-#endif
-    for (; i < n; ++i) {
+    OPJ_UINT32 i;
+    for (i = 0; i < n; ++i) {
         out[i] = opj_dwt53_pack_gray8_scalar(src[i], g);
     }
 }
@@ -2586,100 +2435,34 @@ static void opj_dwt53_v_emit_gray8_pair(OPJ_INT32* OPJ_RESTRICT s0_prev,
                                         OPJ_BYTE* OPJ_RESTRICT out_even,
                                         OPJ_BYTE* OPJ_RESTRICT out_odd,
                                         OPJ_UINT32 rw,
-                                        const opj_dwt53_gray8_t *g)
+                                        const opj_dwt_gray8_t *g)
 {
     OPJ_UINT32 i = 0;
-#if defined(__wasm_simd128__)
-    const v128_t two = wasm_i32x4_splat(2);
-    const v128_t lo = wasm_i32x4_splat(g->lo);
-    const v128_t hi = wasm_i32x4_splat(g->hi);
-    const v128_t add = wasm_i32x4_splat(g->add);
-    const OPJ_UINT32 shr = g->shr;
+#ifdef OPJ_SIMD_128
+    const opj_simd_i32x4_t two = opj_simd_i32_splat(2);
+    const opj_simd_i32x4_t lo = opj_simd_i32_splat(g->lo);
+    const opj_simd_i32x4_t hi = opj_simd_i32_splat(g->hi);
+    const opj_simd_i32x4_t add = opj_simd_i32_splat(g->add);
+    const opj_simd_shr_t shr = opj_simd_shr_prep(g->shr);
     for (; i + 16U <= rw; i += 16U) {
-        v128_t ve[4], vo[4];
+        opj_simd_i32x4_t ve[4], vo[4];
         OPJ_UINT32 k;
         for (k = 0; k < 4U; ++k) {
             OPJ_UINT32 off = i + 4U * k;
-            v128_t s0c = wasm_v128_load(s0_prev + off);
-            v128_t d1c = wasm_v128_load(d_prev + off);
-            v128_t s1n = wasm_v128_load(e_cur + off);
-            v128_t d1n = wasm_v128_load(d_cur + off);
-            v128_t s0n = wasm_i32x4_sub(s1n,
-                         wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_add(d1c, d1n), two), 2));
-            v128_t odd = wasm_i32x4_add(d1c,
-                         wasm_i32x4_shr(wasm_i32x4_add(s0c, s0n), 1));
-            wasm_v128_store(s0_prev + off, s0n);
-            ve[k] = wasm_i32x4_shr(wasm_i32x4_add(
-                    wasm_i32x4_min(wasm_i32x4_max(s0c, lo), hi), add), shr);
-            vo[k] = wasm_i32x4_shr(wasm_i32x4_add(
-                    wasm_i32x4_min(wasm_i32x4_max(odd, lo), hi), add), shr);
+            opj_simd_i32x4_t s0c = opj_simd_i32_load(s0_prev + off);
+            opj_simd_i32x4_t d1c = opj_simd_i32_load(d_prev + off);
+            opj_simd_i32x4_t s1n = opj_simd_i32_load(e_cur + off);
+            opj_simd_i32x4_t d1n = opj_simd_i32_load(d_cur + off);
+            opj_simd_i32x4_t s0n = opj_simd_i32_sub(s1n,
+                                   opj_simd_i32_srai(opj_simd_i32_add(opj_simd_i32_add(d1c, d1n), two), 2));
+            opj_simd_i32x4_t odd = opj_simd_i32_add(d1c,
+                                   opj_simd_i32_srai(opj_simd_i32_add(s0c, s0n), 1));
+            opj_simd_i32_store(s0_prev + off, s0n);
+            ve[k] = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_i32_clamp(s0c, lo, hi), add), shr);
+            vo[k] = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_i32_clamp(odd, lo, hi), add), shr);
         }
-        wasm_v128_store(out_even + i,
-                        wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(ve[0], ve[1]),
-                                                wasm_i16x8_narrow_i32x4(ve[2], ve[3])));
-        wasm_v128_store(out_odd + i,
-                        wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(vo[0], vo[1]),
-                                                wasm_i16x8_narrow_i32x4(vo[2], vo[3])));
-    }
-#elif defined(__aarch64__)
-    const int32x4_t two = vdupq_n_s32(2);
-    const int32x4_t lo = vdupq_n_s32(g->lo);
-    const int32x4_t hi = vdupq_n_s32(g->hi);
-    const int32x4_t add = vdupq_n_s32(g->add);
-    const int32x4_t shift = vdupq_n_s32(-(OPJ_INT32)g->shr);
-    for (; i + 16U <= rw; i += 16U) {
-        int32x4_t ve[4], vo[4];
-        OPJ_UINT32 k;
-        for (k = 0; k < 4U; ++k) {
-            OPJ_UINT32 off = i + 4U * k;
-            int32x4_t s0c = vld1q_s32(s0_prev + off);
-            int32x4_t d1c = vld1q_s32(d_prev + off);
-            int32x4_t s1n = vld1q_s32(e_cur + off);
-            int32x4_t d1n = vld1q_s32(d_cur + off);
-            int32x4_t s0n = vsubq_s32(s1n,
-                            vshrq_n_s32(vaddq_s32(vaddq_s32(d1c, d1n), two), 2));
-            int32x4_t odd = vaddq_s32(d1c,
-                            vshrq_n_s32(vaddq_s32(s0c, s0n), 1));
-            vst1q_s32(s0_prev + off, s0n);
-            ve[k] = vshlq_s32(vaddq_s32(vminq_s32(vmaxq_s32(s0c, lo), hi), add), shift);
-            vo[k] = vshlq_s32(vaddq_s32(vminq_s32(vmaxq_s32(odd, lo), hi), add), shift);
-        }
-        vst1q_u8(out_even + i, vcombine_u8(
-                     vqmovun_s16(vcombine_s16(vmovn_s32(ve[0]), vmovn_s32(ve[1]))),
-                     vqmovun_s16(vcombine_s16(vmovn_s32(ve[2]), vmovn_s32(ve[3])))));
-        vst1q_u8(out_odd + i, vcombine_u8(
-                     vqmovun_s16(vcombine_s16(vmovn_s32(vo[0]), vmovn_s32(vo[1]))),
-                     vqmovun_s16(vcombine_s16(vmovn_s32(vo[2]), vmovn_s32(vo[3])))));
-    }
-#elif defined(__SSE2__)
-    const __m128i two = _mm_set1_epi32(2);
-    const __m128i lo = _mm_set1_epi32(g->lo);
-    const __m128i hi = _mm_set1_epi32(g->hi);
-    const __m128i add = _mm_set1_epi32(g->add);
-    const __m128i shift = _mm_cvtsi32_si128((int)g->shr);
-    for (; i + 16U <= rw; i += 16U) {
-        __m128i ve[4], vo[4];
-        OPJ_UINT32 k;
-        for (k = 0; k < 4U; ++k) {
-            OPJ_UINT32 off = i + 4U * k;
-            __m128i s0c = _mm_loadu_si128((const __m128i*)(s0_prev + off));
-            __m128i d1c = _mm_loadu_si128((const __m128i*)(d_prev + off));
-            __m128i s1n = _mm_loadu_si128((const __m128i*)(e_cur + off));
-            __m128i d1n = _mm_loadu_si128((const __m128i*)(d_cur + off));
-            __m128i s0n = _mm_sub_epi32(s1n,
-                          _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(d1c, d1n), two), 2));
-            __m128i odd = _mm_add_epi32(d1c,
-                          _mm_srai_epi32(_mm_add_epi32(s0c, s0n), 1));
-            _mm_storeu_si128((__m128i*)(s0_prev + off), s0n);
-            ve[k] = _mm_sra_epi32(_mm_add_epi32(opj_dwt53_sse2_clamp_i32(s0c, lo, hi), add), shift);
-            vo[k] = _mm_sra_epi32(_mm_add_epi32(opj_dwt53_sse2_clamp_i32(odd, lo, hi), add), shift);
-        }
-        _mm_storeu_si128((__m128i*)(out_even + i),
-                         _mm_packus_epi16(_mm_packs_epi32(ve[0], ve[1]),
-                                          _mm_packs_epi32(ve[2], ve[3])));
-        _mm_storeu_si128((__m128i*)(out_odd + i),
-                         _mm_packus_epi16(_mm_packs_epi32(vo[0], vo[1]),
-                                          _mm_packs_epi32(vo[2], vo[3])));
+        opj_simd_store_u8x16(out_even + i, ve[0], ve[1], ve[2], ve[3]);
+        opj_simd_store_u8x16(out_odd + i, vo[0], vo[1], vo[2], vo[3]);
     }
 #endif
     for (; i < rw; ++i) {
@@ -2695,6 +2478,15 @@ static void opj_dwt53_v_emit_gray8_pair(OPJ_INT32* OPJ_RESTRICT s0_prev,
     }
 }
 
+static INLINE void opj_dwt53_h_row(OPJ_INT32* OPJ_RESTRICT dst,
+                                   const OPJ_INT32* OPJ_RESTRICT a,
+                                   OPJ_UINT32 row, OPJ_SIZE_T ws,
+                                   OPJ_UINT32 h_sn, OPJ_UINT32 rw)
+{
+    const OPJ_INT32* src = a + (OPJ_SIZE_T)row * ws;
+    opj_idwt53_h_cas0_to(dst, src, src + h_sn, (OPJ_INT32)rw);
+}
+
 /* Fused 2D H+V final 5/3 inverse DWT -> gray8 for row-pair band [p0, p1)
  * (0 <= p0 < p1 <= v_dn, h.cas == 0, v.cas == 0, rw >= 2, rh >= 2).
  * Reads tilec->data read-only so bands run in parallel without races. */
@@ -2708,7 +2500,7 @@ static void opj_dwt53_decode_2d_gray8_band(const OPJ_INT32* OPJ_RESTRICT a,
                                            OPJ_UINT32 v_dn,
                                            OPJ_UINT32 p0,
                                            OPJ_UINT32 p1,
-                                           const opj_dwt53_gray8_t *g)
+                                           const opj_dwt_gray8_t *g)
 {
     OPJ_INT32* s0_prev = scratch;
     OPJ_INT32* e_buf   = scratch + (OPJ_SIZE_T)rw;
@@ -2718,10 +2510,8 @@ static void opj_dwt53_decode_2d_gray8_band(const OPJ_INT32* OPJ_RESTRICT a,
     OPJ_UINT32 p, i;
 
     /* Decode starting pair p0 and initialize s0_prev = s0[p0]. */
-    opj_idwt53_h_cas0_to(e_buf, a + (OPJ_SIZE_T)p0 * ws,
-                         a + (OPJ_SIZE_T)p0 * ws + h_sn, (OPJ_INT32)rw);
-    opj_idwt53_h_cas0_to(d_prev, a + (OPJ_SIZE_T)(v_sn + p0) * ws,
-                         a + (OPJ_SIZE_T)(v_sn + p0) * ws + h_sn, (OPJ_INT32)rw);
+    opj_dwt53_h_row(e_buf, a, p0, ws, h_sn, rw);
+    opj_dwt53_h_row(d_prev, a, v_sn + p0, ws, h_sn, rw);
     if (p0 == 0U) {
         for (i = 0; i < rw; ++i) {
             s0_prev[i] = opj_int_sub_no_overflow(e_buf[i],
@@ -2729,8 +2519,7 @@ static void opj_dwt53_decode_2d_gray8_band(const OPJ_INT32* OPJ_RESTRICT a,
         }
     } else {
         /* 1-row vertical halo from odd row p0 - 1. */
-        opj_idwt53_h_cas0_to(d_cur, a + (OPJ_SIZE_T)(v_sn + p0 - 1U) * ws,
-                             a + (OPJ_SIZE_T)(v_sn + p0 - 1U) * ws + h_sn, (OPJ_INT32)rw);
+        opj_dwt53_h_row(d_cur, a, v_sn + p0 - 1U, ws, h_sn, rw);
         for (i = 0; i < rw; ++i) {
             s0_prev[i] = opj_int_sub_no_overflow(e_buf[i],
                          opj_int_add_no_overflow(opj_int_add_no_overflow(d_cur[i], d_prev[i]), 2) >> 2);
@@ -2741,10 +2530,8 @@ static void opj_dwt53_decode_2d_gray8_band(const OPJ_INT32* OPJ_RESTRICT a,
         OPJ_INT32* tmp_d;
         OPJ_BYTE* out_even = g->out + (OPJ_SIZE_T)(2U * (p - 1U)) * g->stride;
         OPJ_BYTE* out_odd  = out_even + g->stride;
-        opj_idwt53_h_cas0_to(e_buf, a + (OPJ_SIZE_T)p * ws,
-                             a + (OPJ_SIZE_T)p * ws + h_sn, (OPJ_INT32)rw);
-        opj_idwt53_h_cas0_to(d_cur, a + (OPJ_SIZE_T)(v_sn + p) * ws,
-                             a + (OPJ_SIZE_T)(v_sn + p) * ws + h_sn, (OPJ_INT32)rw);
+        opj_dwt53_h_row(e_buf, a, p, ws, h_sn, rw);
+        opj_dwt53_h_row(d_cur, a, v_sn + p, ws, h_sn, rw);
         opj_dwt53_v_emit_gray8_pair(s0_prev, d_prev, e_buf, d_cur,
                                     out_even, out_odd, rw, g);
         tmp_d = d_prev;
@@ -2757,15 +2544,12 @@ static void opj_dwt53_decode_2d_gray8_band(const OPJ_INT32* OPJ_RESTRICT a,
         OPJ_BYTE* out_even = g->out + (OPJ_SIZE_T)(2U * (p1 - 1U)) * g->stride;
         OPJ_BYTE* out_odd  = out_even + g->stride;
         if (p1 < v_dn) {
-            opj_idwt53_h_cas0_to(e_buf, a + (OPJ_SIZE_T)p1 * ws,
-                                 a + (OPJ_SIZE_T)p1 * ws + h_sn, (OPJ_INT32)rw);
-            opj_idwt53_h_cas0_to(d_cur, a + (OPJ_SIZE_T)(v_sn + p1) * ws,
-                                 a + (OPJ_SIZE_T)(v_sn + p1) * ws + h_sn, (OPJ_INT32)rw);
+            opj_dwt53_h_row(e_buf, a, p1, ws, h_sn, rw);
+            opj_dwt53_h_row(d_cur, a, v_sn + p1, ws, h_sn, rw);
             opj_dwt53_v_emit_gray8_pair(s0_prev, d_prev, e_buf, d_cur,
                                         out_even, out_odd, rw, g);
         } else if (rh & 1U) {
-            opj_idwt53_h_cas0_to(e_buf, a + (OPJ_SIZE_T)v_dn * ws,
-                                 a + (OPJ_SIZE_T)v_dn * ws + h_sn, (OPJ_INT32)rw);
+            opj_dwt53_h_row(e_buf, a, v_dn, ws, h_sn, rw);
             for (i = 0; i < rw; ++i) {
                 OPJ_INT32 s0n = opj_int_sub_no_overflow(e_buf[i],
                                 (d_prev[i] >> 1) + (d_prev[i] & 1));
@@ -2790,7 +2574,7 @@ typedef struct {
     const OPJ_INT32 *a;
     OPJ_INT32 *scratch;
     OPJ_UINT32 w, rw, rh, h_sn, v_sn, v_dn, p0, p1;
-    opj_dwt53_gray8_t g;
+    opj_dwt_gray8_t g;
 } opj_dwt53_decode_2d_gray8_job_t;
 
 static void opj_dwt53_decode_2d_gray8_func(void* user_data, opj_tls_t* tls)
@@ -2876,7 +2660,7 @@ static void opj_dwt_decode_v_func(void* user_data, opj_tls_t* tls)
 /* </summary>                           */
 static OPJ_BOOL opj_dwt_decode_tile(opj_thread_pool_t* tp,
                                     opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres,
-                                    const opj_dwt53_gray8_t* gray8_out,
+                                    const opj_dwt_gray8_t* gray8_out,
                                     OPJ_BOOL* gray8_done)
 {
     opj_dwt_t h;
@@ -2892,9 +2676,7 @@ static OPJ_BOOL opj_dwt_decode_tile(opj_thread_pool_t* tp,
     OPJ_UINT32 w = (OPJ_UINT32)(tilec->resolutions[tilec->minimum_num_resolutions -
                                                                1].x1 -
                                 tilec->resolutions[tilec->minimum_num_resolutions - 1].x0);
-    const int num_workers = opj_thread_pool_get_thread_count(tp);
-    const int num_threads = num_workers > 1 && opj_get_num_cpus() > num_workers ?
-                            num_workers + 1 : num_workers;
+    const int num_threads = opj_dwt_num_threads(tp);
     OPJ_BOOL use_fused_gray8 = OPJ_FALSE;
     OPJ_UINT32 final_rw = 0U;
     OPJ_UINT32 max_h_dim = 0U, max_v_dim = 0U;
@@ -3015,53 +2797,49 @@ static OPJ_BOOL opj_dwt_decode_tile(opj_thread_pool_t* tp,
 
 #if !defined(STANDARD_SLOW_VERSION)
         if (numres == 1U && use_fused_gray8) {
-            opj_dwt53_gray8_t g8_level = *gray8_out;
+            opj_dwt_gray8_t g8_level = *gray8_out;
             const OPJ_UINT32 v_dn = (OPJ_UINT32)v.dn;
+            OPJ_UINT32 num_jobs = 1U;
             g8_level.stride = (OPJ_SIZE_T)rw;
-            if (num_slices <= 1U || v_dn < 8U ||
-                    (OPJ_SIZE_T)rw * (OPJ_SIZE_T)rh < HVC_DWT53_MIN_JOB_AREA) {
+            if (num_slices > 1U && v_dn >= 8U &&
+                    (OPJ_SIZE_T)rw * (OPJ_SIZE_T)rh >= HVC_DWT53_MIN_JOB_AREA) {
+                num_jobs = (OPJ_UINT32)num_slices;
+                if (num_jobs > v_dn / 4U) {
+                    num_jobs = v_dn / 4U;
+                }
+            }
+            if (num_jobs <= 1U) {
                 opj_dwt53_decode_2d_gray8_band(tiledp, mem_base, w, rw, rh,
                                                (OPJ_UINT32)h.sn, (OPJ_UINT32)v.sn,
                                                v_dn, 0U, v_dn, &g8_level);
             } else {
-                OPJ_UINT32 num_jobs = (OPJ_UINT32)num_slices;
-                OPJ_UINT32 max_jobs = v_dn / 4U;
-                if (num_jobs > max_jobs) {
-                    num_jobs = max_jobs;
-                }
-                if (num_jobs <= 1U) {
-                    opj_dwt53_decode_2d_gray8_band(tiledp, mem_base, w, rw, rh,
-                                                   (OPJ_UINT32)h.sn, (OPJ_UINT32)v.sn,
-                                                   v_dn, 0U, v_dn, &g8_level);
-                } else {
-                    for (j = 0; j < num_jobs; ++j) {
-                        opj_dwt53_decode_2d_gray8_job_t* job =
-                            (opj_dwt53_decode_2d_gray8_job_t*)opj_malloc(sizeof(*job));
-                        if (!job) {
-                            opj_thread_pool_wait_completion(tp, 0);
-                            opj_aligned_free(mem_base);
-                            return OPJ_FALSE;
-                        }
-                        job->a = tiledp;
-                        job->scratch = mem_base + (OPJ_SIZE_T)j * slice_ints;
-                        job->w = w;
-                        job->rw = rw;
-                        job->rh = rh;
-                        job->h_sn = (OPJ_UINT32)h.sn;
-                        job->v_sn = (OPJ_UINT32)v.sn;
-                        job->v_dn = v_dn;
-                        job->p0 = (OPJ_UINT32)(((OPJ_UINT64)v_dn * j) / num_jobs);
-                        job->p1 = (OPJ_UINT32)(((OPJ_UINT64)v_dn * (j + 1U)) / num_jobs);
-                        job->g = g8_level;
-                        if (!opj_thread_pool_submit_job(tp, opj_dwt53_decode_2d_gray8_func, job)) {
-                            opj_free(job);
-                            opj_thread_pool_wait_completion(tp, 0);
-                            opj_aligned_free(mem_base);
-                            return OPJ_FALSE;
-                        }
+                for (j = 0; j < num_jobs; ++j) {
+                    opj_dwt53_decode_2d_gray8_job_t* job =
+                        (opj_dwt53_decode_2d_gray8_job_t*)opj_malloc(sizeof(*job));
+                    if (!job) {
+                        opj_thread_pool_wait_completion(tp, 0);
+                        opj_aligned_free(mem_base);
+                        return OPJ_FALSE;
                     }
-                    opj_thread_pool_wait_completion(tp, 0);
+                    job->a = tiledp;
+                    job->scratch = mem_base + (OPJ_SIZE_T)j * slice_ints;
+                    job->w = w;
+                    job->rw = rw;
+                    job->rh = rh;
+                    job->h_sn = (OPJ_UINT32)h.sn;
+                    job->v_sn = (OPJ_UINT32)v.sn;
+                    job->v_dn = v_dn;
+                    job->p0 = (OPJ_UINT32)(((OPJ_UINT64)v_dn * j) / num_jobs);
+                    job->p1 = (OPJ_UINT32)(((OPJ_UINT64)v_dn * (j + 1U)) / num_jobs);
+                    job->g = g8_level;
+                    if (!opj_thread_pool_submit_job(tp, opj_dwt53_decode_2d_gray8_func, job)) {
+                        opj_free(job);
+                        opj_thread_pool_wait_completion(tp, 0);
+                        opj_aligned_free(mem_base);
+                        return OPJ_FALSE;
+                    }
                 }
+                opj_thread_pool_wait_completion(tp, 0);
             }
             if (gray8_done != NULL) {
                 *gray8_done = OPJ_TRUE;
@@ -4936,26 +4714,20 @@ static INLINE void opj_v8dwt_decode_v_pipelined(
     }
 }
 
-typedef struct {
-    OPJ_BYTE *out;
-    OPJ_SIZE_T stride;
-    OPJ_FLOAT32 lo, hi;
-    OPJ_INT32 add;
-    OPJ_UINT32 shr;
-} opj_dwt_gray8_t;
-
 #ifdef HVC_DWT97_FUSED_2D_GRAY8
 static INLINE void opj_v8dwt_pack_gray8_scalar(const OPJ_FLOAT32 *src,
         OPJ_UINT32 n, OPJ_BYTE *dst, const opj_dwt_gray8_t *g)
 {
+    const OPJ_FLOAT32 lo = (OPJ_FLOAT32)g->lo;
+    const OPJ_FLOAT32 hi = (OPJ_FLOAT32)g->hi;
     OPJ_UINT32 i;
     for (i = 0; i < n; ++i) {
         OPJ_FLOAT32 val = src[i];
         OPJ_INT32 iv;
-        if (!(val >= g->lo)) {
-            val = g->lo;
-        } else if (val > g->hi) {
-            val = g->hi;
+        if (!(val >= lo)) {
+            val = lo;
+        } else if (val > hi) {
+            val = hi;
         }
         iv = (OPJ_INT32)rintf(val) + g->add;
         dst[i] = (OPJ_BYTE)((OPJ_UINT32)iv >> g->shr);
@@ -4963,51 +4735,19 @@ static INLINE void opj_v8dwt_pack_gray8_scalar(const OPJ_FLOAT32 *src,
 }
 
 /* Pack 4 float32x4 vectors (16 samples) to 16 bytes. */
-#if defined(__wasm_simd128__) || defined(__aarch64__) || defined(__SSE2__)
-#define HVC_GRAY8_SIMD_PACK 1
+#ifdef OPJ_DWT_SIMD_I32
 static INLINE void opj_v8dwt_pack_gray8_16(V97_T v0, V97_T v1, V97_T v2, V97_T v3,
         OPJ_BYTE *dst, const opj_dwt_gray8_t *g)
 {
-#if defined(__wasm_simd128__)
-    const v128_t vlo = wasm_f32x4_splat(g->lo);
-    const v128_t vhi = wasm_f32x4_splat(g->hi);
-    const v128_t vadd = wasm_i32x4_splat(g->add);
-    const OPJ_UINT32 shr = g->shr;
-    v128_t i0 = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_trunc_sat_f32x4(
-                    wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(v0), vlo), vhi)), vadd), shr);
-    v128_t i1 = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_trunc_sat_f32x4(
-                    wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(v1), vlo), vhi)), vadd), shr);
-    v128_t i2 = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_trunc_sat_f32x4(
-                    wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(v2), vlo), vhi)), vadd), shr);
-    v128_t i3 = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_trunc_sat_f32x4(
-                    wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(v3), vlo), vhi)), vadd), shr);
-    wasm_v128_store(dst, wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(i0, i1),
-                    wasm_i16x8_narrow_i32x4(i2, i3)));
-#elif defined(__aarch64__)
-    const float32x4_t vlo = vdupq_n_f32(g->lo);
-    const float32x4_t vhi = vdupq_n_f32(g->hi);
-    const int32x4_t vadd = vdupq_n_s32(g->add);
-    const int32x4_t vsh = vdupq_n_s32(-(OPJ_INT32)g->shr);
-    int32x4_t i0 = vshlq_s32(vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(v0, vlo), vhi)), vadd), vsh);
-    int32x4_t i1 = vshlq_s32(vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(v1, vlo), vhi)), vadd), vsh);
-    int32x4_t i2 = vshlq_s32(vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(v2, vlo), vhi)), vadd), vsh);
-    int32x4_t i3 = vshlq_s32(vaddq_s32(vcvtnq_s32_f32(vminq_f32(vmaxq_f32(v3, vlo), vhi)), vadd), vsh);
-    vst1q_u8(dst, vcombine_u8(
-                 vqmovun_s16(vcombine_s16(vmovn_s32(i0), vmovn_s32(i1))),
-                 vqmovun_s16(vcombine_s16(vmovn_s32(i2), vmovn_s32(i3)))));
-#elif defined(__SSE2__)
-    const __m128 vlo = _mm_set1_ps(g->lo);
-    const __m128 vhi = _mm_set1_ps(g->hi);
-    const __m128i vadd = _mm_set1_epi32(g->add);
-    const __m128i vshr = _mm_cvtsi32_si128((int)g->shr);
-    __m128i i0 = _mm_sra_epi32(_mm_add_epi32(_mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(v0, vlo), vhi)), vadd), vshr);
-    __m128i i1 = _mm_sra_epi32(_mm_add_epi32(_mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(v1, vlo), vhi)), vadd), vshr);
-    __m128i i2 = _mm_sra_epi32(_mm_add_epi32(_mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(v2, vlo), vhi)), vadd), vshr);
-    __m128i i3 = _mm_sra_epi32(_mm_add_epi32(_mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(v3, vlo), vhi)), vadd), vshr);
-    _mm_storeu_si128((__m128i *)dst,
-                     _mm_packus_epi16(_mm_packs_epi32(i0, i1),
-                                      _mm_packs_epi32(i2, i3)));
-#endif
+    const opj_simd_f32x4_t vlo = opj_simd_f32_splat((OPJ_FLOAT32)g->lo);
+    const opj_simd_f32x4_t vhi = opj_simd_f32_splat((OPJ_FLOAT32)g->hi);
+    const opj_simd_i32x4_t vadd = opj_simd_i32_splat(g->add);
+    const opj_simd_shr_t shr = opj_simd_shr_prep(g->shr);
+    opj_simd_i32x4_t i0 = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_f32_clamp_round_i32(v0, vlo, vhi), vadd), shr);
+    opj_simd_i32x4_t i1 = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_f32_clamp_round_i32(v1, vlo, vhi), vadd), shr);
+    opj_simd_i32x4_t i2 = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_f32_clamp_round_i32(v2, vlo, vhi), vadd), shr);
+    opj_simd_i32x4_t i3 = opj_simd_i32_shr(opj_simd_i32_add(opj_simd_f32_clamp_round_i32(v3, vlo, vhi), vadd), shr);
+    opj_simd_store_u8x16(dst, i0, i1, i2, i3);
 }
 #endif
 
@@ -5015,7 +4755,7 @@ static INLINE void opj_v8dwt_pack_gray8_f32(const OPJ_FLOAT32 *src,
         OPJ_UINT32 rw, OPJ_BYTE *dst, const opj_dwt_gray8_t *g)
 {
     OPJ_UINT32 x = 0;
-#ifdef HVC_GRAY8_SIMD_PACK
+#ifdef OPJ_DWT_SIMD_I32
     for (; x + 16U <= rw; x += 16U) {
         opj_v8dwt_pack_gray8_16(V97_LOAD(src + x + 0U),
                                 V97_LOAD(src + x + 4U),
@@ -5047,7 +4787,7 @@ static INLINE void opj_dwt97_v_emit_gray8_batch(
     const opj_dwt_gray8_t* g)
 {
     OPJ_UINT32 x = 0;
-#ifdef HVC_GRAY8_SIMD_PACK
+#ifdef OPJ_DWT_SIMD_I32
     const V97_T vkl = V97_SET1(opj_K);
     const V97_T vkh = V97_SET1(opj_two_invK);
     const V97_T vc1 = V97_SET1(-opj_dwt_delta);
@@ -5524,10 +5264,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
                                 tilec->resolutions[tilec->minimum_num_resolutions - 1].x0);
 
     OPJ_SIZE_T l_data_size;
-    const int num_workers = opj_thread_pool_get_thread_count(tp);
-    /* The waiting caller runs a job too when a core is free for it. */
-    const int num_threads = num_workers > 1 && opj_get_num_cpus() > num_workers ?
-                            num_workers + 1 : num_workers;
+    const int num_threads = opj_dwt_num_threads(tp);
     /* Each job works in its own slice of one scratch buffer, allocated once
      * for all levels. */
     const OPJ_SIZE_T num_slices = num_threads > 1 ? (OPJ_SIZE_T)num_threads : 1;
@@ -5586,61 +5323,55 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
                 h.cas == 0 && v.cas == 0 && rw >= 12U && rh >= 12U) {
             opj_dwt_gray8_t g8_level = *gray8_out;
             OPJ_UINT32 dn = (OPJ_UINT32)v.dn;
+            OPJ_UINT32 num_jobs = 1U;
             g8_level.stride = (OPJ_SIZE_T)rw;
-            if (num_threads <= 1 || rh < 24U ||
-                    (OPJ_SIZE_T)rw * rh < HVC_DWT97_MIN_JOB_AREA) {
+            if (num_threads > 1 && rh >= 24U &&
+                    (OPJ_SIZE_T)rw * rh >= HVC_DWT97_MIN_JOB_AREA) {
+                num_jobs = (OPJ_UINT32)num_threads;
+                if (num_jobs > dn / 3U) {
+                    num_jobs = dn / 3U;
+                }
+            }
+            if (num_jobs <= 1U) {
                 opj_dwt97_decode_2d_gray8_band(aj, (OPJ_FLOAT32*)h.wavelet,
                                                w, rw, rh,
                                                (OPJ_UINT32)h.sn, (OPJ_UINT32)h.dn,
                                                (OPJ_UINT32)v.sn, dn,
                                                0U, dn, OPJ_TRUE, &g8_level);
             } else {
-                OPJ_UINT32 num_jobs = (OPJ_UINT32)num_threads;
-                OPJ_UINT32 max_jobs = dn / 3U;
-                if (num_jobs > max_jobs) {
-                    num_jobs = max_jobs;
-                }
-                if (num_jobs <= 1U) {
-                    opj_dwt97_decode_2d_gray8_band(aj, (OPJ_FLOAT32*)h.wavelet,
-                                                   w, rw, rh,
-                                                   (OPJ_UINT32)h.sn, (OPJ_UINT32)h.dn,
-                                                   (OPJ_UINT32)v.sn, dn,
-                                                   0U, dn, OPJ_TRUE, &g8_level);
-                } else {
-                    for (j = 0; j < num_jobs; ++j) {
-                        opj_dwt97_decode_2d_gray8_job_t* job =
-                            (opj_dwt97_decode_2d_gray8_job_t*)opj_malloc(sizeof(*job));
-                        if (!job) {
-                            opj_thread_pool_wait_completion(tp, 0);
-                            opj_aligned_free(h.wavelet);
-                            return OPJ_FALSE;
-                        }
-                        job->a = aj;
-                        job->scratch = (OPJ_FLOAT32*)(h.wavelet + j * slice);
-                        job->w = w;
-                        job->rw = rw;
-                        job->rh = rh;
-                        job->h_sn = (OPJ_UINT32)h.sn;
-                        job->h_dn = (OPJ_UINT32)h.dn;
-                        job->v_sn = (OPJ_UINT32)v.sn;
-                        job->v_dn = dn;
-                        job->p0 = (j == 0U) ? 0U :
-                                  (OPJ_UINT32)(((OPJ_SIZE_T)j * dn) / num_jobs);
-                        job->p1 = (j + 1U == num_jobs) ? dn :
-                                  (OPJ_UINT32)(((OPJ_SIZE_T)(j + 1U) * dn) / num_jobs);
-                        job->is_last = (j + 1U == num_jobs);
-                        job->gray8 = g8_level;
-                        if (!opj_thread_pool_submit_job(tp,
-                                                        opj_dwt97_decode_2d_gray8_func,
-                                                        job)) {
-                            opj_free(job);
-                            opj_thread_pool_wait_completion(tp, 0);
-                            opj_aligned_free(h.wavelet);
-                            return OPJ_FALSE;
-                        }
+                for (j = 0; j < num_jobs; ++j) {
+                    opj_dwt97_decode_2d_gray8_job_t* job =
+                        (opj_dwt97_decode_2d_gray8_job_t*)opj_malloc(sizeof(*job));
+                    if (!job) {
+                        opj_thread_pool_wait_completion(tp, 0);
+                        opj_aligned_free(h.wavelet);
+                        return OPJ_FALSE;
                     }
-                    opj_thread_pool_wait_completion(tp, 0);
+                    job->a = aj;
+                    job->scratch = (OPJ_FLOAT32*)(h.wavelet + j * slice);
+                    job->w = w;
+                    job->rw = rw;
+                    job->rh = rh;
+                    job->h_sn = (OPJ_UINT32)h.sn;
+                    job->h_dn = (OPJ_UINT32)h.dn;
+                    job->v_sn = (OPJ_UINT32)v.sn;
+                    job->v_dn = dn;
+                    job->p0 = (j == 0U) ? 0U :
+                              (OPJ_UINT32)(((OPJ_SIZE_T)j * dn) / num_jobs);
+                    job->p1 = (j + 1U == num_jobs) ? dn :
+                              (OPJ_UINT32)(((OPJ_SIZE_T)(j + 1U) * dn) / num_jobs);
+                    job->is_last = (j + 1U == num_jobs);
+                    job->gray8 = g8_level;
+                    if (!opj_thread_pool_submit_job(tp,
+                                                    opj_dwt97_decode_2d_gray8_func,
+                                                    job)) {
+                        opj_free(job);
+                        opj_thread_pool_wait_completion(tp, 0);
+                        opj_aligned_free(h.wavelet);
+                        return OPJ_FALSE;
+                    }
                 }
+                opj_thread_pool_wait_completion(tp, 0);
             }
             if (gray8_done) {
                 *gray8_done = OPJ_TRUE;
@@ -6022,32 +5753,8 @@ OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd,
 {
     if (p_tcd->whole_tile_decoding) {
         opj_dwt_gray8_t g8;
-        const opj_dwt_gray8_t *gray8_out = NULL;
-        const OPJ_UINT32 compno = (OPJ_UINT32)(tilec - p_tcd->tcd_image->tiles->comps);
-        if (p_tcd->gray8 != NULL && compno == p_tcd->gray8_compno &&
-                p_tcd->tcp->mct == 0 && numres >= 2U) {
-            const opj_image_comp_t *img_comp = &p_tcd->image->comps[compno];
-            const opj_tccp_t *tccp = &p_tcd->tcp->tccps[compno];
-            OPJ_INT32 shift = tccp->m_dc_level_shift;
-            if (img_comp->prec >= 8U && img_comp->prec <= 16U &&
-                    shift >= 0 && shift <= 65536) {
-                OPJ_INT32 minv, maxv;
-                g8.out = p_tcd->gray8;
-                g8.stride = 0;
-                if (img_comp->sgnd) {
-                    minv = -(1 << (img_comp->prec - 1U));
-                    maxv = (1 << (img_comp->prec - 1U)) - 1;
-                } else {
-                    minv = 0;
-                    maxv = (OPJ_INT32)((1U << img_comp->prec) - 1U);
-                }
-                g8.lo = (OPJ_FLOAT32)(minv - shift);
-                g8.hi = (OPJ_FLOAT32)(maxv - shift);
-                g8.add = shift - minv;
-                g8.shr = img_comp->prec - 8U;
-                gray8_out = &g8;
-            }
-        }
+        const opj_dwt_gray8_t *gray8_out =
+            opj_dwt_prepare_gray8(p_tcd, tilec, numres, &g8) ? &g8 : NULL;
         return opj_dwt_decode_tile_97(p_tcd->thread_pool, tilec, numres,
                                       gray8_out, &p_tcd->gray8_done);
     } else {

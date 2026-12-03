@@ -27,8 +27,8 @@ build for WebAssembly.
 
 Local changes touch `dwt.c`, `ht_dec.c`, `mct.c`, `mqc.c`, `mqc.h`,
 `mqc_inl.h`, `openjpeg.c`, `sparse_array.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`,
-`tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`, and
-`decoder_header.h`.
+`tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`,
+`simd_128.h`, and `decoder_header.h`.
 `decoder_header.h` declares the scalar main-header coding accessor implemented
 in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
 `t1_cache.c` owns the bounded Tier-1 cache.
@@ -70,8 +70,10 @@ pre-allocated per-tile scratch buffer sliced across up to `num_workers + 1`
 threads, and a 64K-sample minimum work threshold before dispatching worker jobs
 (avoiding thread-pool overhead on small levels and multi-tile images).
 `neon-dwt-simd.h` maps the DWT's SSE kernels to AArch64 NEON, as
-`wasm-dwt-simd.h` does for WebAssembly, and `dwt.c` transposes four rows at a
-time with SSE or NEON as it does with WebAssembly SIMD.
+`wasm-dwt-simd.h` does for WebAssembly; `simd_128.h` shares the 128-bit
+SIMD helpers across `dwt.c`, `tcd.c`, `mct.c`, `t1.c`, and `sparse_array.c`;
+and `dwt.c` transposes four rows at a time with SSE or NEON as it does with
+WebAssembly SIMD.
 For whole-tile irreversible 9/7 transforms with even origin (`cas == 0`,
 dimension `>= 12`), `dwt.c` runs single-pass register-pipelined horizontal (4
 rows with SIMD transpose, or 1 row scalar) and in-place vertical (32-column
@@ -145,7 +147,7 @@ a copy against an upstream checkout:
 
 ```sh
 for f in client/vendor/openjpeg/*.[ch]; do
-    case $f in */opj_config*.h|*/wasm-dwt-simd.h|*/neon-dwt-simd.h|*/decoder_header.h|*/decoder_workspace.[ch]|*/t1_cache.[ch]) continue;; esac
+    case $f in */opj_config*.h|*/wasm-dwt-simd.h|*/neon-dwt-simd.h|*/simd_128.h|*/decoder_header.h|*/decoder_workspace.[ch]|*/t1_cache.[ch]) continue;; esac
     cmp $f /path/to/openjpeg/src/lib/openjp2/$(basename $f)
 done
 ```

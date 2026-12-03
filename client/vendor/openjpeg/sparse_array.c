@@ -29,17 +29,10 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#if defined(__wasm_simd128__)
-#include <wasm_simd128.h>
-#elif defined(__aarch64__)
-#include <arm_neon.h>
-#elif defined(__SSE2__)
-#include <emmintrin.h>
-#endif
-
+#include "simd_128.h"
 #include "opj_includes.h"
 
-#if defined(__wasm_simd128__) || defined(__aarch64__) || defined(__SSE2__)
+#ifdef OPJ_SIMD_128
 #define OPJ_SA_TRANSPOSE4
 static INLINE void opj_sa_transpose4_i32(const OPJ_INT32* src, OPJ_SIZE_T ss,
         OPJ_INT32* dst, OPJ_SIZE_T ds)
@@ -64,7 +57,7 @@ static INLINE void opj_sa_transpose4_i32(const OPJ_INT32* src, OPJ_SIZE_T ss,
     vst1q_s32(dst + ds, vcombine_s32(vget_high_s32(ab0), vget_high_s32(cd0)));
     vst1q_s32(dst + 2 * ds, vcombine_s32(vget_low_s32(ab1), vget_low_s32(cd1)));
     vst1q_s32(dst + 3 * ds, vcombine_s32(vget_high_s32(ab1), vget_high_s32(cd1)));
-#elif defined(__SSE2__)
+#else /* SSE2 */
     __m128i a = _mm_loadu_si128((const __m128i*)src);
     __m128i b = _mm_loadu_si128((const __m128i*)(src + ss));
     __m128i c = _mm_loadu_si128((const __m128i*)(src + 2 * ss));
