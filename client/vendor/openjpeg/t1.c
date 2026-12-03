@@ -1702,7 +1702,7 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
     tilec = job->tilec;
     tccp = job->tccp;
 
-    if (!*(job->pret)) {
+    if (!opj_t1_status_ok(job->pret)) {
         return;
     }
 
@@ -1753,7 +1753,7 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
             if (job->p_manager_mutex) {
                 opj_mutex_unlock(job->p_manager_mutex);
             }
-            *(job->pret) = OPJ_FALSE;
+            opj_t1_status_fail(job->pret);
             return;
         }
         /* Zero-init required */
@@ -1770,14 +1770,14 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
         if (t1 == NULL) {
             opj_event_msg(job->p_manager, EVT_ERROR,
                           "Cannot allocate Tier 1 handle\n");
-            *(job->pret) = OPJ_FALSE;
+            opj_t1_status_fail(job->pret);
             return;
         }
         if (!opj_tls_set(tls, OPJ_TLS_KEY_T1, t1, opj_t1_destroy_wrapper)) {
             opj_event_msg(job->p_manager, EVT_ERROR,
                           "Unable to set t1 handle as TLS\n");
             opj_t1_destroy(t1);
-            *(job->pret) = OPJ_FALSE;
+            opj_t1_status_fail(job->pret);
             return;
         }
     }
@@ -1803,7 +1803,7 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
                     job->p_manager,
                     job->p_manager_mutex,
                     job->check_pterm)) {
-            *(job->pret) = OPJ_FALSE;
+            opj_t1_status_fail(job->pret);
             return;
         }
     } else {
@@ -1816,7 +1816,7 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
                     job->p_manager,
                     job->p_manager_mutex,
                     job->check_pterm)) {
-            *(job->pret) = OPJ_FALSE;
+            opj_t1_status_fail(job->pret);
             return;
         }
     }
@@ -2006,35 +2006,89 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
 }
 
 
-static void opj_t1_decode_single(void *data, opj_tls_t *tls)
-{
-    opj_t1_clbl_decode_processor(data, tls);
-    opj_free(data);
-}
-
-/* Four adjacent blocks share one allocation and queue operation. Keep batches
- * small so expensive blocks do not monopolize a worker. */
-#define OPJ_T1_BATCH_SIZE 4
+typedef struct {
+    opj_tcd_cblk_dec_t *cblk;
+    opj_tcd_band_t *band;
+    OPJ_UINT32 resno;
+    OPJ_BOOL use_cache;
+} opj_t1_cblk_item_t;
 
 typedef struct {
+    opj_tcd_tilecomp_t *tilec;
+    opj_tccp_t *tccp;
+    volatile OPJ_BOOL *pret;
+    opj_event_mgr_t *p_manager;
+    opj_mutex_t *p_manager_mutex;
+    opj_t1_cache *cache;
+    OPJ_BOOL whole_tile_decoding;
+    OPJ_BOOL check_pterm;
     OPJ_UINT32 count;
-    opj_t1_cblk_decode_processing_job_t jobs[OPJ_T1_BATCH_SIZE];
-} opj_t1_decode_batch_t;
+    volatile OPJ_UINT32 next_index;
+    volatile OPJ_UINT32 active_workers;
+    opj_t1_cblk_item_t items[];
+} opj_t1_work_t;
 
-static void opj_t1_decode_batch(void *data, opj_tls_t *tls)
+static INLINE OPJ_UINT32 opj_t1_work_take_one(opj_t1_work_t *work)
 {
-    opj_t1_decode_batch_t *batch = (opj_t1_decode_batch_t *)data;
-    OPJ_UINT32 i;
-    for (i = 0; i < batch->count; ++i)
-        opj_t1_clbl_decode_processor(&batch->jobs[i], tls);
-    opj_free(batch);
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_add(&work->next_index, 1U, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    return (OPJ_UINT32)_InterlockedIncrement((volatile long *)&work->next_index) - 1U;
+#else
+#error "opj_t1_work_take_one requires __atomic or _Interlocked intrinsics"
+#endif
 }
 
-static OPJ_BOOL opj_t1_submit_batch(opj_thread_pool_t *tp, opj_t1_decode_batch_t *batch)
+static void opj_t1_work_release(opj_t1_work_t *work, OPJ_UINT32 n)
 {
-    if (opj_thread_pool_submit_job(tp, opj_t1_decode_batch, batch)) return OPJ_TRUE;
-    opj_free(batch);
-    return OPJ_FALSE;
+    OPJ_UINT32 rem;
+#if defined(__GNUC__) || defined(__clang__)
+    rem = __atomic_sub_fetch(&work->active_workers, n, __ATOMIC_ACQ_REL);
+#elif defined(_MSC_VER)
+    rem = (OPJ_UINT32)_InterlockedExchangeAdd((volatile long *)&work->active_workers,
+                                              -(long)n) - n;
+#else
+#error "opj_t1_work_release requires __atomic or _Interlocked intrinsics"
+#endif
+    if (rem == 0U) {
+        opj_free(work);
+    }
+}
+
+static void opj_t1_work_worker(void *data, opj_tls_t *tls)
+{
+    opj_t1_work_t *work = (opj_t1_work_t *)data;
+    opj_t1_cblk_decode_processing_job_t job;
+
+    job.whole_tile_decoding = work->whole_tile_decoding;
+    job.tilec = work->tilec;
+    job.tccp = work->tccp;
+    job.mustuse_cblkdatabuffer = OPJ_TRUE;
+    job.pret = work->pret;
+    job.p_manager = work->p_manager;
+    job.p_manager_mutex = work->p_manager_mutex;
+    job.check_pterm = work->check_pterm;
+
+    /* Claim codeblocks one at a time in increasing resolution order so that
+     * cheaper high-resolution blocks run last at the tail of the tile. */
+    for (;;) {
+        OPJ_UINT32 idx;
+        const opj_t1_cblk_item_t *item;
+        if (!opj_t1_status_ok(work->pret)) {
+            break;
+        }
+        idx = opj_t1_work_take_one(work);
+        if (idx >= work->count) {
+            break;
+        }
+        item = &work->items[idx];
+        job.cblk = item->cblk;
+        job.band = item->band;
+        job.resno = item->resno;
+        job.cache = item->use_cache ? work->cache : NULL;
+        opj_t1_clbl_decode_processor(&job, tls);
+    }
+    opj_t1_work_release(work, 1U);
 }
 
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
@@ -2048,13 +2102,10 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 {
     opj_thread_pool_t* tp = tcd->thread_pool;
     OPJ_UINT32 resno, bandno, precno, cblkno;
-    opj_t1_decode_batch_t *batch = NULL;
-    const opj_tcd_resolution_t *last = &tilec->resolutions[tilec->minimum_num_resolutions - 1];
-    const OPJ_BOOL threaded = opj_thread_pool_get_thread_count(tp) > 0;
-    /* Batch once the decoded area holds about a thousand 64x64 blocks, which
-     * keeps every worker busy. Fewer blocks balance better one at a time. */
-    const OPJ_BOOL batch_blocks = opj_thread_pool_get_thread_count(tp) > 1 &&
-        (OPJ_UINT64)(last->x1 - last->x0) * (OPJ_UINT64)(last->y1 - last->y0) >= 2048 * 2048;
+    const int num_workers = opj_thread_pool_get_thread_count(tp);
+    const OPJ_BOOL threaded = num_workers > 0;
+    opj_t1_work_t *work = NULL;
+    OPJ_UINT32 work_capacity = 0U;
     /* Cache the lowest resolutions, as long as all their coefficients fit the
      * cache, so that they are kept across resolution upgrades and larger newly
      * decoded bands never evict them. */
@@ -2109,7 +2160,6 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 
                 for (cblkno = 0; cblkno < precinct->cw * precinct->ch; ++cblkno) {
                     opj_tcd_cblk_dec_t* cblk = &precinct->cblks.dec[cblkno];
-                    opj_t1_cblk_decode_processing_job_t* job;
 
                     if (!opj_tcd_is_subband_area_of_interest(tcd,
                             tilec->compno,
@@ -2152,58 +2202,100 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 #endif
                     }
 
-                    opj_t1_cblk_decode_processing_job_t stack_job;
-                    if (!threaded) {
-                        job = &stack_job;
-                    } else if (batch_blocks) {
-                        if (!batch) {
-                            batch = (opj_t1_decode_batch_t*)opj_malloc(sizeof(*batch));
-                            if (batch) batch->count = 0;
+                    if (threaded) {
+                        if (work == NULL || work->count == work_capacity) {
+                            OPJ_UINT32 new_cap;
+                            OPJ_SIZE_T alloc_sz;
+                            opj_t1_work_t *grown;
+                            if (work_capacity == 0U) {
+                                new_cap = 64U;
+                            } else if (work_capacity <= (UINT32_MAX / 4U)) {
+                                new_cap = work_capacity * 2U;
+                            } else if (work_capacity < (UINT32_MAX / 2U)) {
+                                new_cap = UINT32_MAX / 2U;
+                            } else {
+                                opj_free(work);
+                                opj_t1_status_fail(pret);
+                                return;
+                            }
+                            if ((OPJ_SIZE_T)new_cap >
+                                    (SIZE_MAX - sizeof(opj_t1_work_t)) / sizeof(opj_t1_cblk_item_t)) {
+                                opj_free(work);
+                                opj_t1_status_fail(pret);
+                                return;
+                            }
+                            alloc_sz = sizeof(opj_t1_work_t) +
+                                       (OPJ_SIZE_T)new_cap * sizeof(opj_t1_cblk_item_t);
+                            grown = (opj_t1_work_t *)opj_realloc(work, alloc_sz);
+                            if (!grown) {
+                                opj_free(work);
+                                opj_t1_status_fail(pret);
+                                return;
+                            }
+                            if (work == NULL) {
+                                grown->tilec = tilec;
+                                grown->tccp = tccp;
+                                grown->pret = pret;
+                                grown->p_manager = p_manager;
+                                grown->p_manager_mutex = p_manager_mutex;
+                                grown->cache = cache;
+                                grown->whole_tile_decoding = tcd->whole_tile_decoding;
+                                grown->check_pterm = check_pterm;
+                                grown->count = 0U;
+                                grown->next_index = 0U;
+                                grown->active_workers = 0U;
+                            }
+                            work = grown;
+                            work_capacity = new_cap;
                         }
-                        job = batch ? &batch->jobs[batch->count++] : NULL;
+                        {
+                            opj_t1_cblk_item_t *item = &work->items[work->count++];
+                            item->cblk = cblk;
+                            item->band = band;
+                            item->resno = resno;
+                            item->use_cache = (resno < cached_resolutions);
+                        }
                     } else {
-                        job = (opj_t1_cblk_decode_processing_job_t*)opj_malloc(sizeof(*job));
-                    }
-                    if (!job) {
-                        *pret = OPJ_FALSE;
-                        return;
-                    }
-                    job->whole_tile_decoding = tcd->whole_tile_decoding;
-                    job->cache = resno < cached_resolutions ? cache : NULL;
-                    job->resno = resno;
-                    job->cblk = cblk;
-                    job->band = band;
-                    job->tilec = tilec;
-                    job->tccp = tccp;
-                    job->pret = pret;
-                    job->p_manager_mutex = p_manager_mutex;
-                    job->p_manager = p_manager;
-                    job->check_pterm = check_pterm;
-                    /* The coordinator also runs queued jobs: one worker is concurrent. */
-                    job->mustuse_cblkdatabuffer = threaded;
-                    if (!threaded) {
-                        opj_thread_pool_submit_job(tp, opj_t1_clbl_decode_processor, job);
-                    } else if (!batch_blocks) {
-                        if (!opj_thread_pool_submit_job(tp, opj_t1_decode_single, job)) {
-                            opj_free(job);
-                            *pret = OPJ_FALSE;
+                        opj_t1_cblk_decode_processing_job_t stack_job;
+                        stack_job.whole_tile_decoding = tcd->whole_tile_decoding;
+                        stack_job.cache = resno < cached_resolutions ? cache : NULL;
+                        stack_job.resno = resno;
+                        stack_job.cblk = cblk;
+                        stack_job.band = band;
+                        stack_job.tilec = tilec;
+                        stack_job.tccp = tccp;
+                        stack_job.pret = pret;
+                        stack_job.p_manager_mutex = p_manager_mutex;
+                        stack_job.p_manager = p_manager;
+                        stack_job.check_pterm = check_pterm;
+                        stack_job.mustuse_cblkdatabuffer = OPJ_FALSE;
+                        opj_thread_pool_submit_job(tp, opj_t1_clbl_decode_processor, &stack_job);
+                        if (!opj_t1_status_ok(pret)) {
+                            return;
                         }
-                    } else if (batch->count == OPJ_T1_BATCH_SIZE) {
-                        if (!opj_t1_submit_batch(tp, batch)) *pret = OPJ_FALSE;
-                        batch = NULL;
                     }
 #ifdef DEBUG_VERBOSE
                     codeblocks_decoded ++;
 #endif
-                    if (!(*pret)) {
-                        opj_free(batch);
-                        return;
-                    }
                 } /* cblkno */
             } /* precno */
         } /* bandno */
     } /* resno */
-    if (batch && !opj_t1_submit_batch(tp, batch)) *pret = OPJ_FALSE;
+
+    if (work != NULL) {
+        const OPJ_UINT32 max_jobs = (OPJ_UINT32)num_workers + 1U;
+        OPJ_UINT32 num_jobs = max_jobs < work->count ? max_jobs : work->count;
+        OPJ_UINT32 j;
+        work->active_workers = num_jobs + 1U;
+        for (j = 0; j < num_jobs; ++j) {
+            if (!opj_thread_pool_submit_job(tp, opj_t1_work_worker, work)) {
+                opj_t1_status_fail(pret);
+                opj_t1_work_release(work, num_jobs - j);
+                break;
+            }
+        }
+        opj_t1_work_release(work, 1U);
+    }
 
 #ifdef DEBUG_VERBOSE
     printf("Leave opj_t1_decode_cblks(). Number decoded: %d\n", codeblocks_decoded);
@@ -2438,7 +2530,7 @@ static void opj_t1_cblk_encode_processor(void* user_data, opj_tls_t* tls)
     OPJ_INT32 x = cblk->x0 - band->x0;
     OPJ_INT32 y = cblk->y0 - band->y0;
 
-    if (!*(job->pret)) {
+    if (!opj_t1_status_ok(job->pret)) {
         opj_free(job);
         return;
     }
@@ -2463,7 +2555,7 @@ static void opj_t1_cblk_encode_processor(void* user_data, opj_tls_t* tls)
                 (OPJ_UINT32)(cblk->x1 - cblk->x0),
                 (OPJ_UINT32)(cblk->y1 - cblk->y0),
                 OPJ_TRUE)) {
-        *(job->pret) = OPJ_FALSE;
+        opj_t1_status_fail(job->pret);
         opj_free(job);
         return;
     }
@@ -2703,7 +2795,7 @@ OPJ_BOOL opj_t1_encode_cblks(opj_tcd_t* tcd,
                             (opj_t1_cblk_encode_processing_job_t*) opj_calloc(1,
                                     sizeof(opj_t1_cblk_encode_processing_job_t));
                         if (!job) {
-                            ret = OPJ_FALSE;
+                            opj_t1_status_fail(&ret);
                             goto end;
                         }
                         job->compno = compno;
@@ -2731,7 +2823,7 @@ end:
         opj_mutex_destroy(mutex);
     }
 
-    return ret;
+    return opj_t1_status_ok(&ret);
 }
 
 /* Returns whether the pass (bpno, passtype) is terminated */

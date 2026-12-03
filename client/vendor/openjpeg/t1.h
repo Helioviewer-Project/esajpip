@@ -227,6 +227,28 @@ OPJ_BOOL opj_t1_encode_cblks(opj_tcd_t* tcd,
                              const OPJ_FLOAT64 * mct_norms,
                              OPJ_UINT32 mct_numcomps);
 
+static INLINE OPJ_BOOL opj_t1_status_ok(volatile OPJ_BOOL* pret)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(pret, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    return (OPJ_BOOL)_InterlockedOr((volatile long *)pret, 0L);
+#else
+#error "opj_t1_status_ok requires __atomic or _Interlocked intrinsics"
+#endif
+}
+
+static INLINE void opj_t1_status_fail(volatile OPJ_BOOL* pret)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(pret, OPJ_FALSE, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    _InterlockedExchange((volatile long *)pret, (long)OPJ_FALSE);
+#else
+#error "opj_t1_status_fail requires __atomic or _Interlocked intrinsics"
+#endif
+}
+
 /**
 Decode the code-blocks of a tile
 @param tcd TCD handle

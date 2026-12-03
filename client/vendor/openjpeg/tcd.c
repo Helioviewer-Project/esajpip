@@ -2064,7 +2064,7 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
 
         opj_t1_decode_cblks(p_tcd, &ret, l_tile_comp, l_tccp,
                             p_manager, p_manager_mutex, check_pterm);
-        if (!ret) {
+        if (!opj_t1_status_ok(&ret)) {
             break;
         }
     }
@@ -2073,7 +2073,7 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     if (p_manager_mutex) {
         opj_mutex_destroy(p_manager_mutex);
     }
-    return ret;
+    return opj_t1_status_ok(&ret);
 }
 
 

@@ -89,13 +89,16 @@ through `opj_mqc_dec_unread`.
 branchless MQ path for uniform run-length decoding, adds a 4-column bulk-MPS
 fast path for `T1_CTXNO_AGG` in cleanup passes when four consecutive columns
 have zero flags and no renormalization is needed, runs single-threaded
-codeblock decode jobs from the stack without per-block heap allocation, avoids
-redundant `t1->data` zero-fills when reusing cached or region-allocated
-buffers, fast-paths empty codeblocks (`opj_t1_cblk_is_empty` skips allocation
-and sparse-array insertion during partial decoding, and zeroes tile rectangles
-directly during whole-tile decoding without Tier-1 buffer clears or
-dequantization), and vectorizes partial-decode 9/7 dequantization with NEON and
-WebAssembly SIMD128 alongside SSE2. `ht_dec.c` adds a 4-byte fast path in
+codeblock decode jobs from the stack without per-block heap allocation,
+dispatches multi-threaded Tier-1 decoding via a per-component descriptor array
+and atomic work-stealing across up to `num_workers + 1` worker jobs (workers
+claim the next codeblock in increasing resolution order, starting at resolution
+0), avoids redundant `t1->data` zero-fills when reusing cached or
+region-allocated buffers, fast-paths empty codeblocks (`opj_t1_cblk_is_empty`
+skips allocation and sparse-array insertion during partial decoding, and zeroes
+tile rectangles directly during whole-tile decoding without Tier-1 buffer clears
+or dequantization), and vectorizes partial-decode 9/7 dequantization with NEON
+and WebAssembly SIMD128 alongside SSE2. `ht_dec.c` adds a 4-byte fast path in
 `frwd_read` when no unstuffing is pending and no byte is `0xFF`.
 `thread.c` embeds job payloads directly inside queue nodes, tracks waiting
 workers through an intrusive pool-level list (eliminating the pool's secondary
