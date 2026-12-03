@@ -1286,6 +1286,28 @@ static void opj_t1_enc_clnpass(
             if (flags == 0) { \
                 OPJ_UINT32 partial = OPJ_TRUE; \
                 opj_t1_setdcurctx(curctx, T1_CTXNO_AGG); \
+                if (i + 4U <= l_w && (flagsp[1] | flagsp[2] | flagsp[3]) == 0) { \
+                    const OPJ_UINT32 agg_state = *curctx; \
+                    if ((agg_state & 1U) == 0U) { \
+                        const OPJ_UINT32 q4 = (agg_state >> 16) * 4U; \
+                        if (a >= 0x8000U + q4 && c >= ((OPJ_UINT64)q4 << 48)) { \
+                            const OPJ_UINT64 q4_64 = (OPJ_UINT64)q4 << 48; \
+                            do { \
+                                a -= q4; \
+                                c -= q4_64; \
+                                i += 4U; \
+                                data += 4U; \
+                                flagsp += 4U; \
+                            } while (i + 4U <= l_w && \
+                                     (flagsp[0] | flagsp[1] | flagsp[2] | flagsp[3]) == 0 && \
+                                     a >= 0x8000U + q4 && c >= q4_64); \
+                            --i; \
+                            --data; \
+                            --flagsp; \
+                            continue; \
+                        } \
+                    } \
+                } \
                 opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
                 if (!v) { \
                     continue; \
@@ -2028,6 +2050,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
     OPJ_UINT32 resno, bandno, precno, cblkno;
     opj_t1_decode_batch_t *batch = NULL;
     const opj_tcd_resolution_t *last = &tilec->resolutions[tilec->minimum_num_resolutions - 1];
+    const OPJ_BOOL threaded = opj_thread_pool_get_thread_count(tp) > 0;
     /* Batch once the decoded area holds about a thousand 64x64 blocks, which
      * keeps every worker busy. Fewer blocks balance better one at a time. */
     const OPJ_BOOL batch_blocks = opj_thread_pool_get_thread_count(tp) > 1 &&
@@ -2129,11 +2152,17 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 #endif
                     }
 
-                    if (batch_blocks) {
-                        if (!batch) batch = (opj_t1_decode_batch_t*)opj_calloc(1, sizeof(*batch));
+                    opj_t1_cblk_decode_processing_job_t stack_job;
+                    if (!threaded) {
+                        job = &stack_job;
+                    } else if (batch_blocks) {
+                        if (!batch) {
+                            batch = (opj_t1_decode_batch_t*)opj_malloc(sizeof(*batch));
+                            if (batch) batch->count = 0;
+                        }
                         job = batch ? &batch->jobs[batch->count++] : NULL;
                     } else {
-                        job = (opj_t1_cblk_decode_processing_job_t*)opj_calloc(1, sizeof(*job));
+                        job = (opj_t1_cblk_decode_processing_job_t*)opj_malloc(sizeof(*job));
                     }
                     if (!job) {
                         *pret = OPJ_FALSE;
@@ -2151,8 +2180,10 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                     job->p_manager = p_manager;
                     job->check_pterm = check_pterm;
                     /* The coordinator also runs queued jobs: one worker is concurrent. */
-                    job->mustuse_cblkdatabuffer = opj_thread_pool_get_thread_count(tp) > 0;
-                    if (!batch_blocks) {
+                    job->mustuse_cblkdatabuffer = threaded;
+                    if (!threaded) {
+                        opj_thread_pool_submit_job(tp, opj_t1_clbl_decode_processor, job);
+                    } else if (!batch_blocks) {
                         if (!opj_thread_pool_submit_job(tp, opj_t1_decode_single, job)) {
                             opj_free(job);
                             *pret = OPJ_FALSE;

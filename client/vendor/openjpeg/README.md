@@ -47,13 +47,16 @@ AArch64 NEON and WebAssembly SIMD128 kernels alongside them while preserving
 exact floating-point operation order.
 For a supported whole-tile grayscale decode, the `gray8`, `gray8_compno`, and
 `gray8_done` fields in `tcd.h` select caller-owned byte output. When irreversible
-9/7 vertical DWT runs on the final resolution level with `mct == 0`,
-8-to-16-bit precision, supported DC shift, `numres > 1`, even vertical origin
-(`cas == 0`), and `rh >= 12`, `dwt.c` fuses rounding (assuming the default
-IEEE-754 round-to-nearest-even mode), clamping, shifting, and 8-bit packing
-directly into `gray8` (buffering 64-byte rows before flushing) and sets
-`gray8_done` so `opj_tcd_dc_level_shift_decode` skips that component; otherwise
-the DC shift packs that selected plane directly, bypassing integer writeback.
+9/7 DWT reaches the final resolution level with `mct == 0`, 8-to-16-bit
+precision, supported DC shift, `numres > 1`, even horizontal and vertical
+origins (`h.cas == 0`, `v.cas == 0`), and `rw >= 12`, `rh >= 12`, `dwt.c` runs
+a fused 2D horizontal+vertical pass across row bands (reading `tilec->data`
+read-only, warming interior bands from a 4-row vertical halo, and packing 4-pair
+batches directly into `gray8` with IEEE-754 round-to-nearest-even) without
+writing intermediate horizontal floats back to the tile buffer or taking an
+H-to-V thread barrier, and sets `gray8_done` so `opj_tcd_dc_level_shift_decode`
+skips that component; otherwise the DC shift packs that selected plane directly,
+bypassing integer writeback.
 The buffer must remain writable through decode completion; see
 `opj_decoder_gray8_output` in `decoder_workspace.h` for the lifetime contract.
 `neon-dwt-simd.h` maps the DWT's SSE kernels to AArch64 NEON, as
@@ -64,10 +67,9 @@ dimension `>= 12`), `dwt.c` runs single-pass register-pipelined horizontal (4
 rows with SIMD transpose, or 1 row scalar) and in-place vertical (32-column
 strips with a 4-row L1 state window) lifting, keeping all four lifting steps in
 registers/L1 without multi-pass sweeps over the full wavelet buffer.
-For odd origins (`cas == 1`), vertical lifting still uses the 4-strip path,
+For odd origins (`cas == 1`), vertical lifting still uses the 4-strip path and
 `opj_v8dwt_interleave_h` uses unaligned 4x4 SIMD transposes regardless of
-pointer alignment, and rows at least 16,384 samples wide still use chunked
-lifting.
+pointer alignment.
 All paths preserve scalar tails and exact IEEE-754 floating-point operation
 order; compile without fast-math or fused multiply-add (`-ffp-contract=off`).
 For partial/region 9/7 decoding, `opj_v8dwt_interleave_partial_h` batches
@@ -84,17 +86,24 @@ trees are still reset and resized for each tile; the encoder creates them eagerl
 renormalization, and a 64-bit reservoir; PTERM checks reconcile buffered input
 through `opj_mqc_dec_unread`.
 `t1.c` caches the zero-coding orientation LUT across Tier-1 passes, uses the
-branchless MQ path for uniform run-length decoding, avoids redundant `t1->data`
-zero-fills when reusing cached or region-allocated buffers, fast-paths empty
-codeblocks (`opj_t1_cblk_is_empty` skips allocation and sparse-array insertion
-during partial decoding, and zeroes tile rectangles directly during whole-tile
-decoding without Tier-1 buffer clears or dequantization), and vectorizes
-partial-decode 9/7 dequantization with NEON and WebAssembly SIMD128 alongside
-SSE2. `ht_dec.c` adds a 4-byte fast path in `frwd_read` when no unstuffing is
-pending and no byte is `0xFF`.
-`thread.c` lets the coordinator run queued jobs while waiting or under queue
-backpressure. Tier-1 isolates compressed input whenever any worker exists,
-because the coordinator and that worker can decode adjacent blocks together.
+branchless MQ path for uniform run-length decoding, adds a 4-column bulk-MPS
+fast path for `T1_CTXNO_AGG` in cleanup passes when four consecutive columns
+have zero flags and no renormalization is needed, runs single-threaded
+codeblock decode jobs from the stack without per-block heap allocation, avoids
+redundant `t1->data` zero-fills when reusing cached or region-allocated
+buffers, fast-paths empty codeblocks (`opj_t1_cblk_is_empty` skips allocation
+and sparse-array insertion during partial decoding, and zeroes tile rectangles
+directly during whole-tile decoding without Tier-1 buffer clears or
+dequantization), and vectorizes partial-decode 9/7 dequantization with NEON and
+WebAssembly SIMD128 alongside SSE2. `ht_dec.c` adds a 4-byte fast path in
+`frwd_read` when no unstuffing is pending and no byte is `0xFF`.
+`thread.c` embeds job payloads directly inside queue nodes, tracks waiting
+workers through an intrusive pool-level list (eliminating the pool's secondary
+job and wait-node allocations; Win32 condition variables still use their own
+internal wait list), and lets the coordinator run queued jobs while waiting or
+under queue backpressure. Tier-1 isolates compressed input whenever any worker
+exists, because the coordinator and that worker can decode adjacent blocks
+together.
 `t2.c` keeps its packet-header bit reader on the stack and defers tag trees
 until a nonempty packet needs them.
 The workspace binds its pool to a raw J2K decoder and drains and restores the

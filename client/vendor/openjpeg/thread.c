@@ -570,18 +570,14 @@ OPJ_BOOL opj_tls_set(opj_tls_t* tls, int key, void* value,
 }
 
 
-typedef struct {
-    opj_job_fn          job_fn;
-    void               *user_data;
-} opj_worker_thread_job_t;
+typedef struct opj_worker_thread_t {
+    opj_thread_pool_t          *tp;
+    opj_thread_t               *thread;
+    int                         marked_as_waiting;
+    struct opj_worker_thread_t *next_waiting;
 
-typedef struct {
-    opj_thread_pool_t   *tp;
-    opj_thread_t        *thread;
-    int                  marked_as_waiting;
-
-    opj_mutex_t         *mutex;
-    opj_cond_t          *cond;
+    opj_mutex_t                *mutex;
+    opj_cond_t                 *cond;
 } opj_worker_thread_t;
 
 typedef enum {
@@ -590,17 +586,11 @@ typedef enum {
     OPJWTS_ERROR
 } opj_worker_thread_state;
 
-struct opj_job_list_t {
-    opj_worker_thread_job_t* job;
-    struct opj_job_list_t* next;
-};
-typedef struct opj_job_list_t opj_job_list_t;
-
-struct opj_worker_thread_list_t {
-    opj_worker_thread_t* worker_thread;
-    struct opj_worker_thread_list_t* next;
-};
-typedef struct opj_worker_thread_list_t opj_worker_thread_list_t;
+typedef struct opj_job_list_t {
+    opj_job_fn              job_fn;
+    void                   *user_data;
+    struct opj_job_list_t  *next;
+} opj_job_list_t;
 
 struct opj_thread_pool_t {
     opj_worker_thread_t*             worker_threads;
@@ -610,17 +600,19 @@ struct opj_thread_pool_t {
     volatile opj_worker_thread_state state;
     opj_job_list_t*                  job_queue;
     volatile int                     pending_jobs_count;
-    opj_worker_thread_list_t*        waiting_worker_thread_list;
+    opj_worker_thread_t*             waiting_worker_thread_list;
     int                              waiting_worker_thread_count;
     opj_tls_t*                       tls;
     int                              signaling_threshold;
 };
 
 static OPJ_BOOL opj_thread_pool_setup(opj_thread_pool_t* tp, int num_threads);
-static opj_worker_thread_job_t* opj_thread_pool_get_next_job(
+static OPJ_BOOL opj_thread_pool_get_next_job(
     opj_thread_pool_t* tp,
     opj_worker_thread_t* worker_thread,
-    OPJ_BOOL signal_job_finished);
+    OPJ_BOOL signal_job_finished,
+    opj_job_fn* job_fn,
+    void** user_data);
 
 opj_thread_pool_t* opj_thread_pool_create(int num_threads)
 {
@@ -667,16 +659,16 @@ static void opj_worker_thread_function(void* user_data)
     tls = opj_tls_new();
 
     while (OPJ_TRUE) {
-        opj_worker_thread_job_t* job = opj_thread_pool_get_next_job(tp, worker_thread,
-                                       job_finished);
-        if (job == NULL) {
+        opj_job_fn job_fn;
+        void* job_data;
+        if (!opj_thread_pool_get_next_job(tp, worker_thread, job_finished,
+                                          &job_fn, &job_data)) {
             break;
         }
 
-        if (job->job_fn) {
-            job->job_fn(job->user_data, tls);
+        if (job_fn) {
+            job_fn(job_data, tls);
         }
-        opj_free(job);
         job_finished = OPJ_TRUE;
     }
 
@@ -756,10 +748,12 @@ void opj_waiting()
 }
 */
 
-static opj_worker_thread_job_t* opj_thread_pool_get_next_job(
+static OPJ_BOOL opj_thread_pool_get_next_job(
     opj_thread_pool_t* tp,
     opj_worker_thread_t* worker_thread,
-    OPJ_BOOL signal_job_finished)
+    OPJ_BOOL signal_job_finished,
+    opj_job_fn* job_fn,
+    void** user_data)
 {
     while (OPJ_TRUE) {
         opj_job_list_t* top_job_iter;
@@ -777,39 +771,27 @@ static opj_worker_thread_job_t* opj_thread_pool_get_next_job(
 
         if (tp->state == OPJWTS_STOP) {
             opj_mutex_unlock(tp->mutex);
-            return NULL;
+            return OPJ_FALSE;
         }
         top_job_iter = tp->job_queue;
         if (top_job_iter) {
-            opj_worker_thread_job_t* job;
             tp->job_queue = top_job_iter->next;
 
-            job = top_job_iter->job;
+            *job_fn = top_job_iter->job_fn;
+            *user_data = top_job_iter->user_data;
             opj_mutex_unlock(tp->mutex);
             opj_free(top_job_iter);
-            return job;
+            return OPJ_TRUE;
         }
 
         /* opj_waiting(); */
         if (!worker_thread->marked_as_waiting) {
-            opj_worker_thread_list_t* item;
-
             worker_thread->marked_as_waiting = OPJ_TRUE;
             tp->waiting_worker_thread_count ++;
             assert(tp->waiting_worker_thread_count <= tp->worker_threads_count);
 
-            item = (opj_worker_thread_list_t*) opj_malloc(sizeof(opj_worker_thread_list_t));
-            if (item == NULL) {
-                tp->state = OPJWTS_ERROR;
-                opj_cond_signal(tp->cond);
-
-                opj_mutex_unlock(tp->mutex);
-                return NULL;
-            }
-
-            item->worker_thread = worker_thread;
-            item->next = tp->waiting_worker_thread_list;
-            tp->waiting_worker_thread_list = item;
+            worker_thread->next_waiting = tp->waiting_worker_thread_list;
+            tp->waiting_worker_thread_list = worker_thread;
         }
 
         /* printf("signaling that worker thread is ready\n"); */
@@ -832,19 +814,20 @@ static opj_worker_thread_job_t* opj_thread_pool_get_next_job(
 static OPJ_BOOL opj_thread_pool_run_queued_job(opj_thread_pool_t* tp)
 {
     opj_job_list_t* item = tp->job_queue;
-    opj_worker_thread_job_t* job;
+    opj_job_fn job_fn;
+    void* user_data;
 
     if (item == NULL) {
         return OPJ_FALSE;
     }
-    job = item->job;
+    job_fn = item->job_fn;
+    user_data = item->user_data;
     tp->job_queue = item->next;
     opj_mutex_unlock(tp->mutex);
     opj_free(item);
-    if (job->job_fn) {
-        job->job_fn(job->user_data, tp->tls);
+    if (job_fn) {
+        job_fn(user_data, tp->tls);
     }
-    opj_free(job);
     opj_mutex_lock(tp->mutex);
     tp->pending_jobs_count --;
     return OPJ_TRUE;
@@ -854,7 +837,6 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
                                     opj_job_fn job_fn,
                                     void* user_data)
 {
-    opj_worker_thread_job_t* job;
     opj_job_list_t* item;
 
     if (tp->mutex == NULL) {
@@ -862,19 +844,12 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
         return OPJ_TRUE;
     }
 
-    job = (opj_worker_thread_job_t*)opj_malloc(sizeof(opj_worker_thread_job_t));
-    if (job == NULL) {
-        return OPJ_FALSE;
-    }
-    job->job_fn = job_fn;
-    job->user_data = user_data;
-
     item = (opj_job_list_t*) opj_malloc(sizeof(opj_job_list_t));
     if (item == NULL) {
-        opj_free(job);
         return OPJ_FALSE;
     }
-    item->job = job;
+    item->job_fn = job_fn;
+    item->user_data = user_data;
 
     opj_mutex_lock(tp->mutex);
 
@@ -890,26 +865,19 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
     tp->pending_jobs_count ++;
 
     if (tp->waiting_worker_thread_list) {
-        opj_worker_thread_t* worker_thread;
-        opj_worker_thread_list_t* next;
-        opj_worker_thread_list_t* to_opj_free;
-
-        worker_thread = tp->waiting_worker_thread_list->worker_thread;
+        opj_worker_thread_t* worker_thread = tp->waiting_worker_thread_list;
 
         assert(worker_thread->marked_as_waiting);
         worker_thread->marked_as_waiting = OPJ_FALSE;
 
-        next = tp->waiting_worker_thread_list->next;
-        to_opj_free = tp->waiting_worker_thread_list;
-        tp->waiting_worker_thread_list = next;
+        tp->waiting_worker_thread_list = worker_thread->next_waiting;
+        worker_thread->next_waiting = NULL;
         tp->waiting_worker_thread_count --;
 
         opj_mutex_lock(worker_thread->mutex);
         opj_mutex_unlock(tp->mutex);
         opj_cond_signal(worker_thread->cond);
         opj_mutex_unlock(worker_thread->mutex);
-
-        opj_free(to_opj_free);
     } else {
         opj_mutex_unlock(tp->mutex);
     }
@@ -968,13 +936,6 @@ void opj_thread_pool_destroy(opj_thread_pool_t* tp)
         }
 
         opj_free(tp->worker_threads);
-
-        while (tp->waiting_worker_thread_list != NULL) {
-            opj_worker_thread_list_t* next = tp->waiting_worker_thread_list->next;
-            opj_free(tp->waiting_worker_thread_list);
-            tp->waiting_worker_thread_list = next;
-        }
-
         opj_cond_destroy(tp->cond);
     }
     opj_mutex_destroy(tp->mutex);

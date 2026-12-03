@@ -701,12 +701,18 @@ static void verify_irreversible_shapes(void) {
         }
     }
 
-    /* Multi-job fused gray8 (513x513 > 512x512 DWT threshold, odd scalar tail),
+    /* Multi-job fused 2D gray8: odd/even heights above the 512x512 DWT
+     * threshold (513x513, 513x514), wide-short shape (10500x26 -> dn=13,
+     * exercises max_jobs=dn/3 clamp, odd p0, and non-4-multiple band tails
+     * regardless of CPU count), 24x24 (16-SIMD + 8-scalar tail split),
      * 12-bit/16-bit signed & unsigned fused gray8, and flat/sparse empty
      * codeblocks in whole-tile and region decode. */
     {
         static const struct { unsigned w, h, prec, sgnd, flat; } gcases[] = {
             {513, 513, 8, 0, 0},
+            {513, 514, 8, 0, 0},
+            {10500, 26, 8, 0, 0},
+            {24, 24, 8, 0, 0},
             {69, 65, 12, 0, 0},
             {69, 65, 12, 1, 0},
             {69, 65, 16, 0, 0},
