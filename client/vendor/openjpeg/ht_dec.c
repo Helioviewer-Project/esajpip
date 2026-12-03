@@ -938,6 +938,14 @@ void frwd_read(frwd_struct_t *msp)
         val = msp->X != 0 ? 0xFFFFFFFFu : 0;
     }
 
+    /* Fast path: when no unstuff is pending and none of the 4 bytes is 0xFF,
+     * all 32 bits pass straight into msp->tmp without byte-by-byte bit packing. */
+    if (!msp->unstuff && (((~val) - 0x01010101u) & val & 0x80808080u) == 0) {
+        msp->tmp |= ((OPJ_UINT64)val) << msp->bits;
+        msp->bits += 32u;
+        return;
+    }
+
     // we accumulate in t and keep a count of the number of bits in bits
     bits = 8u - (msp->unstuff ? 1u : 0u);
     t = val & 0xFF;

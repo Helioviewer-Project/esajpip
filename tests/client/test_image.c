@@ -129,7 +129,7 @@ static void verify_header(const output *encoded, OPJ_UINT32 components, const OP
     opj_destroy_codec(codec);
 }
 
-static void encode(opj_image_t *input, output *out, int irreversible) {
+static void encode_mct(opj_image_t *input, output *out, int irreversible, int mct) {
     opj_codec_t *codec = opj_create_compress(OPJ_CODEC_J2K);
     opj_stream_t *stream = opj_stream_create(8192, OPJ_FALSE);
     check(codec != NULL && stream != NULL, "encoder allocation");
@@ -139,6 +139,7 @@ static void encode(opj_image_t *input, output *out, int irreversible) {
     parameters.tcp_numlayers = 1;
     parameters.cp_disto_alloc = 1;
     parameters.irreversible = irreversible;
+    parameters.tcp_mct = (input->numcomps == 3 && mct) ? 1 : 0;
     opj_stream_set_user_data(stream, out, NULL);
     opj_stream_set_write_function(stream, write_bytes);
     opj_stream_set_seek_function(stream, seek_bytes);
@@ -150,6 +151,10 @@ static void encode(opj_image_t *input, output *out, int irreversible) {
     opj_stream_destroy(stream);
     opj_destroy_codec(codec);
     verify_header(out, input->numcomps, NULL);
+}
+
+static void encode(opj_image_t *input, output *out, int irreversible) {
+    encode_mct(input, out, irreversible, 0);
 }
 
 static void verify_empty_prefix_layers(const output *encoded) {
@@ -552,6 +557,224 @@ static void verify_tag_tree_growth(void) {
     opj_tgt_destroy(decoder);
 }
 
+/* Odd/even 9/7 shapes (both grayscale fused gray8 and 3-component RGB/RGBA
+ * with MCT), multi-job DWT/MCT thresholds, 12/16-bit signed & unsigned gray8,
+ * and sparse/empty codeblocks must match across reductions, boundary-touching
+ * regions, RGBA packing, and worker counts. */
+static void verify_irreversible_shapes(void) {
+    static const unsigned shapes[][2] = {{13, 15}, {37, 29}, {71, 67}, {133, 48}};
+    output out = {malloc(2u << 20), 0, 0, 2u << 20};
+    check(out.data != NULL, "irreversible test output allocation");
+    for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; ++si) {
+        const unsigned w = shapes[si][0], h = shapes[si][1];
+        for (unsigned comps = 1; comps <= 3; comps += 2) {
+            opj_image_cmptparm_t parms[3];
+            memset(parms, 0, sizeof parms);
+            for (unsigned c = 0; c < comps; ++c) {
+                parms[c].dx = parms[c].dy = 1;
+                parms[c].w = w;
+                parms[c].h = h;
+                parms[c].prec = 8;
+            }
+            opj_image_t *input = opj_image_create(comps, parms,
+                comps == 1 ? OPJ_CLRSPC_GRAY : OPJ_CLRSPC_SRGB);
+            check(input != NULL, "irreversible image allocation");
+            input->x1 = w;
+            input->y1 = h;
+            uint32_t seed = (uint32_t)(si * 97u + comps * 13u + 1u);
+            for (unsigned c = 0; c < comps; ++c) {
+                for (unsigned i = 0; i < w * h; ++i) {
+                    seed = seed * 1103515245u + 12345u;
+                    input->comps[c].data[i] = (int)((seed >> 16) & 255u);
+                }
+            }
+            out.at = out.size = 0;
+            encode_mct(input, &out, 1, comps == 3);
+            opj_image_destroy(input);
+
+            const uint32_t regions[3][4] = {
+                {3, 2, w - 2, h - 3},
+                {0, 0, w - 1, h - 1},
+                {1, 1, w, h},
+            };
+            char error[256] = {0};
+            for (int reduce = 0; reduce <= 2; ++reduce) {
+                hvc_image ref;
+                check(hvc_openjpeg_decode(out.data, out.size, reduce, NULL, &ref,
+                    error, sizeof error) == 0, error);
+                for (size_t wi = 0; wi < sizeof worker_counts / sizeof *worker_counts; ++wi) {
+                    int threads = worker_counts[wi];
+                    if (threads && !opj_has_thread_support()) continue;
+                    hvc_decoder *dec = hvc_decoder_create(threads);
+                    check(dec != NULL, "irreversible decoder allocation");
+                    hvc_image got, part;
+                    check(hvc_openjpeg_decode_context(dec, out.data, out.size, reduce,
+                        NULL, &got, error, sizeof error) == 0, error);
+                    check(got.width == ref.width && got.height == ref.height &&
+                        got.components == (int)comps &&
+                        memcmp(got.pixels, ref.pixels,
+                               (size_t)got.width * got.height * comps) == 0,
+                        "irreversible whole-frame pixels differ");
+                    if (comps == 3) {
+                        size_t rgba_size = (size_t)ref.width * ref.height * 4u;
+                        uint8_t *rgba = malloc(rgba_size);
+                        check(rgba != NULL, "rgba buffer allocation");
+                        hvc_decoder_output(dec, rgba, rgba_size, 1);
+                        check(hvc_openjpeg_decode_context(dec, out.data, out.size, reduce,
+                            NULL, &got, error, sizeof error) == 0, error);
+                        for (size_t p = 0; p < (size_t)ref.width * ref.height; ++p) {
+                            check(rgba[p * 4 + 0] == ref.pixels[p * 3 + 0] &&
+                                  rgba[p * 4 + 1] == ref.pixels[p * 3 + 1] &&
+                                  rgba[p * 4 + 2] == ref.pixels[p * 3 + 2] &&
+                                  rgba[p * 4 + 3] == 255u,
+                                  "irreversible RGBA pixels differ from RGB");
+                        }
+                        free(rgba);
+                        hvc_decoder_output(dec, NULL, 0, 0);
+                    }
+                    for (size_t ri = 0; ri < 3; ++ri) {
+                        check(hvc_openjpeg_decode_region(dec, out.data, out.size, reduce,
+                            NULL, regions[ri], &part, error, sizeof error) == 0, error);
+                        for (unsigned y = 0; y < part.height; ++y) {
+                            check(memcmp(part.pixels + (size_t)y * part.width * comps,
+                                         ref.pixels + ((size_t)(part.y + y) * ref.width + part.x) * comps,
+                                         (size_t)part.width * comps) == 0,
+                                  "irreversible region pixels differ from whole frame");
+                        }
+                    }
+                    hvc_decoder_destroy(dec);
+                }
+                free(ref.pixels);
+            }
+        }
+    }
+
+    /* Odd-stride RGB with MCT enabled above the 131,072-sample MCT band-split
+     * threshold (513x257 = 131,841 samples): exercises unaligned row/band
+     * starts on both reversible 5/3 and irreversible 9/7, at r=0 and r=1. */
+    for (int irrev = 0; irrev <= 1; ++irrev) {
+        const unsigned w = 513, h = 257;
+        opj_image_cmptparm_t parms[3];
+        memset(parms, 0, sizeof parms);
+        for (unsigned c = 0; c < 3; ++c) {
+            parms[c].dx = parms[c].dy = 1;
+            parms[c].w = w;
+            parms[c].h = h;
+            parms[c].prec = 8;
+        }
+        opj_image_t *input = opj_image_create(3, parms, OPJ_CLRSPC_SRGB);
+        check(input != NULL, "odd-stride MCT image allocation");
+        input->x1 = w;
+        input->y1 = h;
+        uint32_t seed = (uint32_t)(irrev * 53u + 7u);
+        for (unsigned c = 0; c < 3; ++c) {
+            for (unsigned i = 0; i < w * h; ++i) {
+                seed = seed * 1103515245u + 12345u;
+                input->comps[c].data[i] = (int)((seed >> 16) & 255u);
+            }
+        }
+        out.at = out.size = 0;
+        encode_mct(input, &out, irrev, 1);
+        opj_image_destroy(input);
+
+        char error[256] = {0};
+        for (int reduce = 0; reduce <= 1; ++reduce) {
+            hvc_image ref;
+            check(hvc_openjpeg_decode(out.data, out.size, reduce, NULL, &ref,
+                error, sizeof error) == 0, error);
+            for (size_t wi = 0; wi < sizeof worker_counts / sizeof *worker_counts; ++wi) {
+                int threads = worker_counts[wi];
+                if (threads && !opj_has_thread_support()) continue;
+                hvc_decoder *dec = hvc_decoder_create(threads);
+                check(dec != NULL, "odd-stride MCT decoder allocation");
+                hvc_image got;
+                check(hvc_openjpeg_decode_context(dec, out.data, out.size, reduce,
+                    NULL, &got, error, sizeof error) == 0, error);
+                check(got.width == ref.width && got.height == ref.height &&
+                    got.components == 3 &&
+                    memcmp(got.pixels, ref.pixels,
+                           (size_t)got.width * got.height * 3u) == 0,
+                    "odd-stride MCT pixels differ across worker counts");
+                hvc_decoder_destroy(dec);
+            }
+            free(ref.pixels);
+        }
+    }
+
+    /* Multi-job fused gray8 (513x513 > 512x512 DWT threshold, odd scalar tail),
+     * 12-bit/16-bit signed & unsigned fused gray8, and flat/sparse empty
+     * codeblocks in whole-tile and region decode. */
+    {
+        static const struct { unsigned w, h, prec, sgnd, flat; } gcases[] = {
+            {513, 513, 8, 0, 0},
+            {69, 65, 12, 0, 0},
+            {69, 65, 12, 1, 0},
+            {69, 65, 16, 0, 0},
+            {69, 65, 16, 1, 0},
+            {129, 129, 8, 0, 1},
+        };
+        for (size_t gi = 0; gi < sizeof gcases / sizeof gcases[0]; ++gi) {
+            const unsigned w = gcases[gi].w, h = gcases[gi].h;
+            const unsigned prec = gcases[gi].prec, sgnd = gcases[gi].sgnd;
+            opj_image_cmptparm_t parm;
+            memset(&parm, 0, sizeof parm);
+            parm.dx = parm.dy = 1;
+            parm.w = w;
+            parm.h = h;
+            parm.prec = prec;
+            parm.sgnd = sgnd;
+            opj_image_t *input = opj_image_create(1, &parm, OPJ_CLRSPC_GRAY);
+            check(input != NULL, "gray8 edge case allocation");
+            input->x1 = w;
+            input->y1 = h;
+            uint32_t seed = (uint32_t)(gi * 131u + 17u);
+            const int lo = sgnd ? -(1 << (prec - 1u)) : 0;
+            const unsigned mask = (1u << prec) - 1u;
+            for (unsigned i = 0; i < w * h; ++i) {
+                if (gcases[gi].flat) {
+                    input->comps[0].data[i] = (i == 0) ? 200 : 0;
+                } else {
+                    seed = seed * 1103515245u + 12345u;
+                    input->comps[0].data[i] = lo + (int)((seed >> 8) & mask);
+                }
+            }
+            out.at = out.size = 0;
+            encode_mct(input, &out, 1, 0);
+            opj_image_destroy(input);
+
+            const uint32_t full_edge[4] = {1, 1, w, h};
+            char error[256] = {0};
+            hvc_image ref;
+            check(hvc_openjpeg_decode(out.data, out.size, 0, NULL, &ref,
+                error, sizeof error) == 0, error);
+            for (size_t wi = 0; wi < sizeof worker_counts / sizeof *worker_counts; ++wi) {
+                int threads = worker_counts[wi];
+                if (threads && !opj_has_thread_support()) continue;
+                hvc_decoder *dec = hvc_decoder_create(threads);
+                check(dec != NULL, "gray8 edge decoder allocation");
+                hvc_image got, part;
+                check(hvc_openjpeg_decode_context(dec, out.data, out.size, 0,
+                    NULL, &got, error, sizeof error) == 0, error);
+                check(got.width == ref.width && got.height == ref.height &&
+                    got.components == 1 &&
+                    memcmp(got.pixels, ref.pixels, (size_t)w * h) == 0,
+                    "gray8 edge whole-frame pixels differ");
+                check(hvc_openjpeg_decode_region(dec, out.data, out.size, 0,
+                    NULL, full_edge, &part, error, sizeof error) == 0, error);
+                for (unsigned y = 0; y < part.height; ++y) {
+                    check(memcmp(part.pixels + (size_t)y * part.width,
+                                 ref.pixels + (size_t)(part.y + y) * ref.width + part.x,
+                                 part.width) == 0,
+                          "gray8 edge region pixels differ from fused gray8");
+                }
+                hvc_decoder_destroy(dec);
+            }
+            free(ref.pixels);
+        }
+    }
+    free(out.data);
+}
+
 int main(void) {
     verify_tag_tree_growth();
     verify_codeblock_cache();
@@ -563,6 +786,7 @@ int main(void) {
     verify_channels();
     verify_unused_subsampling();
     verify_wide_rows();
+    verify_irreversible_shapes();
     verify_large_frame();
     return 0;
 }

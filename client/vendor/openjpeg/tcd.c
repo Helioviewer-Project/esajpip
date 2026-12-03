@@ -1562,6 +1562,7 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
     p_tcd->win_x1 = win_x1;
     p_tcd->win_y1 = win_y1;
     p_tcd->whole_tile_decoding = OPJ_TRUE;
+    p_tcd->gray8_done = OPJ_FALSE;
 
     opj_free(p_tcd->used_component);
     p_tcd->used_component = NULL;
@@ -2107,6 +2108,43 @@ static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
     return OPJ_TRUE;
 }
 
+typedef struct {
+    OPJ_INT32 *c0, *c1, *c2;
+    OPJ_UINT32 width, height, stride;
+    OPJ_BOOL reversible;
+} opj_mct_band_t;
+
+static void opj_mct_band_run(const opj_mct_band_t *b)
+{
+    if (b->stride == b->width) {
+        OPJ_SIZE_T n = (OPJ_SIZE_T)b->width * b->height;
+        if (b->reversible) {
+            opj_mct_decode(b->c0, b->c1, b->c2, n);
+        } else {
+            opj_mct_decode_real((OPJ_FLOAT32*)b->c0, (OPJ_FLOAT32*)b->c1,
+                                (OPJ_FLOAT32*)b->c2, n);
+        }
+    } else {
+        OPJ_UINT32 j;
+        OPJ_INT32 *r0 = b->c0, *r1 = b->c1, *r2 = b->c2;
+        for (j = 0; j < b->height; ++j, r0 += b->stride, r1 += b->stride, r2 += b->stride) {
+            if (b->reversible) {
+                opj_mct_decode(r0, r1, r2, b->width);
+            } else {
+                opj_mct_decode_real((OPJ_FLOAT32*)r0, (OPJ_FLOAT32*)r1,
+                                    (OPJ_FLOAT32*)r2, b->width);
+            }
+        }
+    }
+}
+
+static void opj_mct_band_job(void *user_data, opj_tls_t *tls)
+{
+    (void)tls;
+    opj_mct_band_run((const opj_mct_band_t *)user_data);
+    opj_free(user_data);
+}
+
 static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
 {
     opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
@@ -2114,6 +2152,7 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     opj_tcd_tilecomp_t * l_tile_comp = l_tile->comps;
     OPJ_SIZE_T l_samples;
     OPJ_UINT32 i;
+    OPJ_UINT32 l_dec_w = 0, l_dec_h = 0, l_row_stride = 0;
 
     if (l_tcp->mct == 0 || p_tcd->used_component != NULL) {
         return OPJ_TRUE;
@@ -2122,11 +2161,13 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     if (p_tcd->whole_tile_decoding) {
         opj_tcd_resolution_t* res_comp0 = l_tile->comps[0].resolutions +
                                           l_tile_comp->minimum_num_resolutions - 1;
+        opj_tcd_resolution_t* dec_res0 = l_tile->comps[0].resolutions +
+                                         p_tcd->image->comps[0].resno_decoded;
 
-        /* A bit inefficient: we process more data than needed if */
-        /* resno_decoded < l_tile_comp->minimum_num_resolutions-1, */
-        /* but we would need to take into account a stride then */
-        l_samples = (OPJ_SIZE_T)(res_comp0->x1 - res_comp0->x0) *
+        l_row_stride = (OPJ_UINT32)(res_comp0->x1 - res_comp0->x0);
+        l_dec_w = (OPJ_UINT32)(dec_res0->x1 - dec_res0->x0);
+        l_dec_h = (OPJ_UINT32)(dec_res0->y1 - dec_res0->y0);
+        l_samples = (OPJ_SIZE_T)l_row_stride *
                     (OPJ_SIZE_T)(res_comp0->y1 - res_comp0->y0);
         if (l_tile->numcomps >= 3) {
             if (l_tile_comp->minimum_num_resolutions !=
@@ -2156,13 +2197,21 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
                               "Tiles don't all have the same dimension. Skip the MCT step.\n");
                 return OPJ_FALSE;
             }
+            if ((OPJ_UINT32)(res_comp1->x1 - res_comp1->x0) != l_row_stride ||
+                    (OPJ_UINT32)(res_comp2->x1 - res_comp2->x0) != l_row_stride) {
+                /* Different row strides across components: fall back to full l_samples. */
+                l_dec_w = l_row_stride;
+                l_dec_h = (OPJ_UINT32)(res_comp0->y1 - res_comp0->y0);
+            }
         }
     } else {
         opj_tcd_resolution_t* res_comp0 = l_tile->comps[0].resolutions +
                                           p_tcd->image->comps[0].resno_decoded;
 
-        l_samples = (OPJ_SIZE_T)(res_comp0->win_x1 - res_comp0->win_x0) *
-                    (OPJ_SIZE_T)(res_comp0->win_y1 - res_comp0->win_y0);
+        l_dec_w = res_comp0->win_x1 - res_comp0->win_x0;
+        l_dec_h = res_comp0->win_y1 - res_comp0->win_y0;
+        l_row_stride = l_dec_w;
+        l_samples = (OPJ_SIZE_T)l_dec_w * (OPJ_SIZE_T)l_dec_h;
         if (l_tile->numcomps >= 3) {
             opj_tcd_resolution_t* res_comp1 = l_tile->comps[1].resolutions +
                                               p_tcd->image->comps[1].resno_decoded;
@@ -2221,31 +2270,52 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
             }
 
             opj_free(l_data);
-        } else {
-            if (l_tcp->tccps->qmfbid == 1) {
-                if (p_tcd->whole_tile_decoding) {
-                    opj_mct_decode(l_tile->comps[0].data,
-                                   l_tile->comps[1].data,
-                                   l_tile->comps[2].data,
-                                   l_samples);
-                } else {
-                    opj_mct_decode(l_tile->comps[0].data_win,
-                                   l_tile->comps[1].data_win,
-                                   l_tile->comps[2].data_win,
-                                   l_samples);
+        } else if (l_dec_w > 0 && l_dec_h > 0) {
+            int l_threads = opj_thread_pool_get_thread_count(p_tcd->thread_pool);
+            opj_mct_band_t b;
+            OPJ_UINT32 l_bands = 1, l_rows, j;
+
+            b.c0 = p_tcd->whole_tile_decoding ? l_tile->comps[0].data : l_tile->comps[0].data_win;
+            b.c1 = p_tcd->whole_tile_decoding ? l_tile->comps[1].data : l_tile->comps[1].data_win;
+            b.c2 = p_tcd->whole_tile_decoding ? l_tile->comps[2].data : l_tile->comps[2].data_win;
+            b.width = l_dec_w;
+            b.height = l_dec_h;
+            b.stride = l_row_stride;
+            b.reversible = l_tcp->tccps->qmfbid == 1;
+
+            if (l_threads > 1) {
+                OPJ_UINT64 dec_samples = (OPJ_UINT64)l_dec_w * l_dec_h;
+                l_bands = (OPJ_UINT32)l_threads * 2;
+                if (dec_samples / 65536 < l_bands) {
+                    l_bands = (OPJ_UINT32)(dec_samples / 65536);
                 }
+                l_bands = opj_uint_min(l_bands, l_dec_h);
+                if (l_bands == 0) {
+                    l_bands = 1;
+                }
+            }
+            if (l_bands <= 1) {
+                opj_mct_band_run(&b);
             } else {
-                if (p_tcd->whole_tile_decoding) {
-                    opj_mct_decode_real((OPJ_FLOAT32*)l_tile->comps[0].data,
-                                        (OPJ_FLOAT32*)l_tile->comps[1].data,
-                                        (OPJ_FLOAT32*)l_tile->comps[2].data,
-                                        l_samples);
-                } else {
-                    opj_mct_decode_real((OPJ_FLOAT32*)l_tile->comps[0].data_win,
-                                        (OPJ_FLOAT32*)l_tile->comps[1].data_win,
-                                        (OPJ_FLOAT32*)l_tile->comps[2].data_win,
-                                        l_samples);
+                l_rows = (l_dec_h + l_bands - 1) / l_bands;
+                for (j = 0; j < l_dec_h; j += l_rows) {
+                    opj_mct_band_t band = b, *job;
+                    OPJ_SIZE_T off = (OPJ_SIZE_T)j * l_row_stride;
+                    band.c0 = b.c0 + off;
+                    band.c1 = b.c1 + off;
+                    band.c2 = b.c2 + off;
+                    band.height = opj_uint_min(l_rows, l_dec_h - j);
+                    job = (opj_mct_band_t *)opj_malloc(sizeof(band));
+                    if (job) {
+                        *job = band;
+                        if (opj_thread_pool_submit_job(p_tcd->thread_pool, opj_mct_band_job, job)) {
+                            continue;
+                        }
+                        opj_free(job);
+                    }
+                    opj_mct_band_run(&band);
                 }
+                opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
             }
         }
     } else {
@@ -2465,6 +2535,9 @@ static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd)
         OPJ_UINT32 l_bands, l_rows, j;
 
         if (p_tcd->used_component != NULL && !p_tcd->used_component[compno]) {
+            continue;
+        }
+        if (p_tcd->gray8_done && compno == p_tcd->gray8_compno) {
             continue;
         }
 

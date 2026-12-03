@@ -293,6 +293,7 @@ typedef struct opj_tcd {
      * shifting the tile's samples in place. */
     OPJ_BYTE *gray8;
     OPJ_UINT32 gray8_compno;
+    OPJ_BOOL gray8_done;
 } opj_tcd_t;
 
 /**

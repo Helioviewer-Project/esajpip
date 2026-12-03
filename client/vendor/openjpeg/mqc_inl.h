@@ -162,17 +162,34 @@ static INLINE OPJ_BOOL opj_mqc_no_ff32(const OPJ_BYTE *p)
         } \
 }
 
+/* The left shift that brings a (1 to 0xffff) to at least 0x8000. */
+static INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT32 a)
+{
+#if defined(__GNUC__)
+    return (OPJ_UINT32)__builtin_clz(a) - 16U;
+#elif defined(_MSC_VER)
+    unsigned long msb;
+    _BitScanReverse(&msb, a);
+    return 15U - (OPJ_UINT32)msb;
+#else
+    OPJ_UINT32 n = 0;
+    for (; a < 0x8000; a <<= 1) {
+        ++n;
+    }
+    return n;
+#endif
+}
+
 /* For internal use of opj_mqc_decode_macro() */
 #define opj_mqc_renormd_macro(mqc, a, c, ct) \
 { \
-    do { \
-        if (ct == 0) { \
-            opj_mqc_bytein_macro(mqc, c, ct); \
-        } \
-        a <<= 1; \
-        c <<= 1; \
-        ct--; \
-    } while (a < 0x8000); \
+    const OPJ_UINT32 shift_ = opj_mqc_renorm_shift(a); \
+    if (shift_ > ct) { \
+        opj_mqc_bytein_macro(mqc, c, ct); \
+    } \
+    a <<= shift_; \
+    c <<= shift_; \
+    ct -= shift_; \
 }
 
 #define opj_mqc_decode_macro(d, mqc, curctx, a, c, ct) \
@@ -194,24 +211,6 @@ static INLINE OPJ_BOOL opj_mqc_no_ff32(const OPJ_BYTE *p)
             d = *(curctx) & 1; \
         } \
     } \
-}
-
-/* The left shift that brings a (1 to 0xffff) to at least 0x8000. */
-static INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT32 a)
-{
-#if defined(__GNUC__)
-    return (OPJ_UINT32)__builtin_clz(a) - 16U;
-#elif defined(_MSC_VER)
-    unsigned long msb;
-    _BitScanReverse(&msb, a);
-    return 15U - (OPJ_UINT32)msb;
-#else
-    OPJ_UINT32 n = 0;
-    for (; a < 0x8000; a <<= 1) {
-        ++n;
-    }
-    return n;
-#endif
 }
 
 /* The same decision as opj_mqc_decode_macro(), for contexts whose symbols are

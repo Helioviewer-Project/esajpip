@@ -37,6 +37,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#else
 #ifdef __SSE__
 #include <xmmintrin.h>
 #endif
@@ -45,6 +50,7 @@
 #endif
 #ifdef __SSE4_1__
 #include <smmintrin.h>
+#endif
 #endif
 
 #include "opj_includes.h"
@@ -72,7 +78,7 @@ const OPJ_FLOAT64 * opj_mct_get_mct_norms_real()
 /* <summary> */
 /* Forward reversible MCT. */
 /* </summary> */
-#ifdef __SSE2__
+#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE2__)
 void opj_mct_encode(
     OPJ_INT32* OPJ_RESTRICT c0,
     OPJ_INT32* OPJ_RESTRICT c1,
@@ -141,7 +147,7 @@ void opj_mct_encode(
 /* <summary> */
 /* Inverse reversible MCT. */
 /* </summary> */
-#ifdef __SSE2__
+#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE2__)
 void opj_mct_decode(
     OPJ_INT32* OPJ_RESTRICT c0,
     OPJ_INT32* OPJ_RESTRICT c1,
@@ -153,16 +159,16 @@ void opj_mct_decode(
 
     for (i = 0; i < (len & ~3U); i += 4) {
         __m128i r, g, b;
-        __m128i y = _mm_load_si128((const __m128i *) & (c0[i]));
-        __m128i u = _mm_load_si128((const __m128i *) & (c1[i]));
-        __m128i v = _mm_load_si128((const __m128i *) & (c2[i]));
+        __m128i y = _mm_loadu_si128((const __m128i *) & (c0[i]));
+        __m128i u = _mm_loadu_si128((const __m128i *) & (c1[i]));
+        __m128i v = _mm_loadu_si128((const __m128i *) & (c2[i]));
         g = y;
         g = _mm_sub_epi32(g, _mm_srai_epi32(_mm_add_epi32(u, v), 2));
         r = _mm_add_epi32(v, g);
         b = _mm_add_epi32(u, g);
-        _mm_store_si128((__m128i *) & (c0[i]), r);
-        _mm_store_si128((__m128i *) & (c1[i]), g);
-        _mm_store_si128((__m128i *) & (c2[i]), b);
+        _mm_storeu_si128((__m128i *) & (c0[i]), r);
+        _mm_storeu_si128((__m128i *) & (c1[i]), g);
+        _mm_storeu_si128((__m128i *) & (c2[i]), b);
     }
     for (; i < len; ++i) {
         OPJ_INT32 y = c0[i];
@@ -174,6 +180,60 @@ void opj_mct_decode(
         c0[i] = r;
         c1[i] = g;
         c2[i] = b;
+    }
+}
+#elif defined(__aarch64__)
+void opj_mct_decode(
+    OPJ_INT32* OPJ_RESTRICT c0,
+    OPJ_INT32* OPJ_RESTRICT c1,
+    OPJ_INT32* OPJ_RESTRICT c2,
+    OPJ_SIZE_T n)
+{
+    OPJ_SIZE_T i = 0;
+    for (; i + 4 <= n; i += 4) {
+        int32x4_t y = vld1q_s32(c0 + i);
+        int32x4_t u = vld1q_s32(c1 + i);
+        int32x4_t v = vld1q_s32(c2 + i);
+        int32x4_t g = vsubq_s32(y, vshrq_n_s32(vaddq_s32(u, v), 2));
+        vst1q_s32(c0 + i, vaddq_s32(v, g));
+        vst1q_s32(c1 + i, g);
+        vst1q_s32(c2 + i, vaddq_s32(u, g));
+    }
+    for (; i < n; ++i) {
+        OPJ_INT32 y = c0[i];
+        OPJ_INT32 u = c1[i];
+        OPJ_INT32 v = c2[i];
+        OPJ_INT32 g = y - ((u + v) >> 2);
+        c0[i] = v + g;
+        c1[i] = g;
+        c2[i] = u + g;
+    }
+}
+#elif defined(__wasm_simd128__)
+void opj_mct_decode(
+    OPJ_INT32* OPJ_RESTRICT c0,
+    OPJ_INT32* OPJ_RESTRICT c1,
+    OPJ_INT32* OPJ_RESTRICT c2,
+    OPJ_SIZE_T n)
+{
+    OPJ_SIZE_T i = 0;
+    for (; i + 4 <= n; i += 4) {
+        v128_t y = wasm_v128_load(c0 + i);
+        v128_t u = wasm_v128_load(c1 + i);
+        v128_t v = wasm_v128_load(c2 + i);
+        v128_t g = wasm_i32x4_sub(y, wasm_i32x4_shr(wasm_i32x4_add(u, v), 2));
+        wasm_v128_store(c0 + i, wasm_i32x4_add(v, g));
+        wasm_v128_store(c1 + i, g);
+        wasm_v128_store(c2 + i, wasm_i32x4_add(u, g));
+    }
+    for (; i < n; ++i) {
+        OPJ_INT32 y = c0[i];
+        OPJ_INT32 u = c1[i];
+        OPJ_INT32 v = c2[i];
+        OPJ_INT32 g = y - ((u + v) >> 2);
+        c0[i] = v + g;
+        c1[i] = g;
+        c2[i] = u + g;
     }
 }
 #else
@@ -216,7 +276,7 @@ void opj_mct_encode_real(
     OPJ_SIZE_T n)
 {
     OPJ_SIZE_T i;
-#ifdef __SSE__
+#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE__)
     const __m128 YR = _mm_set1_ps(0.299f);
     const __m128 YG = _mm_set1_ps(0.587f);
     const __m128 YB = _mm_set1_ps(0.114f);
@@ -286,7 +346,7 @@ void opj_mct_decode_real(
     OPJ_SIZE_T n)
 {
     OPJ_SIZE_T i;
-#ifdef __SSE__
+#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE__)
     __m128 vrv, vgu, vgv, vbu;
     vrv = _mm_set1_ps(1.402f);
     vgu = _mm_set1_ps(0.34413f);
@@ -296,33 +356,73 @@ void opj_mct_decode_real(
         __m128 vy, vu, vv;
         __m128 vr, vg, vb;
 
-        vy = _mm_load_ps(c0);
-        vu = _mm_load_ps(c1);
-        vv = _mm_load_ps(c2);
+        vy = _mm_loadu_ps(c0);
+        vu = _mm_loadu_ps(c1);
+        vv = _mm_loadu_ps(c2);
         vr = _mm_add_ps(vy, _mm_mul_ps(vv, vrv));
         vg = _mm_sub_ps(_mm_sub_ps(vy, _mm_mul_ps(vu, vgu)), _mm_mul_ps(vv, vgv));
         vb = _mm_add_ps(vy, _mm_mul_ps(vu, vbu));
-        _mm_store_ps(c0, vr);
-        _mm_store_ps(c1, vg);
-        _mm_store_ps(c2, vb);
+        _mm_storeu_ps(c0, vr);
+        _mm_storeu_ps(c1, vg);
+        _mm_storeu_ps(c2, vb);
         c0 += 4;
         c1 += 4;
         c2 += 4;
 
-        vy = _mm_load_ps(c0);
-        vu = _mm_load_ps(c1);
-        vv = _mm_load_ps(c2);
+        vy = _mm_loadu_ps(c0);
+        vu = _mm_loadu_ps(c1);
+        vv = _mm_loadu_ps(c2);
         vr = _mm_add_ps(vy, _mm_mul_ps(vv, vrv));
         vg = _mm_sub_ps(_mm_sub_ps(vy, _mm_mul_ps(vu, vgu)), _mm_mul_ps(vv, vgv));
         vb = _mm_add_ps(vy, _mm_mul_ps(vu, vbu));
-        _mm_store_ps(c0, vr);
-        _mm_store_ps(c1, vg);
-        _mm_store_ps(c2, vb);
+        _mm_storeu_ps(c0, vr);
+        _mm_storeu_ps(c1, vg);
+        _mm_storeu_ps(c2, vb);
         c0 += 4;
         c1 += 4;
         c2 += 4;
     }
     n &= 7;
+#elif defined(__aarch64__)
+    const float32x4_t vrv = vdupq_n_f32(1.402f);
+    const float32x4_t vgu = vdupq_n_f32(0.34413f);
+    const float32x4_t vgv = vdupq_n_f32(0.71414f);
+    const float32x4_t vbu = vdupq_n_f32(1.772f);
+    for (i = 0; i < (n >> 2); ++i) {
+        float32x4_t vy = vld1q_f32(c0);
+        float32x4_t vu = vld1q_f32(c1);
+        float32x4_t vv = vld1q_f32(c2);
+        float32x4_t vr = vaddq_f32(vy, vmulq_f32(vv, vrv));
+        float32x4_t vg = vsubq_f32(vsubq_f32(vy, vmulq_f32(vu, vgu)), vmulq_f32(vv, vgv));
+        float32x4_t vb = vaddq_f32(vy, vmulq_f32(vu, vbu));
+        vst1q_f32(c0, vr);
+        vst1q_f32(c1, vg);
+        vst1q_f32(c2, vb);
+        c0 += 4;
+        c1 += 4;
+        c2 += 4;
+    }
+    n &= 3;
+#elif defined(__wasm_simd128__)
+    const v128_t vrv = wasm_f32x4_splat(1.402f);
+    const v128_t vgu = wasm_f32x4_splat(0.34413f);
+    const v128_t vgv = wasm_f32x4_splat(0.71414f);
+    const v128_t vbu = wasm_f32x4_splat(1.772f);
+    for (i = 0; i < (n >> 2); ++i) {
+        v128_t vy = wasm_v128_load(c0);
+        v128_t vu = wasm_v128_load(c1);
+        v128_t vv = wasm_v128_load(c2);
+        v128_t vr = wasm_f32x4_add(vy, wasm_f32x4_mul(vv, vrv));
+        v128_t vg = wasm_f32x4_sub(wasm_f32x4_sub(vy, wasm_f32x4_mul(vu, vgu)), wasm_f32x4_mul(vv, vgv));
+        v128_t vb = wasm_f32x4_add(vy, wasm_f32x4_mul(vu, vbu));
+        wasm_v128_store(c0, vr);
+        wasm_v128_store(c1, vg);
+        wasm_v128_store(c2, vb);
+        c0 += 4;
+        c1 += 4;
+        c2 += 4;
+    }
+    n &= 3;
 #endif
     for (i = 0; i < n; ++i) {
         OPJ_FLOAT32 y = c0[i];

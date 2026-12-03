@@ -25,9 +25,10 @@ build for WebAssembly.
 
 ## Decoder optimizations
 
-Local changes touch `dwt.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`, `tgt.c`, `thread.c`,
-`mqc.c`, `mqc.h`, `mqc_inl.h` and `openjpeg.c` and add
-`wasm-dwt-simd.h`, `neon-dwt-simd.h` and `decoder_header.h`.
+Local changes touch `dwt.c`, `ht_dec.c`, `mct.c`, `mqc.c`, `mqc.h`,
+`mqc_inl.h`, `openjpeg.c`, `sparse_array.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`,
+`tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`, and
+`decoder_header.h`.
 `decoder_header.h` declares the scalar main-header coding accessor implemented
 in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
 `t1_cache.c` owns the bounded Tier-1 cache.
@@ -37,26 +38,60 @@ in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
 `tcd.c` splits the DC shift, rounding and clamping of decoded samples into row
 bands on the decoder's thread pool and rounds irreversible samples with
 WebAssembly SIMD, SSE2 or NEON, with the same results as `lrintf`.
-For a supported whole-tile grayscale decode, the `gray8` and `gray8_compno`
-fields in `tcd.h` select caller-owned byte output. The DC shift packs that
-selected plane directly, bypassing its ordinary integer sample output.
+It also splits reversible and irreversible MCT decoding across row bands on the
+thread pool and processes only the decoded resolution width/height when
+`resno_decoded` matches across components with equal row strides (custom MCT
+still processes full `l_samples`). `mct.c` uses unaligned SSE/SSE2 loads and
+stores in the inverse MCT kernels (allowing unaligned row/band offsets) and adds
+AArch64 NEON and WebAssembly SIMD128 kernels alongside them while preserving
+exact floating-point operation order.
+For a supported whole-tile grayscale decode, the `gray8`, `gray8_compno`, and
+`gray8_done` fields in `tcd.h` select caller-owned byte output. When irreversible
+9/7 vertical DWT runs on the final resolution level with `mct == 0`,
+8-to-16-bit precision, supported DC shift, `numres > 1`, even vertical origin
+(`cas == 0`), and `rh >= 12`, `dwt.c` fuses rounding (assuming the default
+IEEE-754 round-to-nearest-even mode), clamping, shifting, and 8-bit packing
+directly into `gray8` (buffering 64-byte rows before flushing) and sets
+`gray8_done` so `opj_tcd_dc_level_shift_decode` skips that component; otherwise
+the DC shift packs that selected plane directly, bypassing integer writeback.
 The buffer must remain writable through decode completion; see
 `opj_decoder_gray8_output` in `decoder_workspace.h` for the lifetime contract.
 `neon-dwt-simd.h` maps the DWT's SSE kernels to AArch64 NEON, as
 `wasm-dwt-simd.h` does for WebAssembly, and `dwt.c` transposes four rows at a
 time with SSE or NEON as it does with WebAssembly SIMD.
-The irreversible vertical pass loads and stores four 8-column strips row by
-row, so that rows a power-of-two stride apart do not refetch each cache line.
-For rows at least 16,384 samples wide, the horizontal 9/7 pass runs lifting
-steps in chunks while loading the row buffer.
-They preserve scalar tails and floating-point operation order;
-compile without fast-math or fused multiply-add (`-ffp-contract=off`).
+For whole-tile irreversible 9/7 transforms with even origin (`cas == 0`,
+dimension `>= 12`), `dwt.c` runs single-pass register-pipelined horizontal (4
+rows with SIMD transpose, or 1 row scalar) and in-place vertical (32-column
+strips with a 4-row L1 state window) lifting, keeping all four lifting steps in
+registers/L1 without multi-pass sweeps over the full wavelet buffer.
+For odd origins (`cas == 1`), vertical lifting still uses the 4-strip path,
+`opj_v8dwt_interleave_h` uses unaligned 4x4 SIMD transposes regardless of
+pointer alignment, and rows at least 16,384 samples wide still use chunked
+lifting.
+All paths preserve scalar tails and exact IEEE-754 floating-point operation
+order; compile without fast-math or fused multiply-add (`-ffp-contract=off`).
+For partial/region 9/7 decoding, `opj_v8dwt_interleave_partial_h` batches
+multi-row reads into two sparse-array calls and `sparse_array.c` adds
+power-of-two block coordinate shifts, literal 4- and 8-element copy/zero fast
+paths, full-block uninitialized allocation when overwritten wholesale, and
+portable 4x4 SIMD transpose paths (SSE2, NEON, WebAssembly SIMD128) for
+column-major reads and writes.
 `tgt.c` allocates each tag tree and its initial nodes together. Larger replacement
 node arrays use separate allocations, with ordinary resize and destruction.
 The decoder creates absent trees only when a packet header is nonempty. Existing
 trees are still reset and resized for each tile; the encoder creates them eagerly.
-`mqc.c`, `mqc.h` and `mqc_inl.h` use packed decoder states and a 64-bit
-reservoir; PTERM checks reconcile buffered input through `opj_mqc_dec_unread`.
+`mqc.c`, `mqc.h` and `mqc_inl.h` use packed decoder states, single-shift `clz`
+renormalization, and a 64-bit reservoir; PTERM checks reconcile buffered input
+through `opj_mqc_dec_unread`.
+`t1.c` caches the zero-coding orientation LUT across Tier-1 passes, uses the
+branchless MQ path for uniform run-length decoding, avoids redundant `t1->data`
+zero-fills when reusing cached or region-allocated buffers, fast-paths empty
+codeblocks (`opj_t1_cblk_is_empty` skips allocation and sparse-array insertion
+during partial decoding, and zeroes tile rectangles directly during whole-tile
+decoding without Tier-1 buffer clears or dequantization), and vectorizes
+partial-decode 9/7 dequantization with NEON and WebAssembly SIMD128 alongside
+SSE2. `ht_dec.c` adds a 4-byte fast path in `frwd_read` when no unstuffing is
+pending and no byte is `0xFF`.
 `thread.c` lets the coordinator run queued jobs while waiting or under queue
 backpressure. Tier-1 isolates compressed input whenever any worker exists,
 because the coordinator and that worker can decode adjacent blocks together.

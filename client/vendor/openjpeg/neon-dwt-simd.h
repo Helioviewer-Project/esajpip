@@ -10,6 +10,8 @@ typedef int32x4_t __m128i;
 #define _mm_add_ps vaddq_f32
 #define _mm_mul_ps vmulq_f32
 #define _mm_set1_ps vdupq_n_f32
+#define _mm_loadu_ps(p) vld1q_f32((const float *)(p))
+#define _mm_storeu_ps(p, v) vst1q_f32((float *)(p), (v))
 static inline float32x4_t hvc_neon_set_ps(float d, float c, float b, float a)
 {
     float values[4] = {a, b, c, d};
