@@ -4,7 +4,11 @@
  * Kept local to dwt.c; this does not claim an x86 target to other source files. */
 #ifndef HVC_NEON_DWT_SIMD_H
 #define HVC_NEON_DWT_SIMD_H
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
+#endif
 typedef float32x4_t __m128;
 typedef int32x4_t __m128i;
 #define _mm_add_ps vaddq_f32

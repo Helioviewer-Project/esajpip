@@ -45,16 +45,17 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
     return wasm_i32x4_trunc_sat_f32x4(
                wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(x), lo), hi));
 }
-static inline void opj_simd_store_u8x16(uint8_t *dst,
-                                        opj_simd_i32x4_t v0, opj_simd_i32x4_t v1,
-                                        opj_simd_i32x4_t v2, opj_simd_i32x4_t v3)
-{
-    wasm_v128_store(dst, wasm_u8x16_narrow_i16x8(
-                        wasm_i16x8_narrow_i32x4(v0, v1),
-                        wasm_i16x8_narrow_i32x4(v2, v3)));
-}
-#elif defined(__aarch64__)
+#define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
+    wasm_v128_store((dst), wasm_u8x16_narrow_i16x8( \
+                        wasm_i16x8_narrow_i32x4((v0), (v1)), \
+                        wasm_i16x8_narrow_i32x4((v2), (v3))))
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
+#endif
+#define OPJ_SIMD_NEON 1
 #define OPJ_SIMD_128 1
 #define OPJ_SIMD_F32 1
 typedef int32x4_t opj_simd_i32x4_t;
@@ -87,14 +88,10 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
 {
     return vcvtnq_s32_f32(vminq_f32(vmaxq_f32(x, lo), hi));
 }
-static inline void opj_simd_store_u8x16(uint8_t *dst,
-                                        opj_simd_i32x4_t v0, opj_simd_i32x4_t v1,
-                                        opj_simd_i32x4_t v2, opj_simd_i32x4_t v3)
-{
-    vst1q_u8(dst, vcombine_u8(
-                 vqmovun_s16(vcombine_s16(vmovn_s32(v0), vmovn_s32(v1))),
-                 vqmovun_s16(vcombine_s16(vmovn_s32(v2), vmovn_s32(v3)))));
-}
+#define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
+    vst1q_u8((dst), vcombine_u8( \
+                 vqmovun_s16(vcombine_s16(vmovn_s32(v0), vmovn_s32(v1))), \
+                 vqmovun_s16(vcombine_s16(vmovn_s32(v2), vmovn_s32(v3)))))
 #elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define OPJ_SIMD_128 1
@@ -133,14 +130,10 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
 {
     return _mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(x, lo), hi));
 }
-static inline void opj_simd_store_u8x16(uint8_t *dst,
-                                        opj_simd_i32x4_t v0, opj_simd_i32x4_t v1,
-                                        opj_simd_i32x4_t v2, opj_simd_i32x4_t v3)
-{
-    _mm_storeu_si128((__m128i *)dst,
-                     _mm_packus_epi16(_mm_packs_epi32(v0, v1),
-                                      _mm_packs_epi32(v2, v3)));
-}
+#define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
+    _mm_storeu_si128((__m128i *)(dst), \
+                     _mm_packus_epi16(_mm_packs_epi32((v0), (v1)), \
+                                      _mm_packs_epi32((v2), (v3))))
 #elif defined(__SSE__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
 #include <xmmintrin.h>
 #define OPJ_SIMD_F32 1

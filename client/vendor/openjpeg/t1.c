@@ -1926,20 +1926,10 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
                 ptr_out[i] = ptr_in[i] / 2;
             }
 #else
-            i = 0;
-            for (; i < (cblk_w & ~(OPJ_UINT32)3U); i += 4U) {
-                OPJ_INT32 tmp0 = datap[(j * cblk_w) + i + 0U];
-                OPJ_INT32 tmp1 = datap[(j * cblk_w) + i + 1U];
-                OPJ_INT32 tmp2 = datap[(j * cblk_w) + i + 2U];
-                OPJ_INT32 tmp3 = datap[(j * cblk_w) + i + 3U];
-                ((OPJ_INT32*)tiledp)[(j * (OPJ_SIZE_T)tile_w) + i + 0U] = tmp0 / 2;
-                ((OPJ_INT32*)tiledp)[(j * (OPJ_SIZE_T)tile_w) + i + 1U] = tmp1 / 2;
-                ((OPJ_INT32*)tiledp)[(j * (OPJ_SIZE_T)tile_w) + i + 2U] = tmp2 / 2;
-                ((OPJ_INT32*)tiledp)[(j * (OPJ_SIZE_T)tile_w) + i + 3U] = tmp3 / 2;
-            }
-            for (; i < cblk_w; ++i) {
-                OPJ_INT32 tmp = datap[(j * cblk_w) + i];
-                ((OPJ_INT32*)tiledp)[(j * (OPJ_SIZE_T)tile_w) + i] = tmp / 2;
+            const OPJ_INT32* OPJ_RESTRICT ptr_in = datap + (OPJ_SIZE_T)j * cblk_w;
+            OPJ_INT32* OPJ_RESTRICT ptr_out = tiledp + (OPJ_SIZE_T)j * tile_w;
+            for (i = 0; i < cblk_w; ++i) {
+                ptr_out[i] = ptr_in[i] / 2;
             }
 #endif
         }

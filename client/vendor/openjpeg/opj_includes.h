@@ -152,6 +152,8 @@ static INLINE long opj_lrintf(float f)
     };
 
     return i;
+#elif defined(_M_ARM64)
+    return lrintf(f);
 #else
     return (long)((f>0.0f) ? (f + 0.5f) : (f - 0.5f));
 #endif

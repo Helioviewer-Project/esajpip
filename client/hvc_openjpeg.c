@@ -10,8 +10,13 @@
 #include "decoder_header.h"
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
+#endif
+#define HVC_OPENJPEG_NEON 1
 #elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define HVC_OPENJPEG_SSE2 1
@@ -183,7 +188,7 @@ static void pack_rgb(const opj_image_comp_t *const comps[3], size_t start, size_
     size_t i = 0;
 
     if (p0 == p1 && p1 == p2 && (stride == 3 || stride == 4)) {
-#if defined(__aarch64__)
+#if defined(HVC_OPENJPEG_NEON)
         int32x4_t vb0 = vdupq_n_s32(b0), vb1 = vdupq_n_s32(b1), vb2 = vdupq_n_s32(b2);
         int32x4_t vsh = vdupq_n_s32(8 - p0);
         uint8x16_t va = vdupq_n_u8(255);
@@ -269,37 +274,52 @@ static void pack_rgb(const opj_image_comp_t *const comps[3], size_t start, size_
             }
         }
 #elif defined(HVC_OPENJPEG_SSE2)
-        if (stride == 4) {
-            __m128i vb0 = _mm_set1_epi32(b0), vb1 = _mm_set1_epi32(b1), vb2 = _mm_set1_epi32(b2);
-            __m128i va = _mm_set1_epi8((char)-1);
-            __m128i vshr = _mm_cvtsi32_si128(p0 > 8 ? p0 - 8 : 0);
-            __m128i vshl = _mm_cvtsi32_si128(p0 < 8 ? 8 - p0 : 0);
-            for (; i + 16 <= count; i += 16) {
-                __m128i r[4], g[4], u[4];
-                for (int k = 0; k < 4; ++k) {
-                    r[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d0 + i + 4 * k)), vb0);
-                    g[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d1 + i + 4 * k)), vb1);
-                    u[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d2 + i + 4 * k)), vb2);
-                    if (p0 > 8) {
-                        r[k] = _mm_srl_epi32(r[k], vshr);
-                        g[k] = _mm_srl_epi32(g[k], vshr);
-                        u[k] = _mm_srl_epi32(u[k], vshr);
-                    } else if (p0 < 8) {
-                        r[k] = _mm_sll_epi32(r[k], vshl);
-                        g[k] = _mm_sll_epi32(g[k], vshl);
-                        u[k] = _mm_sll_epi32(u[k], vshl);
-                    }
+        __m128i vb0 = _mm_set1_epi32(b0), vb1 = _mm_set1_epi32(b1), vb2 = _mm_set1_epi32(b2);
+        __m128i va = _mm_set1_epi8((char)-1);
+        __m128i vshr = _mm_cvtsi32_si128(p0 > 8 ? p0 - 8 : 0);
+        __m128i vshl = _mm_cvtsi32_si128(p0 < 8 ? 8 - p0 : 0);
+        for (; i + 16 <= count; i += 16) {
+            __m128i r[4], g[4], u[4];
+            for (int k = 0; k < 4; ++k) {
+                r[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d0 + i + 4 * k)), vb0);
+                g[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d1 + i + 4 * k)), vb1);
+                u[k] = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(d2 + i + 4 * k)), vb2);
+                if (p0 > 8) {
+                    r[k] = _mm_srl_epi32(r[k], vshr);
+                    g[k] = _mm_srl_epi32(g[k], vshr);
+                    u[k] = _mm_srl_epi32(u[k], vshr);
+                } else if (p0 < 8) {
+                    r[k] = _mm_sll_epi32(r[k], vshl);
+                    g[k] = _mm_sll_epi32(g[k], vshl);
+                    u[k] = _mm_sll_epi32(u[k], vshl);
                 }
-                __m128i r8 = _mm_packus_epi16(_mm_packs_epi32(r[0], r[1]), _mm_packs_epi32(r[2], r[3]));
-                __m128i g8 = _mm_packus_epi16(_mm_packs_epi32(g[0], g[1]), _mm_packs_epi32(g[2], g[3]));
-                __m128i b8 = _mm_packus_epi16(_mm_packs_epi32(u[0], u[1]), _mm_packs_epi32(u[2], u[3]));
-                __m128i rg0 = _mm_unpacklo_epi8(r8, g8), rg1 = _mm_unpackhi_epi8(r8, g8);
-                __m128i ba0 = _mm_unpacklo_epi8(b8, va), ba1 = _mm_unpackhi_epi8(b8, va);
+            }
+            __m128i r8 = _mm_packus_epi16(_mm_packs_epi32(r[0], r[1]), _mm_packs_epi32(r[2], r[3]));
+            __m128i g8 = _mm_packus_epi16(_mm_packs_epi32(g[0], g[1]), _mm_packs_epi32(g[2], g[3]));
+            __m128i b8 = _mm_packus_epi16(_mm_packs_epi32(u[0], u[1]), _mm_packs_epi32(u[2], u[3]));
+            __m128i rg0 = _mm_unpacklo_epi8(r8, g8), rg1 = _mm_unpackhi_epi8(r8, g8);
+            __m128i ba0 = _mm_unpacklo_epi8(b8, va), ba1 = _mm_unpackhi_epi8(b8, va);
+            __m128i p_0 = _mm_unpacklo_epi16(rg0, ba0);
+            __m128i p_1 = _mm_unpackhi_epi16(rg0, ba0);
+            __m128i p_2 = _mm_unpacklo_epi16(rg1, ba1);
+            __m128i p_3 = _mm_unpackhi_epi16(rg1, ba1);
+            if (stride == 4) {
                 uint8_t *dst = out + i * 4;
-                _mm_storeu_si128((__m128i *)(dst +  0), _mm_unpacklo_epi16(rg0, ba0));
-                _mm_storeu_si128((__m128i *)(dst + 16), _mm_unpackhi_epi16(rg0, ba0));
-                _mm_storeu_si128((__m128i *)(dst + 32), _mm_unpacklo_epi16(rg1, ba1));
-                _mm_storeu_si128((__m128i *)(dst + 48), _mm_unpackhi_epi16(rg1, ba1));
+                _mm_storeu_si128((__m128i *)(dst +  0), p_0);
+                _mm_storeu_si128((__m128i *)(dst + 16), p_1);
+                _mm_storeu_si128((__m128i *)(dst + 32), p_2);
+                _mm_storeu_si128((__m128i *)(dst + 48), p_3);
+            } else {
+                uint32_t px[16];
+                uint8_t *dst = out + i * 3;
+                _mm_storeu_si128((__m128i *)(px +  0), p_0);
+                _mm_storeu_si128((__m128i *)(px +  4), p_1);
+                _mm_storeu_si128((__m128i *)(px +  8), p_2);
+                _mm_storeu_si128((__m128i *)(px + 12), p_3);
+                for (int k = 0; k < 15; ++k) memcpy(dst + k * 3, &px[k], 4);
+                dst[45] = (uint8_t)px[15];
+                dst[46] = (uint8_t)(px[15] >> 8);
+                dst[47] = (uint8_t)(px[15] >> 16);
             }
         }
 #endif

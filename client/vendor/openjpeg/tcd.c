@@ -2388,7 +2388,10 @@ static void opj_dc_shift_run(const opj_dc_shift_band_t *b,
         OPJ_FLOAT32 l_value = *((const OPJ_FLOAT32 *)(src + i));
         if (l_value > (OPJ_FLOAT32)INT_MAX) {
             dst[i] = b->max;
-        } else if (l_value < INT_MIN) {
+        } else if (l_value == (OPJ_FLOAT32)INT_MAX) {
+            dst[i] = (OPJ_INT32)opj_int64_clamp((OPJ_INT64)INT_MAX + 1 + b->shift,
+                                                b->min, b->max);
+        } else if (l_value < (OPJ_FLOAT32)INT_MIN) {
             dst[i] = b->min;
         } else {
             /* Do addition on int64 to avoid overflows */

@@ -63,7 +63,7 @@ const OPJ_FLOAT64 * opj_mct_get_mct_norms_real()
 /* <summary> */
 /* Forward reversible MCT. */
 /* </summary> */
-#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE2__)
+#if !defined(__wasm_simd128__) && !defined(OPJ_SIMD_NEON) && defined(__SSE2__)
 void opj_mct_encode(
     OPJ_INT32* OPJ_RESTRICT c0,
     OPJ_INT32* OPJ_RESTRICT c1,
@@ -179,7 +179,7 @@ void opj_mct_encode_real(
     OPJ_SIZE_T n)
 {
     OPJ_SIZE_T i;
-#if !defined(__wasm_simd128__) && !defined(__aarch64__) && defined(__SSE__)
+#if !defined(__wasm_simd128__) && !defined(OPJ_SIMD_NEON) && defined(__SSE__)
     const __m128 YR = _mm_set1_ps(0.299f);
     const __m128 YG = _mm_set1_ps(0.587f);
     const __m128 YB = _mm_set1_ps(0.114f);

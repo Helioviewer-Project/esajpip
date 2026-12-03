@@ -49,7 +49,7 @@
 #define OPJ_DWT_SIMD_F32
 #define OPJ_DWT_SIMD_I32
 #define HVC_DWT_TRANSPOSE4
-#elif defined(__aarch64__)
+#elif defined(OPJ_SIMD_NEON)
 #include "neon-dwt-simd.h"
 #define OPJ_DWT_SIMD_F32
 #define OPJ_DWT_SIMD_I32
@@ -611,7 +611,7 @@ static void opj_idwt53_h_cas0_to(OPJ_INT32* OPJ_RESTRICT out,
             const __m128i hf1 = _mm_loadu_si128((const __m128i*)(in_odd + 1));
             const __m128i even = _mm_sub_epi32(lf,
                                  _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(hf0, hf1), two), 2));
-#if defined(__aarch64__)
+#if defined(OPJ_SIMD_NEON)
             const __m128i even_m1 = vextq_s32(prev_v, even, 3);
 #elif defined(__wasm_simd128__)
             const __m128i even_m1 = wasm_i32x4_shuffle(prev_v, even, 3, 4, 5, 6);
@@ -621,7 +621,7 @@ static void opj_idwt53_h_cas0_to(OPJ_INT32* OPJ_RESTRICT out,
 #endif
             const __m128i odd = _mm_add_epi32(hf0,
                                 _mm_srai_epi32(_mm_add_epi32(even_m1, even), 1));
-#if defined(__aarch64__)
+#if defined(OPJ_SIMD_NEON)
             int32x4x2_t pair = {{ even_m1, odd }};
             vst2q_s32(out_ptr, pair);
 #else
@@ -633,7 +633,7 @@ static void opj_idwt53_h_cas0_to(OPJ_INT32* OPJ_RESTRICT out,
             in_even += 4;
             in_odd += 4;
         }
-#if defined(__aarch64__)
+#if defined(OPJ_SIMD_NEON)
         prev_even = vgetq_lane_s32(prev_v, 3);
 #elif defined(__wasm_simd128__)
         prev_even = wasm_i32x4_extract_lane(prev_v, 3);
@@ -3600,7 +3600,7 @@ static void opj_dwt_transpose4(const OPJ_FLOAT32 *src, OPJ_SIZE_T ss,
     wasm_v128_store(dst + 2 * ds, o2);
     wasm_v128_store(dst + 3 * ds, o3);
 }
-#elif defined(__aarch64__)
+#elif defined(OPJ_SIMD_NEON)
 static INLINE void opj_dwt_transpose4_vecs(float32x4_t a, float32x4_t b,
         float32x4_t c, float32x4_t d,
         float32x4_t *o0, float32x4_t *o1, float32x4_t *o2, float32x4_t *o3)

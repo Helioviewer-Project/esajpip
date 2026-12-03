@@ -26,7 +26,7 @@ build for WebAssembly.
 ## Decoder optimizations
 
 Local changes touch `dwt.c`, `ht_dec.c`, `mct.c`, `mqc.c`, `mqc.h`,
-`mqc_inl.h`, `openjpeg.c`, `sparse_array.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`,
+`mqc_inl.h`, `openjpeg.c`, `opj_includes.h`, `sparse_array.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`,
 `tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`,
 `simd_128.h`, and `decoder_header.h`.
 `decoder_header.h` declares the scalar main-header coding accessor implemented

@@ -48,7 +48,7 @@ static INLINE void opj_sa_transpose4_i32(const OPJ_INT32* src, OPJ_SIZE_T ss,
     wasm_v128_store(dst + ds, wasm_i32x4_shuffle(ab0, cd0, 2, 3, 6, 7));
     wasm_v128_store(dst + 2 * ds, wasm_i32x4_shuffle(ab1, cd1, 0, 1, 4, 5));
     wasm_v128_store(dst + 3 * ds, wasm_i32x4_shuffle(ab1, cd1, 2, 3, 6, 7));
-#elif defined(__aarch64__)
+#elif defined(OPJ_SIMD_NEON)
     int32x4_t a = vld1q_s32(src), b = vld1q_s32(src + ss);
     int32x4_t c = vld1q_s32(src + 2 * ss), d = vld1q_s32(src + 3 * ss);
     int32x4_t ab0 = vzip1q_s32(a, b), ab1 = vzip2q_s32(a, b);
