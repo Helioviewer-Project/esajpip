@@ -20,6 +20,7 @@ static inline float32x4_t hvc_neon_set_ps(float d, float c, float b, float a)
 #define _mm_set_ps hvc_neon_set_ps
 #define _mm_add_epi32 vaddq_s32
 #define _mm_sub_epi32 vsubq_s32
+#define _mm_and_si128 vandq_s32
 #define _mm_srai_epi32 vshrq_n_s32
 #define _mm_set1_epi32 vdupq_n_s32
 #define _mm_load_si128(p) vld1q_s32((const int32_t *)(p))

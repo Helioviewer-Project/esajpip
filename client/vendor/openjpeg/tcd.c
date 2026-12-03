@@ -2354,6 +2354,17 @@ static void opj_dc_shift_pack_row(const OPJ_INT32 *row, OPJ_UINT32 width,
     }
 }
 
+#if defined(__SSE2__) && !defined(__aarch64__) && !defined(__wasm_simd128__)
+static INLINE __m128i opj_dc_sse2_clamp_i32(__m128i x, __m128i lo, __m128i hi)
+{
+    __m128i m_lo = _mm_cmpgt_epi32(x, lo);
+    __m128i m_hi;
+    x = _mm_or_si128(_mm_and_si128(m_lo, x), _mm_andnot_si128(m_lo, lo));
+    m_hi = _mm_cmpgt_epi32(hi, x);
+    return _mm_or_si128(_mm_and_si128(m_hi, x), _mm_andnot_si128(m_hi, hi));
+}
+#endif
+
 /* DC shift, rounding and clamping of n samples from src to dst, which may be
  * the same. */
 static void opj_dc_shift_run(const opj_dc_shift_band_t *b,
@@ -2361,9 +2372,38 @@ static void opj_dc_shift_run(const opj_dc_shift_band_t *b,
 {
     OPJ_UINT32 i = 0;
     if (b->reversible) {
+        if (b->vector) {
+#if defined(__wasm_simd128__)
+            v128_t lo = wasm_i32x4_splat(b->min - b->shift);
+            v128_t hi = wasm_i32x4_splat(b->max - b->shift);
+            v128_t shift = wasm_i32x4_splat(b->shift);
+            for (; i + 4 <= n; i += 4) {
+                v128_t value = wasm_v128_load(src + i);
+                value = wasm_i32x4_min(wasm_i32x4_max(value, lo), hi);
+                wasm_v128_store(dst + i, wasm_i32x4_add(value, shift));
+            }
+#elif defined(__SSE2__)
+            __m128i lo = _mm_set1_epi32(b->min - b->shift);
+            __m128i hi = _mm_set1_epi32(b->max - b->shift);
+            __m128i shift = _mm_set1_epi32(b->shift);
+            for (; i + 4 <= n; i += 4) {
+                __m128i value = _mm_loadu_si128((const __m128i *)(src + i));
+                value = opj_dc_sse2_clamp_i32(value, lo, hi);
+                _mm_storeu_si128((__m128i *)(dst + i), _mm_add_epi32(value, shift));
+            }
+#elif defined(__aarch64__)
+            int32x4_t lo = vdupq_n_s32(b->min - b->shift);
+            int32x4_t hi = vdupq_n_s32(b->max - b->shift);
+            int32x4_t shift = vdupq_n_s32(b->shift);
+            for (; i + 4 <= n; i += 4) {
+                int32x4_t value = vld1q_s32(src + i);
+                value = vminq_s32(vmaxq_s32(value, lo), hi);
+                vst1q_s32(dst + i, vaddq_s32(value, shift));
+            }
+#endif
+        }
         for (; i < n; ++i) {
-            /* TODO: do addition on int64 ? */
-            dst[i] = opj_int_clamp(src[i] + b->shift, b->min, b->max);
+            dst[i] = (OPJ_INT32)opj_int64_clamp((OPJ_INT64)src[i] + b->shift, b->min, b->max);
         }
         return;
     }
@@ -2423,8 +2463,62 @@ static OPJ_UINT32 opj_dc_shift_gray8_run(const opj_dc_shift_band_t *b,
                                          OPJ_UINT32 n)
 {
     OPJ_UINT32 i = 0, k;
-    if (b->reversible || !b->vector || b->prec < 8) {
+    if (!b->vector || b->prec < 8) {
         return 0;
+    }
+    if (b->reversible) {
+#if defined(__wasm_simd128__)
+        v128_t lo = wasm_i32x4_splat(b->min - b->shift);
+        v128_t hi = wasm_i32x4_splat(b->max - b->shift);
+        v128_t add = wasm_i32x4_splat(b->shift - b->min);
+        for (; i + 16 <= n; i += 16) {
+            v128_t v[4];
+            for (k = 0; k < 4; ++k) {
+                v128_t value = wasm_v128_load(src + i + 4 * k);
+                value = wasm_i32x4_min(wasm_i32x4_max(value, lo), hi);
+                v[k] = wasm_i32x4_shr(wasm_i32x4_add(value, add), b->prec - 8);
+            }
+            wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(v[0], v[1]),
+                            wasm_i16x8_narrow_i32x4(v[2], v[3])));
+        }
+#elif defined(__SSE2__)
+        __m128i lo = _mm_set1_epi32(b->min - b->shift);
+        __m128i hi = _mm_set1_epi32(b->max - b->shift);
+        __m128i add = _mm_set1_epi32(b->shift - b->min);
+        __m128i shift = _mm_cvtsi32_si128((int)(b->prec - 8));
+        for (; i + 16 <= n; i += 16) {
+            __m128i v[4];
+            for (k = 0; k < 4; ++k) {
+                __m128i value = _mm_loadu_si128((const __m128i *)(src + i + 4 * k));
+                value = opj_dc_sse2_clamp_i32(value, lo, hi);
+                v[k] = _mm_sra_epi32(_mm_add_epi32(value, add), shift);
+            }
+            _mm_storeu_si128((__m128i *)(out + i),
+                             _mm_packus_epi16(_mm_packs_epi32(v[0], v[1]),
+                                              _mm_packs_epi32(v[2], v[3])));
+        }
+#elif defined(__aarch64__)
+        int32x4_t lo = vdupq_n_s32(b->min - b->shift);
+        int32x4_t hi = vdupq_n_s32(b->max - b->shift);
+        int32x4_t add = vdupq_n_s32(b->shift - b->min);
+        int32x4_t shift = vdupq_n_s32(8 - (OPJ_INT32)b->prec);
+        for (; i + 16 <= n; i += 16) {
+            int32x4_t v[4];
+            for (k = 0; k < 4; ++k) {
+                int32x4_t value = vld1q_s32(src + i + 4 * k);
+                value = vminq_s32(vmaxq_s32(value, lo), hi);
+                v[k] = vshlq_s32(vaddq_s32(value, add), shift);
+            }
+            vst1q_u8(out + i, vcombine_u8(
+                         vqmovun_s16(vcombine_s16(vmovn_s32(v[0]), vmovn_s32(v[1]))),
+                         vqmovun_s16(vcombine_s16(vmovn_s32(v[2]), vmovn_s32(v[3])))));
+        }
+#else
+        (void)src;
+        (void)out;
+        (void)k;
+#endif
+        return i;
     }
     {
 #if defined(__wasm_simd128__)

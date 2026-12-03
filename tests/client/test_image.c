@@ -135,7 +135,7 @@ static void encode_mct(opj_image_t *input, output *out, int irreversible, int mc
     check(codec != NULL && stream != NULL, "encoder allocation");
     opj_cparameters_t parameters;
     opj_set_default_encoder_parameters(&parameters);
-    parameters.numresolution = 3;
+    parameters.numresolution = (input->x1 < 4 || input->y1 < 4) ? 2 : 3;
     parameters.tcp_numlayers = 1;
     parameters.cp_disto_alloc = 1;
     parameters.irreversible = irreversible;
@@ -150,7 +150,11 @@ static void encode_mct(opj_image_t *input, output *out, int irreversible, int mc
           opj_encode(codec, stream) && opj_end_compress(codec, stream), "encode known samples");
     opj_stream_destroy(stream);
     opj_destroy_codec(codec);
-    verify_header(out, input->numcomps, NULL);
+    OPJ_UINT32 expected_res[4];
+    for (OPJ_UINT32 c = 0; c < input->numcomps && c < 4; ++c) {
+        expected_res[c] = (OPJ_UINT32)parameters.numresolution;
+    }
+    verify_header(out, input->numcomps, input->numcomps <= 4 ? expected_res : NULL);
 }
 
 static void encode(opj_image_t *input, output *out, int irreversible) {
@@ -701,81 +705,177 @@ static void verify_irreversible_shapes(void) {
         }
     }
 
-    /* Multi-job fused 2D gray8: odd/even heights above the 512x512 DWT
-     * threshold (513x513, 513x514), wide-short shape (10500x26 -> dn=13,
-     * exercises max_jobs=dn/3 clamp, odd p0, and non-4-multiple band tails
-     * regardless of CPU count), 24x24 (16-SIMD + 8-scalar tail split),
-     * 12-bit/16-bit signed & unsigned fused gray8, and flat/sparse empty
-     * codeblocks in whole-tile and region decode. */
+    /* Multi-job fused 2D gray8 (both reversible 5/3 and irreversible 9/7):
+     * odd/even heights above the 512x512 DWT threshold (513x513, 513x514),
+     * wide-short shape (10500x26 -> dn=13, exercises max_jobs clamp, odd p0,
+     * and band tails regardless of CPU count), 24x24 (16-SIMD + 8-scalar tail
+     * split), small SIMD/tail boundaries (2x2..18x18 for 5/3), 12/16-bit signed
+     * & unsigned fused gray8, and flat/sparse empty codeblocks in whole-tile
+     * and region decode. */
     {
-        static const struct { unsigned w, h, prec, sgnd, flat; } gcases[] = {
-            {513, 513, 8, 0, 0},
-            {513, 514, 8, 0, 0},
-            {10500, 26, 8, 0, 0},
-            {24, 24, 8, 0, 0},
-            {69, 65, 12, 0, 0},
-            {69, 65, 12, 1, 0},
-            {69, 65, 16, 0, 0},
-            {69, 65, 16, 1, 0},
-            {129, 129, 8, 0, 1},
+        static const struct { unsigned w, h, prec, sgnd, flat; int rev_only; } gcases[] = {
+            {513, 513, 8, 0, 0, 0},
+            {513, 514, 8, 0, 0, 0},
+            {10500, 26, 8, 0, 0, 0},
+            {24, 24, 8, 0, 0, 0},
+            {69, 65, 12, 0, 0, 0},
+            {69, 65, 12, 1, 0, 0},
+            {69, 65, 16, 0, 0, 0},
+            {69, 65, 16, 1, 0, 0},
+            {129, 129, 8, 0, 1, 0},
+            {2, 2, 8, 0, 0, 1},
+            {3, 3, 8, 0, 0, 1},
+            {9, 9, 8, 0, 0, 1},
+            {10, 10, 8, 0, 0, 1},
+            {17, 17, 8, 0, 0, 1},
+            {18, 18, 8, 0, 0, 1},
+            {65, 65, 8, 0, 0, 1},
         };
-        for (size_t gi = 0; gi < sizeof gcases / sizeof gcases[0]; ++gi) {
-            const unsigned w = gcases[gi].w, h = gcases[gi].h;
-            const unsigned prec = gcases[gi].prec, sgnd = gcases[gi].sgnd;
-            opj_image_cmptparm_t parm;
-            memset(&parm, 0, sizeof parm);
-            parm.dx = parm.dy = 1;
-            parm.w = w;
-            parm.h = h;
-            parm.prec = prec;
-            parm.sgnd = sgnd;
-            opj_image_t *input = opj_image_create(1, &parm, OPJ_CLRSPC_GRAY);
-            check(input != NULL, "gray8 edge case allocation");
-            input->x1 = w;
-            input->y1 = h;
-            uint32_t seed = (uint32_t)(gi * 131u + 17u);
-            const int lo = sgnd ? -(1 << (prec - 1u)) : 0;
-            const unsigned mask = (1u << prec) - 1u;
-            for (unsigned i = 0; i < w * h; ++i) {
-                if (gcases[gi].flat) {
-                    input->comps[0].data[i] = (i == 0) ? 200 : 0;
-                } else {
-                    seed = seed * 1103515245u + 12345u;
-                    input->comps[0].data[i] = lo + (int)((seed >> 8) & mask);
+        for (int irrev = 0; irrev <= 1; ++irrev) {
+            for (size_t gi = 0; gi < sizeof gcases / sizeof gcases[0]; ++gi) {
+                if (irrev && gcases[gi].rev_only) continue;
+                const unsigned w = gcases[gi].w, h = gcases[gi].h;
+                const unsigned prec = gcases[gi].prec, sgnd = gcases[gi].sgnd;
+                opj_image_cmptparm_t parm;
+                memset(&parm, 0, sizeof parm);
+                parm.dx = parm.dy = 1;
+                parm.w = w;
+                parm.h = h;
+                parm.prec = prec;
+                parm.sgnd = sgnd;
+                opj_image_t *input = opj_image_create(1, &parm, OPJ_CLRSPC_GRAY);
+                check(input != NULL, "gray8 edge case allocation");
+                input->x1 = w;
+                input->y1 = h;
+                uint32_t seed = (uint32_t)(gi * 131u + 17u + (unsigned)irrev * 7u);
+                const int lo = sgnd ? -(1 << (prec - 1u)) : 0;
+                const unsigned mask = (1u << prec) - 1u;
+                for (unsigned i = 0; i < w * h; ++i) {
+                    if (gcases[gi].flat) {
+                        input->comps[0].data[i] = (i == 0) ? 200 : 0;
+                    } else {
+                        seed = seed * 1103515245u + 12345u;
+                        input->comps[0].data[i] = lo + (int)((seed >> 8) & mask);
+                    }
                 }
-            }
-            out.at = out.size = 0;
-            encode_mct(input, &out, 1, 0);
-            opj_image_destroy(input);
+                uint8_t *expected_rev = NULL;
+                if (!irrev) {
+                    expected_rev = malloc((size_t)w * h);
+                    check(expected_rev != NULL, "reversible expected buffer");
+                    for (unsigned i = 0; i < w * h; ++i) {
+                        expected_rev[i] = (uint8_t)((unsigned)(input->comps[0].data[i] - lo) >> (prec - 8u));
+                    }
+                }
+                out.at = out.size = 0;
+                encode_mct(input, &out, irrev, 0);
+                opj_image_destroy(input);
 
-            const uint32_t full_edge[4] = {1, 1, w, h};
-            char error[256] = {0};
-            hvc_image ref;
-            check(hvc_openjpeg_decode(out.data, out.size, 0, NULL, &ref,
-                error, sizeof error) == 0, error);
-            for (size_t wi = 0; wi < sizeof worker_counts / sizeof *worker_counts; ++wi) {
-                int threads = worker_counts[wi];
-                if (threads && !opj_has_thread_support()) continue;
-                hvc_decoder *dec = hvc_decoder_create(threads);
-                check(dec != NULL, "gray8 edge decoder allocation");
-                hvc_image got, part;
-                check(hvc_openjpeg_decode_context(dec, out.data, out.size, 0,
-                    NULL, &got, error, sizeof error) == 0, error);
-                check(got.width == ref.width && got.height == ref.height &&
-                    got.components == 1 &&
-                    memcmp(got.pixels, ref.pixels, (size_t)w * h) == 0,
-                    "gray8 edge whole-frame pixels differ");
-                check(hvc_openjpeg_decode_region(dec, out.data, out.size, 0,
-                    NULL, full_edge, &part, error, sizeof error) == 0, error);
-                for (unsigned y = 0; y < part.height; ++y) {
-                    check(memcmp(part.pixels + (size_t)y * part.width,
-                                 ref.pixels + (size_t)(part.y + y) * ref.width + part.x,
-                                 part.width) == 0,
-                          "gray8 edge region pixels differ from fused gray8");
+                const uint32_t full_edge[4] = {w > 1 ? 1u : 0u, h > 1 ? 1u : 0u, w, h};
+                char error[256] = {0};
+                hvc_image ref;
+                check(hvc_openjpeg_decode(out.data, out.size, 0, NULL, &ref,
+                    error, sizeof error) == 0, error);
+                if (expected_rev) {
+                    check(ref.width == w && ref.height == h && ref.components == 1 &&
+                        memcmp(ref.pixels, expected_rev, (size_t)w * h) == 0,
+                        "reversible 5/3 fused gray8 does not match lossless source");
                 }
-                hvc_decoder_destroy(dec);
+                for (size_t wi = 0; wi < sizeof worker_counts / sizeof *worker_counts; ++wi) {
+                    int threads = worker_counts[wi];
+                    if (threads && !opj_has_thread_support()) continue;
+                    hvc_decoder *dec = hvc_decoder_create(threads);
+                    check(dec != NULL, "gray8 edge decoder allocation");
+                    hvc_image got, part;
+                    check(hvc_openjpeg_decode_context(dec, out.data, out.size, 0,
+                        NULL, &got, error, sizeof error) == 0, error);
+                    check(got.width == ref.width && got.height == ref.height &&
+                        got.components == 1 &&
+                        memcmp(got.pixels, ref.pixels, (size_t)w * h) == 0,
+                        "gray8 edge whole-frame pixels differ");
+                    check(hvc_openjpeg_decode_region(dec, out.data, out.size, 0,
+                        NULL, full_edge, &part, error, sizeof error) == 0, error);
+                    for (unsigned y = 0; y < part.height; ++y) {
+                        check(memcmp(part.pixels + (size_t)y * part.width,
+                                     ref.pixels + (size_t)(part.y + y) * ref.width + part.x,
+                                     part.width) == 0,
+                              "gray8 edge region pixels differ from fused gray8");
+                    }
+                    hvc_decoder_destroy(dec);
+                }
+                free(expected_rev);
+                free(ref.pixels);
             }
-            free(ref.pixels);
+        }
+    }
+
+    /* Direct 30-bit signed 5/3 DWT test: exercises top and bottom symmetric
+     * edges on both narrow (8-col) and wide (64-col) SIMD vertical strips with
+     * |d| == 2^30 - 1 (1073741823), which wraps if computed as (2*d + 2) >> 2. */
+    {
+        static const struct { unsigned w, h; } dwt30[] = {
+            {64, 2}, {64, 3}, {8, 2}, {8, 3}
+        };
+        for (size_t di = 0; di < sizeof dwt30 / sizeof dwt30[0]; ++di) {
+            const unsigned w = dwt30[di].w, h = dwt30[di].h;
+            const unsigned sn_v = (h + 1u) / 2u;
+            OPJ_INT32 data[64 * 3];
+            opj_tcd_resolution_t res[2];
+            opj_tcd_tilecomp_t tilec;
+            opj_tcd_tile_t tile;
+            opj_tcd_image_t tcd_image;
+            opj_tcp_t tcp;
+            opj_tccp_t tccp;
+            opj_image_comp_t img_comp;
+            opj_image_t img;
+            opj_tcd_t tcd;
+
+            memset(data, 0, sizeof data);
+            memset(res, 0, sizeof res);
+            memset(&tilec, 0, sizeof tilec);
+            memset(&tile, 0, sizeof tile);
+            memset(&tcd_image, 0, sizeof tcd_image);
+            memset(&tcp, 0, sizeof tcp);
+            memset(&tccp, 0, sizeof tccp);
+            memset(&img_comp, 0, sizeof img_comp);
+            memset(&img, 0, sizeof img);
+            memset(&tcd, 0, sizeof tcd);
+
+            /* Subband LL/HL = 0, LH (row sn_v, even cols) = 1073741823 -> after
+             * horizontal 5/3, odd vertical row is all 1073741823. */
+            for (unsigned x = 0; x < w / 2u; ++x) {
+                data[sn_v * w + x] = 1073741823;
+            }
+            res[0].x1 = (OPJ_INT32)(w / 2u);
+            res[0].y1 = (OPJ_INT32)sn_v;
+            res[1].x1 = (OPJ_INT32)w;
+            res[1].y1 = (OPJ_INT32)h;
+            tilec.resolutions = res;
+            tilec.numresolutions = 2;
+            tilec.minimum_num_resolutions = 2;
+            tilec.data = data;
+            tilec.data_size = sizeof data;
+            tile.comps = &tilec;
+            tile.numcomps = 1;
+            tcd_image.tiles = &tile;
+            tccp.qmfbid = 1;
+            tcp.tccps = &tccp;
+            img_comp.prec = 30;
+            img_comp.sgnd = 1;
+            img.comps = &img_comp;
+            img.numcomps = 1;
+            tcd.tcd_image = &tcd_image;
+            tcd.tcp = &tcp;
+            tcd.image = &img;
+            tcd.whole_tile_decoding = OPJ_TRUE;
+            tcd.thread_pool = opj_thread_pool_create(0);
+            check(tcd.thread_pool != NULL, "30-bit 5/3 thread pool");
+            check(opj_dwt_decode(&tcd, &tilec, 2U), "30-bit 5/3 opj_dwt_decode");
+            opj_thread_pool_destroy(tcd.thread_pool);
+            for (unsigned x = 0; x < w; ++x) {
+                check(data[x] == -536870912 && data[w + x] == 536870911 &&
+                      (h < 3u || data[2u * w + x] == -536870912),
+                      "30-bit signed 5/3 symmetric edge sample corrupted");
+            }
         }
     }
     free(out.data);

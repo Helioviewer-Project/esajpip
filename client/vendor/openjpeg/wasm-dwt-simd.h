@@ -14,6 +14,7 @@ typedef v128_t __m128i;
 #define _mm_set_ps(d,c,b,a) wasm_f32x4_make((a),(b),(c),(d))
 #define _mm_add_epi32 wasm_i32x4_add
 #define _mm_sub_epi32 wasm_i32x4_sub
+#define _mm_and_si128 wasm_v128_and
 #define _mm_srai_epi32 wasm_i32x4_shr
 #define _mm_set1_epi32 wasm_i32x4_splat
 #define _mm_load_si128 wasm_v128_load

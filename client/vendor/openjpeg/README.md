@@ -55,10 +55,20 @@ read-only, warming interior bands from a 4-row vertical halo, and packing 4-pair
 batches directly into `gray8` with IEEE-754 round-to-nearest-even) without
 writing intermediate horizontal floats back to the tile buffer or taking an
 H-to-V thread barrier, and sets `gray8_done` so `opj_tcd_dc_level_shift_decode`
-skips that component; otherwise the DC shift packs that selected plane directly,
-bypassing integer writeback.
+skips that component; reversible 5/3 DWT runs an analogous integer fused 2D
+horizontal+vertical pass (`rw >= 2`, `rh >= 2`, 1-row vertical halo) and sets
+`gray8_done`. Otherwise the DC shift packs that selected plane directly using
+NEON, SSE2, or WebAssembly SIMD128 (for both reversible and irreversible
+8-to-16-bit samples), bypassing integer writeback.
 The buffer must remain writable through decode completion; see
 `opj_decoder_gray8_output` in `decoder_workspace.h` for the lifetime contract.
+For whole-tile reversible 5/3 transforms, `dwt.c` adds 128-bit SIMD horizontal
+lifting (`opj_idwt53_h_cas0_to` on NEON, WebAssembly SIMD128, and SSE2),
+wide-strip vertical lifting (`opj_idwt53_v_cas0_wide`, up to 64 columns per
+pass to avoid power-of-two stride TLB/cache-line thrashing), a single
+pre-allocated per-tile scratch buffer sliced across up to `num_workers + 1`
+threads, and a 64K-sample minimum work threshold before dispatching worker jobs
+(avoiding thread-pool overhead on small levels and multi-tile images).
 `neon-dwt-simd.h` maps the DWT's SSE kernels to AArch64 NEON, as
 `wasm-dwt-simd.h` does for WebAssembly, and `dwt.c` transposes four rows at a
 time with SSE or NEON as it does with WebAssembly SIMD.
