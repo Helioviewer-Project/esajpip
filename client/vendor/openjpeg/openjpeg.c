@@ -690,6 +690,12 @@ static OPJ_BOOL j2k_setup_encoder_callback(void *codec,
     return opj_j2k_setup_encoder(codec, parameters, image, manager);
 }
 
+static OPJ_BOOL j2k_encoder_options_callback(void *codec,
+        const char *const *options, opj_event_mgr_t *manager)
+{
+    return opj_j2k_encoder_set_extra_options(codec, options, manager);
+}
+
 static OPJ_BOOL j2k_start_compress_callback(void *codec,
         opj_stream_private_t *stream, opj_image_t *image, opj_event_mgr_t *manager)
 {
@@ -738,10 +744,7 @@ opj_codec_t* OPJ_CALLCONV opj_create_compress(OPJ_CODEC_FORMAT p_format)
 
         l_codec->m_codec_data.m_compression.opj_setup_encoder = j2k_setup_encoder_callback;
 
-        l_codec->m_codec_data.m_compression.opj_encoder_set_extra_options = (OPJ_BOOL(
-                    *)(void *,
-                       const char* const*,
-                       struct opj_event_mgr *)) opj_j2k_encoder_set_extra_options;
+        l_codec->m_codec_data.m_compression.opj_encoder_set_extra_options = j2k_encoder_options_callback;
 
         l_codec->opj_set_threads =
             (OPJ_BOOL(*)(void * p_codec, OPJ_UINT32 num_threads)) opj_j2k_set_threads;

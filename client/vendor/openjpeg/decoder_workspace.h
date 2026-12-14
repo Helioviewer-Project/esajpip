@@ -11,6 +11,7 @@ void opj_decoder_workspace_destroy(opj_decoder_workspace *workspace);
 void opj_decoder_workspace_activate(opj_decoder_workspace *workspace);
 void opj_decoder_workspace_bind(opj_decoder_workspace *workspace, opj_codec_t *codec);
 void opj_decoder_workspace_unbind(opj_decoder_workspace *workspace, opj_codec_t *codec);
+int opj_decoder_workspace_swap_codeblocks(opj_decoder_workspace *workspace);
 size_t opj_decoder_workspace_retained(const opj_decoder_workspace *workspace);
 size_t opj_decoder_workspace_coefficient_allocations(const opj_decoder_workspace *workspace);
 size_t opj_decoder_workspace_coefficient_hits(const opj_decoder_workspace *workspace);

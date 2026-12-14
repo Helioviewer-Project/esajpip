@@ -106,6 +106,8 @@ Get the norm of a wavelet function of a subband at a specified level for the irr
 @return Returns the norm of the 9-7 wavelet
 */
 OPJ_FLOAT64 opj_dwt_getnorm_real(OPJ_UINT32 level, OPJ_UINT32 orient);
+
+OPJ_BOOL opj_dwt_init_strip_97(opj_tcd_tilecomp_t *tilec);
 /**
 Explicit calculation of the Quantization Stepsizes
 @param tccp Tile-component coding parameters

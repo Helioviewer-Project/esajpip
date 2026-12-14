@@ -390,6 +390,84 @@ static void opj_null_jas_fprintf(FILE* file, const char * format, ...)
 #define JAS_FPRINTF opj_null_jas_fprintf
 #endif
 
+OPJ_BOOL opj_t2_can_skip_packets(const opj_cp_t *cp, const opj_tcp_t *tcp,
+                                  const opj_tcd_tile_t *tile)
+{
+    return tcp->plt_count && tcp->m_nb_tile_parts == 1 &&
+           tcp->m_current_tile_part_number == 0 && tile->numcomps == 1 &&
+           tcp->prg == OPJ_RPCL && !tcp->POC && !tcp->numpocs && !cp->ppm && !tcp->ppt;
+}
+
+/* Only use a complete table for a single RPCL component with inline headers.
+ * A skipped precinct is outside the window at every layer, so later packets
+ * that need its tag-tree state are skipped as well. */
+static const OPJ_UINT32 *opj_t2_packet_offsets(const opj_cp_t *cp,
+        const opj_tcp_t *tcp, const opj_tcd_tile_t *tile, OPJ_UINT32 size)
+{
+    OPJ_UINT64 packets = 0;
+    OPJ_UINT32 i;
+    if (!opj_t2_can_skip_packets(cp, tcp, tile)) {
+        return NULL;
+    }
+    for (i = 0; i < tile->comps[0].numresolutions; ++i) {
+        const opj_tcd_resolution_t *res = &tile->comps[0].resolutions[i];
+        packets += (OPJ_UINT64)res->pw * res->ph;
+        if (packets > tcp->plt_count) {
+            return NULL;
+        }
+    }
+    if (packets * tcp->numlayers != tcp->plt_count) {
+        return NULL;
+    }
+    return tcp->plt_offsets[tcp->plt_count] == size ? tcp->plt_offsets : NULL;
+}
+
+/* With one RPCL component and no progression change, each resolution
+ * visits rows of precincts in order, all layers together. Use the same
+ * order even if the table is disabled after a length mismatch. */
+static OPJ_BOOL opj_t2_next_rpcl(opj_pi_iterator_t *pi, const opj_tcd_tilecomp_t *tilec,
+                                 OPJ_UINT32 layers, OPJ_UINT32 *packet, OPJ_BOOL jump)
+{
+    if (pi->first) {
+        pi->first = OPJ_FALSE;
+        pi->compno = pi->resno = pi->precno = pi->layno = 0;
+    } else {
+        if (++pi->layno < layers) {
+            return OPJ_TRUE;
+        }
+        pi->layno = 0;
+        ++pi->precno;
+    }
+    while (pi->resno < tilec->numresolutions) {
+        const opj_tcd_resolution_t *res = &tilec->resolutions[pi->resno];
+        OPJ_UINT32 count = res->pw * res->ph;
+        if (pi->precno < count && jump && pi->resno < tilec->minimum_num_resolutions) {
+            /* The high band starts at floor(x0/2), the low band ends
+             * at ceil(x1/2). Include four neighbours on both sides.
+             * The regular band test still checks the boundary precincts. */
+            OPJ_UINT32 x0 = res->win_x0 >> (pi->resno != 0);
+            OPJ_UINT32 x1 = opj_uint_ceildivpow2(res->win_x1, pi->resno != 0);
+            OPJ_UINT32 origin = (OPJ_UINT32)res->tlcbgxstart;
+            OPJ_UINT32 first = opj_uint_subs(opj_uint_subs(x0, 4), origin) >>
+                               res->cbgwidthexpn;
+            OPJ_UINT32 end = opj_uint_ceildivpow2(opj_uint_subs(opj_uint_adds(x1, 4), origin),
+                                                  res->cbgwidthexpn);
+            OPJ_UINT32 col = pi->precno % res->pw;
+            OPJ_UINT32 skip = col < first ? first - col :
+                              col >= end ? res->pw - col + first : 0;
+            skip = opj_uint_min(skip, count - pi->precno);
+            *packet += skip * layers;
+            pi->precno += skip;
+        }
+        if (pi->precno < count) {
+            return OPJ_TRUE;
+        }
+        pi->precno = 0;
+        ++pi->resno;
+    }
+    return OPJ_FALSE;
+}
+
 OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
                                opj_t2_t *p_t2,
                                OPJ_UINT32 p_tile_no,
@@ -409,6 +487,21 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
     OPJ_UINT32 l_nb_bytes_read;
     OPJ_UINT32 l_nb_pocs = l_tcp->numpocs + 1;
     opj_pi_iterator_t *l_current_pi = 00;
+    const OPJ_UINT32 *offsets = opj_t2_packet_offsets(l_cp, l_tcp, p_tile, p_max_len);
+    const OPJ_BOOL direct = offsets && !tcd->whole_tile_decoding;
+    OPJ_UINT32 packet = 0;
+    OPJ_BOOL jumped = OPJ_FALSE;
+    /* Only plain MQ, single-component RPCL without progression changes.
+     * Every layer of every coarser resolution precedes the final one.
+     * Threaded MQ reads private chunk copies, leaving packet bytes intact. */
+    OPJ_UINT32 split = 0;
+    if (tcd->whole_tile_decoding && p_tile->numcomps == 1 &&
+            (!tcd->used_component || tcd->used_component[0]) &&
+            l_tcp->prg == OPJ_RPCL && !l_tcp->POC && !l_tcp->numpocs &&
+            l_tcp->tccps[0].cblksty == 0 && p_tile->comps[0].minimum_num_resolutions > 1 &&
+            opj_thread_pool_get_thread_count(tcd->thread_pool) > 0) {
+        split = p_tile->comps[0].minimum_num_resolutions - 1;
+    }
 #ifdef TODO_MSD
     OPJ_UINT32 curtp = 0;
     OPJ_UINT32 tp_start_packno;
@@ -456,8 +549,26 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
         }
         memset(first_pass_failed, OPJ_TRUE, l_image->numcomps * sizeof(OPJ_BOOL));
 
-        while (opj_pi_next(l_current_pi)) {
+        while (direct ? opj_t2_next_rpcl(l_current_pi, p_tile->comps, l_tcp->numlayers,
+                                         &packet, offsets != NULL) : opj_pi_next(l_current_pi)) {
             OPJ_BOOL skip_packet = OPJ_FALSE;
+            OPJ_UINT32 packet_len = 0;
+            opj_tcd_tilecomp_t *tilec = &p_tile->comps[l_current_pi->compno];
+            opj_tcd_resolution_t *res = &tilec->resolutions[l_current_pi->resno];
+
+            if (split && l_current_pi->resno == split) {
+                /* Leave callbacks to the packet parser. The coordinator
+                 * reports a worker failure once both batches have drained. */
+                opj_t1_decode_cblks(tcd, split, tilec, l_tcp->tccps, NULL, NULL, OPJ_FALSE);
+                tcd->t1_first_res = split;
+                split = 0;
+            }
+            if (l_current_pi->precno >= res->pw * res->ph) {
+                opj_event_msg(p_manager, EVT_ERROR, "Invalid precinct\n");
+                opj_pi_destroy(l_pi, l_nb_pocs);
+                opj_free(first_pass_failed);
+                return OPJ_FALSE;
+            }
 
             JAS_FPRINTF(stderr,
                         "packet offset=00000166 prg=%d cmptno=%02d rlvlno=%02d prcno=%03d lyrno=%02d\n\n",
@@ -471,20 +582,29 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
             }
             /* If the packet resolution number is greater than the minimum */
             /* number of resolution allowed, skip the packet */
-            else if (l_current_pi->resno >=
-                     p_tile->comps[l_current_pi->compno].minimum_num_resolutions) {
+            else if (l_current_pi->resno >= tilec->minimum_num_resolutions) {
+                /* RPCL puts all finer resolutions at the end of the tile. */
+                if (offsets && !first_pass_failed[0]) {
+                    l_current_data += p_max_len;
+                    break;
+                }
                 skip_packet = OPJ_TRUE;
             } else {
                 /* If no precincts of any band intersects the area of interest, */
                 /* skip the packet */
                 OPJ_UINT32 bandno;
-                opj_tcd_tilecomp_t *tilec = &p_tile->comps[l_current_pi->compno];
-                opj_tcd_resolution_t *res = &tilec->resolutions[l_current_pi->resno];
 
                 skip_packet = OPJ_TRUE;
                 for (bandno = 0; bandno < res->numbands; ++bandno) {
                     opj_tcd_band_t* band = &res->bands[bandno];
-                    opj_tcd_precinct_t* prec = &band->precincts[l_current_pi->precno];
+                    opj_tcd_precinct_t bounds;
+                    opj_tcd_precinct_t *prec;
+                    if (res->compact) {
+                        opj_tcd_precinct_bounds(res, band, l_current_pi->precno, &bounds);
+                        prec = &bounds;
+                    } else {
+                        prec = &band->precincts[l_current_pi->precno];
+                    }
 
                     if (opj_tcd_is_subband_area_of_interest(tcd,
                                                             l_current_pi->compno,
@@ -504,6 +624,16 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
                                     l_current_pi->precno, l_current_pi->layno, skip_packet ? "skipped" : "kept");
                 */
             }
+            if (offsets && packet < l_tcp->plt_count) {
+                if (l_current_data != p_src + offsets[packet]) {
+                    /* The iterator passed a run of excluded precincts. */
+                    jumped = OPJ_TRUE;
+                    l_current_data = p_src + offsets[packet];
+                    p_max_len = offsets[l_tcp->plt_count] - offsets[packet];
+                }
+                packet_len = offsets[packet + 1] - offsets[packet];
+                ++packet;
+            }
             if (!skip_packet) {
                 l_nb_bytes_read = 0;
 
@@ -519,6 +649,19 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
                 l_img_comp = &(l_image->comps[l_current_pi->compno]);
                 l_img_comp->resno_decoded = opj_uint_max(l_current_pi->resno,
                                             l_img_comp->resno_decoded);
+                if (packet_len && l_nb_bytes_read != packet_len) {
+                    /* Once we jump, the parser cannot recover its position. */
+                    if (jumped) {
+                        opj_event_msg(p_manager, EVT_ERROR, "Packet length disagrees with PLT\n");
+                        opj_pi_destroy(l_pi, l_nb_pocs);
+                        opj_free(first_pass_failed);
+                        return OPJ_FALSE;
+                    }
+                    offsets = NULL;
+                }
+            } else if (packet_len && packet_len <= p_max_len) {
+                jumped = OPJ_TRUE;
+                l_nb_bytes_read = packet_len;
             } else {
                 l_nb_bytes_read = 0;
                 if (! opj_t2_skip_packet(p_t2, p_tile, l_tcp, l_current_pi, l_current_data,
@@ -1075,26 +1218,25 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
     opj_tcd_cblk_dec_t* l_cblk = 00;
     opj_tcd_resolution_t* l_res =
         &p_tile->comps[p_pi->compno].resolutions[p_pi->resno];
+    OPJ_UINT32 index = p_pi->precno;
 
     OPJ_BYTE *l_header_data = 00;
     OPJ_BYTE **l_header_data_start = 00;
 
     OPJ_UINT32 l_present;
 
-    if (p_pi->layno == 0) {
+    if (l_res->compact) {
+        if (!opj_tcd_append_precinct(l_res, p_pi->precno, p_manager)) {
+            return OPJ_FALSE;
+        }
+        index = l_res->numprecincts - 1;
+    } else if (p_pi->layno == 0) {
         l_band = l_res->bands;
 
         /* reset tagtrees */
         for (bandno = 0; bandno < l_res->numbands; ++bandno) {
             if (!opj_tcd_is_band_empty(l_band)) {
-                opj_tcd_precinct_t *l_prc = &l_band->precincts[p_pi->precno];
-                if (!(p_pi->precno < (l_band->precincts_data_size / sizeof(
-                                          opj_tcd_precinct_t)))) {
-                    opj_event_msg(p_manager, EVT_ERROR, "Invalid precinct\n");
-                    return OPJ_FALSE;
-                }
-
-
+                opj_tcd_precinct_t *l_prc = &l_band->precincts[index];
                 opj_tgt_reset(l_prc->incltree);
                 opj_tgt_reset(l_prc->imsbtree);
                 l_cblk = l_prc->cblks.dec;
@@ -1194,7 +1336,7 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
 
     l_band = l_res->bands;
     for (bandno = 0; bandno < l_res->numbands; ++bandno, ++l_band) {
-        opj_tcd_precinct_t *l_prc = &(l_band->precincts[p_pi->precno]);
+        opj_tcd_precinct_t *l_prc = &(l_band->precincts[index]);
 
         if (opj_tcd_is_band_empty(l_band)) {
             continue;
@@ -1401,6 +1543,7 @@ static OPJ_BOOL opj_t2_read_packet_data(opj_t2_t* p_t2,
     opj_tcd_cblk_dec_t* l_cblk = 00;
     opj_tcd_resolution_t* l_res =
         &p_tile->comps[p_pi->compno].resolutions[p_pi->resno];
+    OPJ_UINT32 index = l_res->compact ? l_res->numprecincts - 1 : p_pi->precno;
     OPJ_BOOL partial_buffer = OPJ_FALSE;
 
     OPJ_ARG_NOT_USED(p_t2);
@@ -1408,7 +1551,7 @@ static OPJ_BOOL opj_t2_read_packet_data(opj_t2_t* p_t2,
 
     l_band = l_res->bands;
     for (bandno = 0; bandno < l_res->numbands; ++bandno) {
-        opj_tcd_precinct_t *l_prc = &l_band->precincts[p_pi->precno];
+        opj_tcd_precinct_t *l_prc = &l_band->precincts[index];
 
         if ((l_band->x1 - l_band->x0 == 0) || (l_band->y1 - l_band->y0 == 0)) {
             ++l_band;
@@ -1558,6 +1701,7 @@ static OPJ_BOOL opj_t2_skip_packet_data(opj_t2_t* p_t2,
     opj_tcd_cblk_dec_t* l_cblk = 00;
     opj_tcd_resolution_t* l_res =
         &p_tile->comps[p_pi->compno].resolutions[p_pi->resno];
+    OPJ_UINT32 index = l_res->compact ? l_res->numprecincts - 1 : p_pi->precno;
 
     OPJ_ARG_NOT_USED(p_t2);
     OPJ_ARG_NOT_USED(pack_info);
@@ -1566,7 +1710,7 @@ static OPJ_BOOL opj_t2_skip_packet_data(opj_t2_t* p_t2,
     l_band = l_res->bands;
 
     for (bandno = 0; bandno < l_res->numbands; ++bandno) {
-        opj_tcd_precinct_t *l_prc = &l_band->precincts[p_pi->precno];
+        opj_tcd_precinct_t *l_prc = &l_band->precincts[index];
 
         if ((l_band->x1 - l_band->x0 == 0) || (l_band->y1 - l_band->y0 == 0)) {
             ++l_band;

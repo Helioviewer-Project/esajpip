@@ -95,6 +95,9 @@ OPJ_BOOL opj_t2_encode_packets(opj_t2_t* t2,
                                J2K_T2_MODE t2_mode,
                                opj_event_mgr_t *p_manager);
 
+OPJ_BOOL opj_t2_can_skip_packets(const opj_cp_t *cp, const opj_tcp_t *tcp,
+                                  const opj_tcd_tile_t *tile);
+
 /**
 Decode the packets of a tile from a source buffer
 @param tcd TCD handle

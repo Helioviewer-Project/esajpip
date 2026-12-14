@@ -48,6 +48,9 @@ typedef struct hvc_decoder hvc_decoder;
 hvc_decoder *hvc_decoder_create(int threads);
 void hvc_decoder_destroy(hvc_decoder *decoder);
 void *hvc_decoder_input(hvc_decoder *decoder, size_t size);
+/* Switch to a second independent block cache, allocating it on first
+ * use. Returns zero on allocation failure and leaves the cache unchanged. */
+int hvc_decoder_swap_codeblocks(hvc_decoder *decoder);
 size_t hvc_decoder_retained(const hvc_decoder *decoder);
 size_t hvc_decoder_coefficient_allocations(const hvc_decoder *decoder);
 size_t hvc_decoder_coefficient_hits(const hvc_decoder *decoder);
@@ -55,7 +58,7 @@ size_t hvc_decoder_coefficient_hits(const hvc_decoder *decoder);
  * buffer, so that image->pixels is that buffer. With rgba, RGB pixels take 4
  * bytes, the last one 255. The decode fails if they need more than capacity. */
 void hvc_decoder_output(hvc_decoder *decoder, uint8_t *pixels, size_t capacity, int rgba);
-/* After a completed decode: bytes (0), hits (1), misses (2). */
+/* Active cache after a completed decode: bytes (0), hits (1), misses (2). */
 size_t hvc_decoder_codeblock_stat(const hvc_decoder *decoder, unsigned which);
 /* Successful input/output buffer growths; coefficient allocations are separate. */
 size_t hvc_decoder_growths(const hvc_decoder *decoder);

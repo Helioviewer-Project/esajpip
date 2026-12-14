@@ -287,6 +287,9 @@ typedef struct opj_tcp {
     OPJ_BYTE *      m_data;
     /** size of data */
     OPJ_UINT32      m_data_size;
+    /* Packet boundaries from one PLT segment, including the end offset. */
+    OPJ_UINT32 *plt_offsets;
+    OPJ_UINT32 plt_count;
     /** encoding norms */
     OPJ_FLOAT64 *   mct_norms;
     /** the mct decoding matrix */

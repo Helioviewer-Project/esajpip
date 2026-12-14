@@ -3,57 +3,121 @@
 #define OPJ_SKIP_POISON
 #include "opj_includes.h"
 #include "t1_cache.h"
-/* Direct-mapped, so keep the load low: a 4096x4096 frame caches about 190
- * blocks, those up to its 1024x1024 resolution. */
+
+/* A 2048-square level has 1024 64x64 blocks. Reserve more bytes for its
+ * 1024-square prefix, where coefficients and compressed keys are larger. */
 #define SLOTS 1024
-typedef struct {
-    OPJ_UINT32 hash, key_size, pixels_size;
-    size_t capacity;
-    unsigned char data[]; /* raw int32 coefficients, then exact serialized key */
-} entry;
-#define KEY_MAX 12288
-#define PIXELS_MAX 16384
-struct opj_t1_cache {
-    opj_mutex_t *mutex;
-    entry *slots[SLOTS];
-    size_t bytes, hits, misses;
+#define LARGE_SLOTS (SLOTS / 4)
+#define LARGE_BYTES 12288
+
+struct opj_t1_slot {
+    OPJ_BYTE *data;
+    size_t hits, misses;
+    OPJ_UINT32 capacity, key_size, pixel_size, limit, tag, epoch;
 };
+
+struct opj_t1_cache {
+    opj_t1_slot slots[SLOTS];
+    OPJ_UINT32 epoch;
+};
+
+#define SMALL_BYTES ((OPJ_T1_CACHE_BUDGET - sizeof(opj_t1_cache) - \
+                      LARGE_SLOTS * LARGE_BYTES) / (SLOTS - LARGE_SLOTS))
+
 opj_t1_cache *opj_t1_cache_create(void) {
     opj_t1_cache *c = opj_calloc(1, sizeof(*c));
-    if (!c) return NULL;
-    c->mutex = opj_mutex_create();
-    if (!c->mutex && opj_has_thread_support()) { opj_free(c); return NULL; }
-    c->bytes = sizeof(*c);
+    if (c) {
+        for (unsigned i = 0; i < SLOTS; ++i)
+            c->slots[i].limit = i < LARGE_SLOTS ? LARGE_BYTES : SMALL_BYTES;
+    }
     return c;
 }
+
 void opj_t1_cache_destroy(opj_t1_cache *c) {
     if (!c) return;
-    for (unsigned i=0; i<SLOTS; ++i) opj_free(c->slots[i]);
-    opj_mutex_destroy(c->mutex); opj_free(c);
+    for (unsigned i = 0; i < SLOTS; ++i) opj_free(c->slots[i].data);
+    opj_free(c);
 }
+
 size_t opj_t1_cache_stat(const opj_t1_cache *c, unsigned which) {
-    /* Called by coordinator only after the pool has drained. */
-    return !c ? 0 : which == 0 ? c->bytes : which == 1 ? c->hits : c->misses;
+    if (!c) return 0;
+    size_t total = which ? 0 : sizeof(*c);
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        const opj_t1_slot *slot = &c->slots[i];
+        total += which == 0 ? slot->capacity : which == 1 ? slot->hits : slot->misses;
+    }
+    return total;
 }
+
+void opj_t1_cache_begin(opj_t1_cache *c) {
+    if (c && ++c->epoch == 0) {
+        for (unsigned i = 0; i < SLOTS; ++i) c->slots[i].epoch = 0;
+        c->epoch = 1;
+    }
+}
+
+/* The coordinator visits blocks in resolution order. Whole-tile ordinals
+ * are stable across upgrades. For a moving crop, prefer the block's spatial
+ * position so the overlap can survive a change of window. Only one job may
+ * use a slot until all components of the tile have drained. */
+opj_t1_slot *opj_t1_cache_claim(opj_t1_cache *c, OPJ_UINT64 ordinal, OPJ_BOOL whole,
+                               const opj_tcd_cblk_dec_t *b, OPJ_UINT32 orient, OPJ_UINT32 resno) {
+    if (!c || ordinal >= SLOTS || !b->numchunks) return NULL;
+    if (whole) return &c->slots[ordinal];
+
+    OPJ_UINT32 hash = (OPJ_UINT32)b->x0 * 0x9e3779b9U + (OPJ_UINT32)b->y0 * 0x85ebca6bU +
+                      (resno * 4U + orient) * 0xc2b2ae35U;
+    unsigned first = b->numbps > 6 ? 0 : LARGE_SLOTS;
+    unsigned count = b->numbps > 6 ? LARGE_SLOTS : SLOTS - LARGE_SLOTS;
+    unsigned start = (hash ^ (hash >> 16)) % count;
+    /* The probe order changes as a window moves. Prefer the previous
+     * position, then evict the oldest entry. The tag is only a hint.
+     * Workers still verify the entire key, including compressed bytes. */
+    unsigned selected = SLOTS;
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned index = first + (start + i) % count;
+        if (c->slots[index].epoch == c->epoch) continue;
+        if (c->slots[index].tag == hash) {
+            selected = index;
+            break;
+        }
+        if (selected == SLOTS || c->slots[index].epoch < c->slots[selected].epoch)
+            selected = index;
+    }
+    if (selected == SLOTS) return NULL;
+    c->slots[selected].tag = hash;
+    c->slots[selected].epoch = c->epoch;
+    return &c->slots[selected];
+}
+
 static void append(unsigned char **p, const void *data, size_t n) {
-    memcpy(*p, data, n); *p += n;
+    if (n) memcpy(*p, data, n);
+    *p += n;
 }
-OPJ_BOOL opj_t1_cache_transfer(opj_t1_cache *c, const opj_tcd_cblk_dec_t *b,
+
+OPJ_BOOL opj_t1_cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
     OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style, OPJ_INT32 *pixels, OPJ_BOOL store) {
-    /* Small low-resolution blocks only. Stack key is bounded independently of
-     * untrusted chunk counts/lengths, and never survives this call. */
-    unsigned char key[KEY_MAX], *p = key;
+    unsigned char key[LARGE_BYTES], *p = key;
     OPJ_UINT32 header[] = {(OPJ_UINT32)(b->x1-b->x0), (OPJ_UINT32)(b->y1-b->y0),
         orient, roishift, style, b->numbps, b->Mb, b->real_num_segs, b->numchunks};
-    size_t size = sizeof(header), pixel_size = (size_t)header[0]*header[1]*sizeof(*pixels);
-    if (!c || b->corrupted || !b->numchunks || header[0]>1024 || header[1]>1024 || !pixel_size || pixel_size>PIXELS_MAX ||
-        b->real_num_segs > (sizeof(key)-size)/8) return OPJ_FALSE;
+    /* MQ coefficients carry a sign and one extra midpoint bit. */
+    if (!slot || b->corrupted || !b->numchunks || roishift || b->numbps > 14 ||
+            header[0] > 1024 || header[1] > 1024) return OPJ_FALSE;
+    size_t count = (size_t)header[0] * header[1];
+    size_t bytes = count * (b->numbps <= 6 ? 1 : 2);
+    size_t size = sizeof(header);
+    if (!count || count > 4096 || b->real_num_segs > (sizeof(key)-size)/8) return OPJ_FALSE;
     size += (size_t)b->real_num_segs*8;
     if (b->numchunks > (sizeof(key)-size)/4) return OPJ_FALSE;
     size += (size_t)b->numchunks*4;
     for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
         if (b->chunks[i].len > sizeof(key)-size) return OPJ_FALSE;
         size += b->chunks[i].len;
+    }
+    if (bytes + size > slot->limit) return OPJ_FALSE;
+    if (!store && (slot->key_size != size || slot->pixel_size != bytes)) {
+        ++slot->misses;
+        return OPJ_FALSE;
     }
     append(&p, header, sizeof(header));
     for (OPJ_UINT32 i=0; i<b->real_num_segs; ++i) {
@@ -62,34 +126,32 @@ OPJ_BOOL opj_t1_cache_transfer(opj_t1_cache *c, const opj_tcd_cblk_dec_t *b,
     for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
         append(&p, &b->chunks[i].len, 4); append(&p, b->chunks[i].data, b->chunks[i].len);
     }
-    /* Eight bytes per multiply: hashing all compressed bytes of every cached
-     * block one byte at a time cost 3-4% of a decode without hits. Matches
-     * are compared in full, so only the spread across slots matters. */
-    OPJ_UINT64 h=size, w;
-    size_t i=0;
-    for (; i+8<=size; i+=8) { memcpy(&w,key+i,8); h=(h^w)*0x9e3779b97f4a7c15u; h^=h>>29; }
-    for (; i<size; ++i) h=(h^key[i])*0x100000001b3u;
-    OPJ_UINT32 hash=(OPJ_UINT32)(h^(h>>32));
-    const unsigned slot=hash%SLOTS;
-    opj_mutex_lock(c->mutex);
-    entry *e=c->slots[slot];
     if (!store) {
-        OPJ_BOOL hit=e && e->hash==hash && e->key_size==size && e->pixels_size==pixel_size &&
-            memcmp(e->data+pixel_size,key,size)==0;
-        if (hit) { memcpy(pixels,e->data,pixel_size); ++c->hits; }
-        else ++c->misses;
-        opj_mutex_unlock(c->mutex); return hit;
+        if (memcmp(slot->data + bytes, key, size) != 0) {
+            ++slot->misses;
+            return OPJ_FALSE;
+        }
+        if (b->numbps <= 6) {
+            for (size_t i = 0; i < count; ++i) pixels[i] = ((int8_t *)slot->data)[i];
+        } else {
+            for (size_t i = 0; i < count; ++i) pixels[i] = ((int16_t *)slot->data)[i];
+        }
+        ++slot->hits;
+        return OPJ_TRUE;
     }
-    size_t need=sizeof(*e)+pixel_size+size;
-    if (!e || e->capacity<need) {
-        /* A full cache keeps its entries rather than replace them. */
-        if (c->bytes-(e ? e->capacity : 0)+need > OPJ_T1_CACHE_BUDGET) { opj_mutex_unlock(c->mutex); return OPJ_FALSE; }
-        if (e) { c->bytes-=e->capacity; opj_free(e); }
-        c->slots[slot]=e=opj_malloc(need);
-        if (!e) { opj_mutex_unlock(c->mutex); return OPJ_FALSE; }
-        e->capacity=need; c->bytes+=need;
+    if (slot->capacity < size + bytes) {
+        OPJ_BYTE *data = opj_realloc(slot->data, size + bytes);
+        if (!data) return OPJ_FALSE;
+        slot->data = data;
+        slot->capacity = (OPJ_UINT32)(size + bytes);
     }
-    e->hash=hash; e->key_size=(OPJ_UINT32)size; e->pixels_size=(OPJ_UINT32)pixel_size;
-    memcpy(e->data,pixels,pixel_size); memcpy(e->data+pixel_size,key,size);
-    opj_mutex_unlock(c->mutex); return OPJ_TRUE;
+    slot->key_size = (OPJ_UINT32)size;
+    slot->pixel_size = (OPJ_UINT32)bytes;
+    if (b->numbps <= 6) {
+        for (size_t i = 0; i < count; ++i) ((int8_t *)slot->data)[i] = (int8_t)pixels[i];
+    } else {
+        for (size_t i = 0; i < count; ++i) ((int16_t *)slot->data)[i] = (int16_t)pixels[i];
+    }
+    memcpy(slot->data + bytes, key, size);
+    return OPJ_TRUE;
 }

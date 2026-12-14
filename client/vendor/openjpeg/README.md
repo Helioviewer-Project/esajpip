@@ -25,13 +25,22 @@ build for WebAssembly.
 
 ## Decoder optimizations
 
-Local changes touch `dwt.c`, `ht_dec.c`, `mct.c`, `mqc.c`, `mqc.h`,
-`mqc_inl.h`, `openjpeg.c`, `opj_includes.h`, `sparse_array.c`, `t1.c`, `t2.c`, `tcd.c`, `tcd.h`,
+Local changes touch `dwt.c`, `dwt.h`, `ht_dec.c`, `j2k.c`, `j2k.h`, `mct.c`, `mqc.c`, `mqc.h`,
+`mqc_inl.h`, `openjpeg.c`, `opj_includes.h`, `sparse_array.c`, `t1.c`, `t1.h`, `t2.c`, `tcd.c`, `tcd.h`,
 `tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`,
 `simd_128.h`, and `decoder_header.h`.
 `decoder_header.h` declares the scalar main-header coding accessor implemented
 in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
-`t1_cache.c` owns the bounded Tier-1 cache.
+`t1_cache.c` owns the bounded Tier-1 cache. The coordinator assigns a private
+slot to each eligible job before dispatch. All workers drain before slots can
+be reassigned. Raw MQ coefficients with at most 6 or 14 bitplanes fit exactly
+in signed 8 or 16 bits including the midpoint bit. The first quarter of slots
+has more space for the larger coefficients and keys at coarse resolutions.
+On a crop the coordinator probes up to 16 slots, preferring the previous
+spatial tag and then the least recently claimed slot. A tile generation
+prevents two jobs from claiming the same slot. Matching tags only guide
+placement. Lookup compares the complete key before expanding coefficients. ROI shift,
+higher precision, HT and termination checks bypass this cache.
 `decoder_workspace.c` owns its lifetime, the persistent thread pool, and up to
 64 MiB of reusable aligned coefficient buffers. Its opaque local interface in
 `decoder_workspace.h` keeps private codec and tile access inside OpenJPEG.
@@ -84,7 +93,26 @@ For odd origins (`cas == 1`), vertical lifting still uses the 4-strip path and
 pointer alignment.
 All paths preserve scalar tails and exact IEEE-754 floating-point operation
 order; compile without fast-math or fused multiply-add (`-ffp-contract=off`).
-For partial/region 9/7 decoding, `opj_v8dwt_interleave_partial_h` batches
+For gray8 output with zero origins at both finest decoded levels and a
+penultimate level at least 64 by 64, each final 9/7 job also reconstructs
+its own low rows. The penultimate pass emits floats into a 16-row ring.
+The final horizontal pass reads these rows alongside the original high
+coefficients. The two lifting pipelines and ring share the worker's existing
+32-row scratch slice, rounded to 32 samples. This avoids writing a complete
+intermediate level and waiting for all workers between those two levels.
+
+For full-height 9/7 crops of zero-origin tiles, `tcd.c` allocates the
+coefficient strip in `data_win` before Tier-1. A four-sample halo at the
+coarsest level preserves the filter support. Each worker clips its block
+to the strip and writes dequantized coefficients in place. Empty and
+unrequested blocks stay zero. The last wavelet pass uses the full padded
+width for horizontal lifting and emits just the requested columns directly
+into the caller's gray8 buffer when possible. Otherwise the decoder compacts
+the reconstructed rows in place before component conversion. Narrow crops
+with more padding than output retain the sparse transform. For HTJ2K,
+`ht_dec.c` writes into the per-block buffer for sparse windows and the worker
+buffer for dense strips and whole tiles.
+For sparse 9/7 decoding, `opj_v8dwt_interleave_partial_h` batches
 multi-row reads into two sparse-array calls and `sparse_array.c` adds
 power-of-two block coordinate shifts, literal 4- and 8-element copy/zero fast
 paths, full-block uninitialized allocation when overwritten wholesale, and
@@ -97,6 +125,23 @@ trees are still reset and resized for each tile; the encoder creates them eagerl
 `mqc.c`, `mqc.h` and `mqc_inl.h` use packed decoder states, single-shift `clz`
 renormalization, and a 64-bit reservoir; PTERM checks reconcile buffered input
 through `opj_mqc_dec_unread`.
+`t1.c` groups four columns of a stripe into a mask for MQ magnitude
+refinement. Only coefficients significant before the current bitplane
+enter the mask. Decoding the set bits in order preserves the MQ symbol
+sequence, including at partial block edges. On 64×64 blocks without vertical
+stripe causality, MQ significance propagation checks the flags of each
+four-row stripe just before visiting it. A stripe with no significant
+samples or neighbours needs no propagation. The same check records which
+stripes already contain significant samples so refinement can skip the rest.
+In an empty column, cleanup decodes the first sign directly with the neutral
+context.
+Significance propagation and cleanup share a decoder for a zero decision
+and its optional sign. Their disjoint MQ contexts allow the sign state to
+be read early. Only a significant coefficient consumes and updates it.
+For 64×64 blocks without vertical stripe causality, cleanup checks the
+no-neighbour context once per pass. When zero is at least as likely as
+at reset, the decoder waits for a significant coefficient before looking
+up its sign context.
 `t1.c` caches the zero-coding orientation LUT across Tier-1 passes, uses the
 branchless MQ path for uniform run-length decoding, adds a 4-column bulk-MPS
 fast path for `T1_CTXNO_AGG` in cleanup passes when four consecutive columns
@@ -121,6 +166,48 @@ exists, because the coordinator and that worker can decode adjacent blocks
 together.
 `t2.c` keeps its packet-header bit reader on the stack and defers tag trees
 until a nonempty packet needs them.
+
+For a threaded whole tile with one plain MQ component in RPCL order and
+no progression changes, the first packet of the finest requested resolution
+closes every coarser one. The coordinator submits those completed blocks
+while it parses the remaining packets. Workers read private chunk copies
+and write disjoint coefficient ranges. Both batches share one tile status
+and consecutive cache ordinals. Only the parser invokes callbacks during
+the overlap. Early workers report failure through the shared status, so the
+coordinator reports a generic Tier-1 error for those blocks. A failed parse
+cancels outstanding block work and drains the workers before freeing tile data.
+
+For reduced or cropped requests, `j2k.c` can retain a single PLT packet-length
+table with the tile data. `t2.c` uses it for single-component, single-tile RPCL
+streams with one tile-part, inline packet headers and no progression changes.
+It checks the packet count and total byte length and permits trailing zero padding.
+The table holds cumulative offsets. For crops, a row-major RPCL iterator jumps
+over runs of precincts outside the horizontal synthesis support at all layers.
+The usual band checks still select boundary precincts and rows. Decoding stops
+at the first finer resolution.
+Packets outside the requested window are skipped at every layer, so their
+tag trees are never needed by a later packet. Missing or unusable tables
+leave the regular parser in charge. A length mismatch on a requested packet
+disables the table before the first jump and fails decoding after a jump.
+Headers of skipped packets are not validated.
+
+For these RPCL streams, `tcd.c` keeps the precinct grid geometry and computes
+bounds without allocating a descriptor for each position. Reading a packet
+header appends one precinct per band and initializes its codeblocks. RPCL
+groups all quality layers of a precinct together, so later layers use the
+same last entry. Tier-1 and sparse wavelet reconstruction iterate only those
+entries. A skipped resolution needs no precinct arrays. If the table fails
+validation, the ordinary packet parser also allocates entries for the headers
+it reads to skip data. Other progressions, reused arrays and the encoder keep
+the full grid. Repeated single-tile area requests reuse the compressed bytes
+and reinitialize tile metadata and strip geometry for each new area.
+Tile initialization clears each active codeblock's decoded samples. Packet
+and codeblock selection share the clipped resolution windows and include
+two neighbours for 5/3 synthesis or four for 9/7.
+Each selected component must reach the requested grid after packet decoding.
+This rejects incomplete progressions for both packed and ordinary output.
+Consecutive 1×1 levels can describe the same grid with no detail packets.
+
 The workspace binds its pool to a raw J2K decoder and drains and restores the
 original pool before codec destruction. It stays active on the coordinator
 through image and codec destruction so cached coefficient buffers are returned
@@ -132,8 +219,8 @@ workspace, image allocation uses the ordinary aligned allocator.
 Keep local changes documented here. `openjpeg.c` uses exact-type callbacks
 for the raw J2K decoder calls reached by `hvc_openjpeg_decode`: setup, header
 read, codestream information, resolution/region selection, decode, end and destroy.
-The J2K encoder setup, start, encode and end calls used by `client_image` have
-the same adapters.
+The J2K encoder calls used by `client_image` have the same adapters, including
+the call that enables PLT markers.
 Each adapter converts the opaque handle through an ordinary C call instead
 of calling a typed function through an incompatible function pointer. The
 original dispatch triggers Clang function-type UBSan even on valid inputs.

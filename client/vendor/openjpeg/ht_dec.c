@@ -1250,7 +1250,9 @@ OPJ_BOOL opj_t1_ht_decode_cblk(opj_t1_t *t1,
     // OPJ_BYTE* coded_data is a pointer to bitstream
     coded_data = cblkdata;
     // OPJ_UINT32* decoded_data is a pointer to decoded codeblock data buf.
-    decoded_data = (OPJ_UINT32*)t1->data;
+    /* Sparse windows retain each block separately. Dense strips and whole
+     * tiles dequantize from the worker buffer immediately. */
+    decoded_data = (OPJ_UINT32*)(cblk->decoded_data ? cblk->decoded_data : t1->data);
     // OPJ_UINT32 num_passes is the number of passes: 1 if CUP only, 2 for
     // CUP+SPP, and 3 for CUP+SPP+MRP
     num_passes = cblk->numsegs > 0 ? cblk->segs[0].real_num_passes : 0;

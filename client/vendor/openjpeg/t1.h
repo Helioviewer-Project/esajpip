@@ -252,7 +252,7 @@ static INLINE void opj_t1_status_fail(volatile OPJ_BOOL* pret)
 /**
 Decode the code-blocks of a tile
 @param tcd TCD handle
-@param pret Pointer to return value
+@param end_res Exclusive upper bound on the resolutions to queue
 @param tilec The tile to decode
 @param tccp Tile coding parameters
 @param p_manager the event manager
@@ -260,7 +260,7 @@ Decode the code-blocks of a tile
 @param check_pterm whether PTERM correct termination should be checked
 */
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
-                         volatile OPJ_BOOL* pret,
+                         OPJ_UINT32 end_res,
                          opj_tcd_tilecomp_t* tilec,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,

@@ -5,7 +5,7 @@
 #include "t1_cache.h"
 struct opj_decoder_workspace {
     opj_thread_pool_t *pool, *original_pool;
-    opj_t1_cache *codeblocks;
+    opj_t1_cache *codeblocks, *spare;
     struct {void *data; size_t capacity; int busy;} coefficients[3];
     size_t coefficient_bytes, coefficient_allocations, coefficient_hits;
 };
@@ -64,6 +64,7 @@ void opj_decoder_workspace_destroy(opj_decoder_workspace *workspace) {
     if (!workspace) return;
     opj_thread_pool_destroy(workspace->pool);
     opj_t1_cache_destroy(workspace->codeblocks);
+    opj_t1_cache_destroy(workspace->spare);
     for (int i = 0; i < 3; ++i) opj_aligned_free(workspace->coefficients[i].data);
     opj_free(workspace);
 }
@@ -77,8 +78,18 @@ void opj_decoder_workspace_unbind(opj_decoder_workspace *workspace, opj_codec_t 
     opj_decoder_workspace_wait(workspace);
     ((opj_j2k_t *)((opj_codec_private_t *)codec)->m_codec)->m_tp = workspace->original_pool;
 }
+int opj_decoder_workspace_swap_codeblocks(opj_decoder_workspace *workspace) {
+    opj_t1_cache *next = workspace->spare;
+    if (!workspace->codeblocks) return 0;
+    if (!next) next = opj_t1_cache_create();
+    if (!next) return 0;
+    workspace->spare = workspace->codeblocks;
+    workspace->codeblocks = next;
+    return 1;
+}
 size_t opj_decoder_workspace_retained(const opj_decoder_workspace *workspace) {
-    return workspace ? workspace->coefficient_bytes + opj_t1_cache_stat(workspace->codeblocks, 0) : 0;
+    return workspace ? workspace->coefficient_bytes + opj_t1_cache_stat(workspace->codeblocks, 0) +
+                       opj_t1_cache_stat(workspace->spare, 0) : 0;
 }
 size_t opj_decoder_workspace_coefficient_allocations(const opj_decoder_workspace *workspace) { return workspace ? workspace->coefficient_allocations : 0; }
 size_t opj_decoder_workspace_coefficient_hits(const opj_decoder_workspace *workspace) { return workspace ? workspace->coefficient_hits : 0; }
@@ -91,10 +102,19 @@ size_t opj_decoder_gray8_size(opj_codec_t *codec, const opj_image_t *image, OPJ_
     const opj_j2k_t *j2k = (opj_j2k_t *)((opj_codec_private_t *)codec)->m_codec;
     const opj_cp_t *cp = &j2k->m_cp;
     const opj_image_comp_t *gray = &image->comps[component];
-    if (!j2k->m_tcd || gray->prec > 16 || gray->dx != 1 || gray->dy != 1 ||
-        cp->tw != 1 || cp->th != 1 || cp->tx0 != 0 || cp->ty0 != 0 || image->x0 != 0 || image->y0 != 0 ||
-        image->x1 != cp->tdx || image->y1 != cp->tdy) return 0;
-    return (size_t)opj_uint_ceildivpow2(image->x1, reduce) * opj_uint_ceildivpow2(image->y1, reduce);
+    if (!j2k->m_tcd || reduce >= 32 || gray->prec > 16 || gray->dx != 1 || gray->dy != 1 ||
+        cp->tw != 1 || cp->th != 1 || cp->tx0 != 0 || cp->ty0 != 0 || image->y0 != 0 ||
+        image->y1 != cp->tdy || image->x1 > cp->tdx) return 0;
+    if (image->x0 || image->x1 != cp->tdx) {
+        /* A subpixel margin on both sides selects whole-tile reconstruction,
+         * which can be wider than the requested output. */
+        if (image->numcomps != 1 || j2k->m_private_image->x0 != 0 ||
+            j2k->m_private_image->x1 != cp->tdx ||
+            ((image->x0 >> reduce) == 0 && ((cp->tdx - image->x1) >> reduce) == 0)) return 0;
+    }
+    const size_t width = opj_uint_ceildivpow2(image->x1, reduce) - opj_uint_ceildivpow2(image->x0, reduce);
+    const size_t height = opj_uint_ceildivpow2(image->y1, reduce);
+    return height && width <= SIZE_MAX / height ? width * height : 0;
 }
 void opj_decoder_gray8_output(opj_codec_t *codec, OPJ_UINT32 component, OPJ_BYTE *pixels) {
     opj_tcd_t *tcd = ((opj_j2k_t *)((opj_codec_private_t *)codec)->m_codec)->m_tcd;

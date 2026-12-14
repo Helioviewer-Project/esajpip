@@ -3861,13 +3861,15 @@ static OPJ_BOOL opj_j2k_read_plt(opj_j2k_t *p_j2k,
                                 )
 {
     OPJ_UINT32 l_Zplt, l_tmp, l_packet_len = 0, i;
+    opj_tcp_t *tcp;
+    OPJ_UINT32 *offsets = NULL;
+    OPJ_UINT32 count = 0, offset = 0;
+    OPJ_BOOL padding = OPJ_FALSE;
 
     /* preconditions */
     assert(p_header_data != 00);
     assert(p_j2k != 00);
     assert(p_manager != 00);
-
-    OPJ_UNUSED(p_j2k);
 
     if (p_header_size < 1) {
         opj_event_msg(p_manager, EVT_ERROR, "Error reading PLT marker\n");
@@ -3878,19 +3880,48 @@ static OPJ_BOOL opj_j2k_read_plt(opj_j2k_t *p_j2k,
     ++p_header_data;
     --p_header_size;
 
+    tcp = &p_j2k->m_cp.tcps[p_j2k->m_current_tile_number];
+    /* A PLT segment is at most 65532 bytes. Keep just one table for a
+     * single tile-part, and only when this request can skip packets. */
+    if (!tcp->plt_offsets && l_Zplt == 0 && p_header_size &&
+            p_j2k->m_cp.tw == 1 && p_j2k->m_cp.th == 1 &&
+            tcp->m_nb_tile_parts == 1 && tcp->m_current_tile_part_number == 0 &&
+            (p_j2k->m_cp.m_specific_param.m_dec.m_reduce ||
+             p_j2k->m_specific_param.m_decoder.m_discard_tiles)) {
+        offsets = (OPJ_UINT32 *)opj_malloc((p_header_size + 1) * sizeof(OPJ_UINT32));
+        tcp->plt_offsets = offsets;
+        if (offsets) {
+            offsets[0] = 0;
+        }
+    }
+    tcp->plt_count = 0;
     for (i = 0; i < p_header_size; ++i) {
         opj_read_bytes(p_header_data, &l_tmp, 1);       /* Iplt_ij */
         ++p_header_data;
-        /* take only the last seven bytes */
         l_packet_len |= (l_tmp & 0x7f);
         if (l_tmp & 0x80) {
+            if (!l_packet_len || l_packet_len > (UINT32_MAX >> 7)) {
+                offsets = NULL;
+            }
             l_packet_len <<= 7;
         } else {
-            /* store packet length and proceed to next packet */
+            /* Some encoders pad the segment with trailing zero entries.
+             * An interior zero or an overflow disables the entire index. */
+            if (!l_packet_len) {
+                padding = OPJ_TRUE;
+            } else if (padding || l_packet_len > UINT32_MAX - offset) {
+                offsets = NULL;
+            } else if (offsets) {
+                offset += l_packet_len;
+                offsets[++count] = offset;
+            }
             l_packet_len = 0;
         }
     }
 
+    if (offsets) {
+        tcp->plt_count = count;
+    }
     if (l_packet_len != 0) {
         opj_event_msg(p_manager, EVT_ERROR, "Error reading PLT marker\n");
         return OPJ_FALSE;
@@ -9538,6 +9569,9 @@ static void opj_j2k_tcp_destroy(opj_tcp_t *p_tcp)
 
 static void opj_j2k_tcp_data_destroy(opj_tcp_t *p_tcp)
 {
+    opj_free(p_tcp->plt_offsets);
+    p_tcp->plt_offsets = NULL;
+    p_tcp->plt_count = 0;
     if (p_tcp->m_data) {
         opj_free(p_tcp->m_data);
         p_tcp->m_data = NULL;
@@ -11957,9 +11991,10 @@ static OPJ_BOOL opj_j2k_decode_tiles(opj_j2k_t *p_j2k,
     OPJ_UINT32 nr_tiles = 0;
     OPJ_OFF_T end_pos = 0;
 
-    /* Particular case for whole single tile decoding */
-    /* We can avoid allocating intermediate tile buffers */
+    /* Transfer a whole single tile directly unless a previous area
+     * request has already consumed its header. */
     if (p_j2k->m_cp.tw == 1 && p_j2k->m_cp.th == 1 &&
+            !p_j2k->m_cp.tcps[0].m_data &&
             p_j2k->m_cp.tx0 == 0 && p_j2k->m_cp.ty0 == 0 &&
             p_j2k->m_output_image->x0 == 0 &&
             p_j2k->m_output_image->y0 == 0 &&
@@ -12074,6 +12109,11 @@ static OPJ_BOOL opj_j2k_decode_tiles(opj_j2k_t *p_j2k,
                 p_j2k->m_cp.tcps[0].m_data != NULL) {
             l_current_tile_no = 0;
             p_j2k->m_current_tile_number = 0;
+            /* Reuse the compressed bytes, but reset precincts, codeblocks
+             * and strip geometry just as reading a new tile header would. */
+            if (!opj_tcd_init_decode_tile(p_j2k->m_tcd, 0, p_manager)) {
+                return OPJ_FALSE;
+            }
             p_j2k->m_specific_param.m_decoder.m_state |= J2K_STATE_DATA;
         } else {
             if (! opj_j2k_read_tile_header(p_j2k,

@@ -850,9 +850,15 @@ checks below.
 | `client_jpp` | Messages written by the server's own writer and by the client's, read back |
 | `client_jpp_malformed` | Damaged messages, all refused |
 | `client_reconstruct` | Every codestream of the corpus, the transcoder's reference images and the merger's reference movie, served by the server's own code at each resolution: the written codestream, the cached levels, the decoded pixels, and the movie's frame count and XML |
-| `client_image` | Sample scaling, component selection and display order, unchanged palette indices, and exact codeblock cache keys |
+| `client_image` | Sample scaling, component selection and display order, unchanged palette indices, lossless MQ decoding of mixed-density blocks, empty stripes between horizontal bands and partial stripes, full-height 9/7 crops with guarded caller output and unaligned edges, 9/7 codeblock boundaries, repeated strip, sparse and whole areas on one codec with and without gray8, consecutive 1×1 levels, incomplete grayscale and palette progressions, truncated crops, recovery after an unsupported Tier-1 bit plane and a short final RPCL packet with coarse jobs in flight, one-column and multi-layer RPCL crops across precinct rows with and without a layer limit, padded PLT tables, fallback before the first packet jump and rejection after a jump, multi-worker two-level 9/7 strip and ring boundaries, worker limits, alternating caches, exact codeblock keys and packed coefficient ranges |
 | `client_source` | Local/JPIP equivalence for JP2 and JPX with reordered layers, fewer layers than codestreams, channel/palette instructions, decoder geometry, immutable inputs and pixels at every reduction; also header requests, per-frame geometry and viewport fit, preview confirmation, refinement, rejected responses, pending-request preservation during restoration, metadata replay, first inspection with partial data, byte-limit to layer-limit transitions and decoded pixel equality; frames exported and imported between sources, their replay by the server, and invalid blocks leaving the source unchanged |
 | `client_converter` | Refusal of incomplete/header-only/unconfirmed quality input without overwriting output; completed continuation, reduced windows and replay |
+
+For HTJ2K coverage, pass raw codestreams as arguments to the built
+`tests/client/test_client_image` executable. For example, use the
+`input/nonregression/htj2k/Bretagne1_ht*.j2k` files from OpenJPEG data.
+It compares full-height and interior crops with whole decodes at up to
+three resolutions before running the built-in cases.
 
 When Zig and Node.js are available, the normal native test build also builds
 the scalar and SIMD WASM modules and registers `client_wasm` and
@@ -990,10 +996,16 @@ in its own memory, or NULL for default components.
 See [vendored OpenJPEG notes](vendor/openjpeg/README.md) for the private-API
 upgrade boundary.
 
-The context also caches up to 8 MiB of Tier-1 coefficients: those of the lowest
-resolutions whose coefficients together fit that budget, up to 1024x1024 for a
-4096x4096 frame.
-Reuse requires matching compressed bytes and coding parameters, not a hash alone;
-changed blocks decode normally. This helps immediate refinement of a frame, but
-has no hits when a long movie is decoded in separate resolution passes.
+A Tier-1 cache holds up to 8 MiB including keys. By default the context owns
+one. A coordinator serving interleaved previews can call
+`hvc_decoder_swap_codeblocks` between decodes to alternate between two caches
+without adding worker threads. The first swap creates the second cache.
+`hvc_decoder_retained` includes both, and `hvc_decoder_codeblock_stat` reports
+the active cache. Slots go to the first 1024 block positions in resolution
+order, interleaved across components. Whole-tile slots follow the block order across immediate resolution
+upgrades. Crops prefer the previous spatial position and evict older entries
+first within a bounded probe range.
+Reuse requires identical compressed bytes and coding parameters. A different
+frame can replace earlier blocks even when the cache has free slots. Blocks
+that exceed a slot's capacity decode normally without caching.
 Allocation failure simply skips caching. Destroying the context releases it.

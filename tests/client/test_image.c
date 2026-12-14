@@ -4,6 +4,7 @@
 #include "opj_includes.h"
 #include "t1_cache.h"
 #include "decoder_header.h"
+#include "decoder_workspace.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,25 +101,32 @@ static OPJ_SIZE_T read_bytes(void *bytes, OPJ_SIZE_T size, void *user) {
     return size;
 }
 
-static void verify_header(const output *encoded, OPJ_UINT32 components, const OPJ_UINT32 *expected_resolutions) {
-    output in = *encoded;
-    in.at = 0;
-    opj_codec_t *codec = opj_create_decompress(OPJ_CODEC_J2K);
-    opj_stream_t *stream = opj_stream_create(8192, OPJ_TRUE);
+static opj_image_t *read_header(output *in, opj_codec_t *codec, opj_stream_t *stream, unsigned layers) {
     opj_image_t *image = NULL;
     opj_dparameters_t parameters;
     check(codec != NULL && stream != NULL, "header decoder allocation");
+    in->at = 0;
     opj_set_default_decoder_parameters(&parameters);
-    opj_stream_set_user_data(stream, &in, NULL);
-    opj_stream_set_user_data_length(stream, in.size);
+    parameters.cp_layer = layers;
+    opj_stream_set_user_data(stream, in, NULL);
+    opj_stream_set_user_data_length(stream, in->size);
     opj_stream_set_read_function(stream, read_bytes);
     opj_stream_set_seek_function(stream, seek_bytes);
     opj_stream_set_skip_function(stream, skip_bytes);
     check(opj_setup_decoder(codec, &parameters) && opj_read_header(stream, codec, &image), "read encoded header");
+    return image;
+}
+
+static void verify_header(const output *encoded, OPJ_UINT32 components, const OPJ_UINT32 *expected_resolutions,
+                          OPJ_UINT32 expected_layers) {
+    output in = *encoded;
+    opj_codec_t *codec = opj_create_decompress(OPJ_CODEC_J2K);
+    opj_stream_t *stream = opj_stream_create(8192, OPJ_TRUE);
+    opj_image_t *image = read_header(&in, codec, stream, 0);
     for (OPJ_UINT32 c = 0; c < components; c++) {
         OPJ_UINT32 resolutions = 0, layers = 0;
         check(opj_decoder_get_coding_parameters(codec, c, &resolutions, &layers) &&
-              resolutions == (expected_resolutions ? expected_resolutions[c] : 3) && layers == 1,
+              resolutions == (expected_resolutions ? expected_resolutions[c] : 3) && layers == expected_layers,
               "main-header coding parameters differ from COD/COC settings");
     }
     OPJ_UINT32 resolutions = 123, layers = 456;
@@ -129,10 +137,29 @@ static void verify_header(const output *encoded, OPJ_UINT32 components, const OP
     opj_destroy_codec(codec);
 }
 
-static void encode_mct(opj_image_t *input, output *out, int irreversible, int mct) {
+static void encode_samples(opj_image_t *input, output *out, opj_cparameters_t *parameters) {
     opj_codec_t *codec = opj_create_compress(OPJ_CODEC_J2K);
     opj_stream_t *stream = opj_stream_create(8192, OPJ_FALSE);
     check(codec != NULL && stream != NULL, "encoder allocation");
+    opj_stream_set_user_data(stream, out, NULL);
+    opj_stream_set_write_function(stream, write_bytes);
+    opj_stream_set_seek_function(stream, seek_bytes);
+    opj_stream_set_skip_function(stream, skip_bytes);
+    const char *options[] = {"PLT=YES", NULL};
+    check(opj_setup_encoder(codec, parameters, input) &&
+          opj_encoder_set_extra_options(codec, options) && opj_start_compress(codec, input, stream) &&
+          opj_encode(codec, stream) && opj_end_compress(codec, stream), "encode known samples");
+    opj_stream_destroy(stream);
+    opj_destroy_codec(codec);
+    OPJ_UINT32 expected_res[4];
+    for (OPJ_UINT32 c = 0; c < input->numcomps && c < 4; ++c) {
+        expected_res[c] = (OPJ_UINT32)parameters->numresolution;
+    }
+    verify_header(out, input->numcomps, input->numcomps <= 4 ? expected_res : NULL,
+                  (OPJ_UINT32)parameters->tcp_numlayers);
+}
+
+static void encode_mct(opj_image_t *input, output *out, int irreversible, int mct) {
     opj_cparameters_t parameters;
     opj_set_default_encoder_parameters(&parameters);
     parameters.numresolution = (input->x1 < 4 || input->y1 < 4) ? 2 : 3;
@@ -140,25 +167,269 @@ static void encode_mct(opj_image_t *input, output *out, int irreversible, int mc
     parameters.cp_disto_alloc = 1;
     parameters.irreversible = irreversible;
     parameters.tcp_mct = (input->numcomps == 3 && mct) ? 1 : 0;
-    opj_stream_set_user_data(stream, out, NULL);
-    opj_stream_set_write_function(stream, write_bytes);
-    opj_stream_set_seek_function(stream, seek_bytes);
-    opj_stream_set_skip_function(stream, skip_bytes);
-    const char *options[] = {"PLT=YES", NULL};
-    check(opj_setup_encoder(codec, &parameters, input) &&
-          opj_encoder_set_extra_options(codec, options) && opj_start_compress(codec, input, stream) &&
-          opj_encode(codec, stream) && opj_end_compress(codec, stream), "encode known samples");
-    opj_stream_destroy(stream);
-    opj_destroy_codec(codec);
-    OPJ_UINT32 expected_res[4];
-    for (OPJ_UINT32 c = 0; c < input->numcomps && c < 4; ++c) {
-        expected_res[c] = (OPJ_UINT32)parameters.numresolution;
-    }
-    verify_header(out, input->numcomps, input->numcomps <= 4 ? expected_res : NULL);
+    encode_samples(input, out, &parameters);
 }
 
 static void encode(opj_image_t *input, output *out, int irreversible) {
     encode_mct(input, out, irreversible, 0);
+}
+
+/* opj_decode retains the single tile for subsequent area requests. Switch
+ * between full-height strips, sparse windows and the entire tile. */
+static void verify_areas(output in, unsigned layers, int packed) {
+    opj_codec_t *codec = opj_create_decompress(OPJ_CODEC_J2K);
+    opj_stream_t *stream = opj_stream_create(8192, OPJ_TRUE);
+    opj_image_t *image = read_header(&in, codec, stream, layers);
+    unsigned w = image->x1, h = image->y1;
+    const unsigned areas[][4] = {
+        {320, 0, 492, h}, {5, 1, 120, h - 2}, {64, 0, 232, h},
+        {255, 0, 256, h}, {w - 1, 0, w, h}, {0, 0, w, h}
+    };
+    output copy = in;
+    opj_codec_t *fresh = opj_create_decompress(OPJ_CODEC_J2K);
+    opj_stream_t *source = opj_stream_create(8192, OPJ_TRUE);
+    opj_image_t *ref = read_header(&copy, fresh, source, layers);
+    check(opj_decode(fresh, source, ref), "reference area decode");
+    uint8_t *gray = malloc((size_t)w * h);
+    check(gray != NULL, "area output allocation");
+    for (unsigned i = 0; i < sizeof areas / sizeof areas[0]; i++) {
+        const unsigned *a = areas[i];
+        unsigned width = a[2] - a[0], height = a[3] - a[1];
+        check(opj_set_decode_area(codec, image, a[0], a[1], a[2], a[3]), "repeated area setup");
+        size_t size = packed ? opj_decoder_gray8_size(codec, image, 0, 0) : 0;
+        check(size == ((packed && !a[1]) ? width * height : 0), "repeated gray8 size");
+        opj_decoder_gray8_output(codec, 0, size ? gray : NULL);
+        check(opj_decode(codec, stream, image), "repeated area decode");
+        check(image->comps[0].w == width && image->comps[0].h == height, "repeated area size");
+        for (unsigned y = 0; y < height; y++) {
+            const OPJ_INT32 *row = ref->comps[0].data + (y + a[1]) * w + a[0];
+            if (size) {
+                for (unsigned x = 0; x < width; x++)
+                    check(gray[y * width + x] == row[x], "repeated gray8 pixels");
+            } else {
+                check(!memcmp(image->comps[0].data + y * width, row, width * sizeof(*row)),
+                      "repeated area pixels");
+            }
+        }
+    }
+    free(gray);
+    opj_image_destroy(ref);
+    opj_stream_destroy(source);
+    opj_destroy_codec(fresh);
+    opj_image_destroy(image);
+    opj_stream_destroy(stream);
+    opj_destroy_codec(codec);
+}
+
+/* At the third decomposition, x1=492 maps to high-band sample 61.
+ * Synthesis still needs sample 64 in the next codeblock. */
+static void verify_irreversible_boundary(void) {
+    output out = {malloc(1 << 20), 0, 0, 1 << 20};
+    opj_image_cmptparm_t component = {0};
+    component.dx = component.dy = 1;
+    component.w = 600;
+    component.h = 512;
+    component.prec = 8;
+    opj_image_t *input = opj_image_create(1, &component, OPJ_CLRSPC_GRAY);
+    check(out.data && input, "boundary image");
+    input->x1 = component.w;
+    input->y1 = component.h;
+    uint32_t seed = 2;
+    for (unsigned i = 0; i < component.w * component.h; i++) {
+        seed = seed * 1103515245u + 12345u;
+        input->comps[0].data[i] = (int)((seed >> 16) & 255u);
+    }
+    opj_cparameters_t parameters;
+    opj_set_default_encoder_parameters(&parameters);
+    parameters.numresolution = 4;
+    parameters.irreversible = 1;
+    parameters.tcp_numlayers = 1;
+    parameters.cp_disto_alloc = 1;
+    encode_samples(input, &out, &parameters);
+    opj_image_destroy(input);
+    verify_areas(out, 0, 0);
+    verify_areas(out, 0, 1);
+    free(out.data);
+}
+
+/* A single empty LL packet. The 1x1 image has no detail subbands
+ * with samples, so both advertised resolutions give the same gray. */
+static void verify_tiny_levels(void) {
+    static const uint8_t bytes[] = {
+        0xff, 0x4f, 0xff, 0x51, 0, 41, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 1, 1,
+        0xff, 0x52, 0, 12, 0, OPJ_RPCL, 0, 1, 0, 1, 4, 4, 0, 1,
+        0xff, 0x5c, 0, 7, 64, 64, 72, 72, 80,
+        0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 15, 0, 1, 0xff, 0x93, 0, 0xff, 0xd9
+    };
+    hvc_decoder *decoder = hvc_decoder_create(0);
+    check(decoder != NULL, "tiny decoder");
+    for (int reduce = 0; reduce < 2; ++reduce) {
+        char error[256] = {0};
+        hvc_image image;
+        check(!hvc_openjpeg_decode_context(decoder, bytes, sizeof bytes, reduce, NULL,
+              &image, error, sizeof error), error);
+        check(image.width == 1 && image.height == 1 && image.pixels[0] == 128, "tiny gray level");
+    }
+    hvc_decoder_destroy(decoder);
+}
+
+/* A right-hand window skips several precincts before reaching its own.
+ * A whole-level decode reads every precinct at the requested resolutions. */
+static void verify_plt_window(void) {
+    uint8_t bytes[65536];
+    output out = {bytes, 0, 0, sizeof bytes};
+    opj_image_cmptparm_t component = {0};
+    component.dx = component.dy = 1;
+    component.w = 512;
+    component.h = 96;
+    component.prec = 8;
+    opj_image_t *input = opj_image_create(1, &component, OPJ_CLRSPC_GRAY);
+    check(input != NULL, "PLT image");
+    input->x1 = component.w;
+    input->y1 = component.h;
+    for (unsigned i = 0; i < component.w * component.h; i++)
+        input->comps[0].data[i] = (int)((i * 13 + i / 37) & 255);
+    opj_cparameters_t parameters;
+    opj_set_default_encoder_parameters(&parameters);
+    /* Multiple rows leave gaps between retained precincts. Each second
+     * layer must reuse the first layer's codeblocks and tag trees. */
+    parameters.tcp_numlayers = 2;
+    parameters.tcp_rates[0] = 4;
+    parameters.cp_disto_alloc = 1;
+    parameters.prog_order = OPJ_RPCL;
+    parameters.csty = 1;
+    parameters.numresolution = parameters.res_spec = 3;
+    for (int i = 0; i < 3; i++)
+        parameters.prcw_init[i] = parameters.prch_init[i] = 32;
+    encode_samples(input, &out, &parameters);
+    opj_image_destroy(input);
+
+    size_t sot = 2;
+    while (sot + 4 < out.size && bytes[sot + 1] != 0x90)
+        sot += 2 + (size_t)bytes[sot + 2] * 256 + bytes[sot + 3];
+    size_t plt = sot + 12;
+    check(plt + 5 < out.size && bytes[plt + 1] == 0x58, "PLT marker");
+    size_t end = plt + 2 + (size_t)bytes[plt + 2] * 256 + bytes[plt + 3];
+    check(end + 2 < out.size && bytes[end + 1] == 0x93 && out.size + 2 <= sizeof bytes,
+          "PLT end");
+    /* Some solar encoders pad the table with zero entries. */
+    memmove(bytes + end + 2, bytes + end, out.size - end);
+    bytes[end] = bytes[end + 1] = 0;
+    out.size += 2;
+    opj_write_bytes(bytes + plt + 2, (OPJ_UINT32)(end - plt), 2);
+    opj_write_bytes(bytes + sot + 6, (OPJ_UINT32)(out.size - 2 - sot), 4);
+
+    verify_areas(out, 1, 0);
+    verify_areas(out, 1, 1);
+    verify_areas(out, 0, 0);
+    verify_areas(out, 0, 1);
+    const uint32_t region[4] = {384, 0, 512, component.h};
+    hvc_decoder *decoder = hvc_decoder_create(opj_has_thread_support() ? 3 : 0);
+    check(decoder != NULL, "PLT decoder");
+    char error[256] = {0};
+    for (int reduce = 0; reduce < 3; reduce++) {
+        hvc_image whole, crop;
+        check(hvc_openjpeg_decode(bytes, out.size, reduce, NULL, &whole, error, sizeof error) == 0, error);
+        for (int invalid = 0; invalid <= 1; invalid++) {
+            /* A wrong total must fall back before the first jump. */
+            bytes[plt + 5] ^= (uint8_t)invalid;
+            check(hvc_openjpeg_decode_region(decoder, bytes, out.size, reduce, NULL,
+                region, &crop, error, sizeof error) == 0, error);
+            bytes[plt + 5] ^= (uint8_t)invalid;
+            check(crop.width == (128u >> reduce) && crop.height == whole.height, "PLT crop size");
+            for (unsigned y = 0; y < crop.height; y++)
+                check(!memcmp(crop.pixels + y * crop.width,
+                      whole.pixels + y * whole.width + (384u >> reduce), crop.width), "PLT crop pixels");
+        }
+        free(whole.pixels);
+    }
+    hvc_image truncated;
+    check(hvc_openjpeg_decode_region(decoder, bytes, out.size / 2, 0, NULL,
+          region, &truncated, error, sizeof error) != 0, "truncated grayscale crop");
+
+    /* An unsupported ROI shift fails in Tier-1, including the coarse
+     * blocks submitted while parsing the final resolution. */
+    const uint8_t rgn[] = {0xff, 0x5e, 0, 5, 0, 0, 30};
+    check(out.size + sizeof rgn <= sizeof bytes, "RGN capacity");
+    memmove(bytes + sot + sizeof rgn, bytes + sot, out.size - sot);
+    memcpy(bytes + sot, rgn, sizeof rgn);
+    error[0] = 0;
+    check(hvc_openjpeg_decode_context(decoder, bytes, out.size + sizeof rgn, 0, NULL,
+          &truncated, error, sizeof error) != 0 && error[0], "unsupported RPCL bit plane");
+    if (opj_has_thread_support())
+        check(strstr(error, "Tier-1") != NULL, "lost early Tier-1 error");
+    memmove(bytes + sot, bytes + sot + sizeof rgn, out.size - sot);
+
+    /* Cut the final packet inside a complete tile-part. A threaded RPCL
+     * decode has already dispatched the preceding resolutions. Drain them
+     * before freeing the packet data and reusing the workspace. */
+    size_t cut = out.size - 4;
+    uint8_t saved[2];
+    memcpy(saved, bytes + cut, 2);
+    memcpy(bytes + cut, bytes + out.size - 2, 2);
+    opj_write_bytes(bytes + sot + 6, (OPJ_UINT32)(cut - sot), 4);
+    check(hvc_openjpeg_decode_context(decoder, bytes, cut + 2, 0, NULL,
+          &truncated, error, sizeof error) != 0, "short final RPCL packet");
+    memcpy(bytes + cut, saved, 2);
+    opj_write_bytes(bytes + sot + 6, (OPJ_UINT32)(out.size - 2 - sot), 4);
+    hvc_image restored;
+    check(hvc_openjpeg_decode_context(decoder, bytes, out.size, 0, NULL,
+          &restored, error, sizeof error) == 0, error);
+    for (unsigned i = 0; i < component.w * component.h; i++)
+        check(restored.pixels[i] == ((i * 13 + i / 37) & 255), "RPCL decode after failure");
+
+    /* An incomplete progression ends before the requested resolution.
+     * The packed gray8 buffer must not expose pixels from the last decode. */
+    const uint8_t poc[] = {0xff, 0x5f, 0, 9, 0, 0, 0, 2, 2, 1, OPJ_RPCL};
+    check(out.size + sizeof poc <= sizeof bytes, "POC capacity");
+    memmove(bytes + sot + sizeof poc, bytes + sot, out.size - sot);
+    memcpy(bytes + sot, poc, sizeof poc);
+    hvc_image incomplete;
+    check(hvc_openjpeg_decode_context(decoder, bytes, out.size + sizeof poc, 0, NULL,
+          &incomplete, error, sizeof error) != 0, "missing gray8 resolution");
+    check(hvc_openjpeg_decode(bytes, out.size + sizeof poc, 0, NULL,
+          &incomplete, error, sizeof error) != 0, "missing unpacked resolution");
+    hv_render indexed = {0};
+    indexed.channel_count = 1;
+    check(hvc_openjpeg_decode_context(decoder, bytes, out.size + sizeof poc, 0, &indexed,
+          &incomplete, error, sizeof error) != 0, "missing palette resolution");
+    memmove(bytes + sot, bytes + sot + sizeof poc, out.size - sot);
+
+    /* With a correct total but a bad first length, the first packet is
+     * read before any jumps. Fall back and parse the remaining headers,
+     * including the finer resolution beyond the requested level. */
+    size_t first = plt + 5;
+    while (first < end && bytes[first] >= 128)
+        ++first;
+    check(first < end - 1 && bytes[first] < 127 && bytes[end - 1] > 1, "first PLT length");
+    ++bytes[first];
+    --bytes[end - 1];
+    const uint32_t left[4] = {0, 0, 128, component.h};
+    hvc_image fallback, reference;
+    check(hvc_openjpeg_decode_region(decoder, bytes, out.size, 1, NULL,
+          left, &fallback, error, sizeof error) == 0, error);
+    --bytes[first];
+    ++bytes[end - 1];
+    check(hvc_openjpeg_decode(bytes, out.size, 1, NULL, &reference, error, sizeof error) == 0, error);
+    check(fallback.width == 64 && fallback.height == reference.height, "PLT fallback size");
+    for (unsigned y = 0; y < fallback.height; y++)
+        check(!memcmp(fallback.pixels + y * fallback.width,
+              reference.pixels + y * reference.width, fallback.width), "PLT fallback pixels");
+    free(reference.pixels);
+
+    /* Keep the same total but misreport the last two requested packets.
+     * Their headers must still be checked after skipping earlier precincts. */
+    check(end >= plt + 9 && bytes[end - 2] >= 128 && bytes[end - 3] < 127 &&
+          bytes[end - 1] > 0, "PLT fixture lengths");
+    ++bytes[end - 3];
+    --bytes[end - 1];
+    hvc_image rejected;
+    check(hvc_openjpeg_decode_region(decoder, bytes, out.size, 0, NULL,
+          region, &rejected, error, sizeof error) != 0 &&
+          strstr(error, "Packet length disagrees with PLT"), "inconsistent PLT after a jump");
+    hvc_decoder_destroy(decoder);
 }
 
 static void verify_empty_prefix_layers(const output *encoded) {
@@ -369,7 +640,7 @@ static void verify_channels(void) {
     memcpy(coc_bytes + sot + sizeof coc, bytes + sot, out.size - sot);
     output with_coc = {coc_bytes, 0, out.size + sizeof coc, sizeof coc_bytes};
     const OPJ_UINT32 resolutions[] = {3, 2, 3};
-    verify_header(&with_coc, 3, resolutions);
+    verify_header(&with_coc, 3, resolutions, 1);
 
     hvc_image image;
     char error[256];
@@ -409,15 +680,34 @@ static void verify_codeblock_cache(void) {
     block.Mb = 1;
     block.numchunks = 1;
     block.chunks = &chunk;
+    opj_t1_slot *slot = opj_t1_cache_claim(cache, 0, OPJ_TRUE, &block, 0, 0);
     OPJ_INT32 pixels[] = {11, 22, 33, 44};
-    check(opj_t1_cache_transfer(cache, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_TRUE), "cache insert");
+    check(opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_TRUE), "cache insert");
     block.Mb = 31;
     memset(pixels, 0, sizeof pixels);
-    check(!opj_t1_cache_transfer(cache, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) && pixels[0] == 0,
+    check(!opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) && pixels[0] == 0,
           "cache hit bypassed HT bit-plane validation");
     block.Mb = 1;
-    check(opj_t1_cache_transfer(cache, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) &&
+    check(opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) &&
           pixels[0] == 11 && pixels[3] == 44, "unchanged codeblock was not reused");
+    for (unsigned bits = 6; bits <= 14; bits += 8) {
+        block.numbps = bits;
+        int limit = (1 << (bits + 1)) - 1;
+        OPJ_INT32 expected[] = {-limit, -1, 0, limit};
+        check(opj_t1_cache_transfer(slot, &block, 0, 0, 0, expected, OPJ_TRUE), "cache replace");
+        check(opj_t1_cache_transfer(slot, &block, 0, 0, 0, pixels, OPJ_FALSE) &&
+              !memcmp(expected, pixels, sizeof pixels), "packed coefficient range");
+        bytes[0] ^= 1;
+        check(!opj_t1_cache_transfer(slot, &block, 0, 0, 0, pixels, OPJ_FALSE),
+              "changed bytes reused a cached block");
+    }
+    opj_t1_cache_begin(cache);
+    slot = opj_t1_cache_claim(cache, 0, OPJ_FALSE, &block, 0, 0);
+    check(slot && opj_t1_cache_claim(cache, 1, OPJ_FALSE, &block, 0, 0) != slot,
+          "concurrent crop jobs share a slot");
+    opj_t1_cache_begin(cache);
+    check(opj_t1_cache_claim(cache, 1, OPJ_FALSE, &block, 0, 0) == slot,
+          "overlapping crop lost its slot");
     opj_t1_cache_destroy(cache);
 }
 
@@ -480,18 +770,53 @@ static void verify_wide_rows(void) {
     free(out.data);
 }
 
+static uint8_t *read_fixture(const char *path, long *size) {
+    FILE *file = fopen(path, "rb");
+    check(file != NULL && !fseek(file, 0, SEEK_END), path);
+    *size = ftell(file);
+    check(*size > 0 && !fseek(file, 0, SEEK_SET), path);
+    uint8_t *bytes = malloc((size_t)*size);
+    check(bytes && fread(bytes, 1, (size_t)*size, file) == (size_t)*size, path);
+    fclose(file);
+    return bytes;
+}
+
+/* Optional raw codestreams let the same sanitizer binary exercise HTJ2K,
+ * which the built-in encoder cannot generate. */
+static void verify_fixture_crops(const char *path) {
+    long size;
+    uint8_t *bytes = read_fixture(path, &size);
+    hvc_decoder *decoder = hvc_decoder_create(opj_has_thread_support() ? 3 : 0);
+    check(decoder != NULL, "fixture decoder");
+    char error[256] = {0};
+    for (int reduce = 0; reduce < 3; reduce++) {
+        hvc_image whole, crop;
+        check(!hvc_openjpeg_decode(bytes, (size_t)size, reduce, NULL, &whole, error, sizeof error), error);
+        const uint32_t w = whole.full_width, h = whole.full_height;
+        for (unsigned top = 0; top <= 1 && top < whole.height; ++top) {
+            const uint32_t region[] = {w / 5, top, w - w / 5, h};
+            check(!hvc_openjpeg_decode_region(decoder, bytes, (size_t)size, reduce, NULL,
+                  region, &crop, error, sizeof error), error);
+            check(crop.components == whole.components && crop.x + crop.width <= whole.width &&
+                  crop.y + crop.height <= whole.height, "fixture crop geometry");
+            size_t row = (size_t)crop.width * crop.components;
+            for (unsigned y = 0; y < crop.height; y++)
+                check(!memcmp(crop.pixels + y * row, whole.pixels +
+                      ((size_t)(y + crop.y) * whole.width + crop.x) * crop.components, row), path);
+        }
+        free(whole.pixels);
+        if (reduce + 1 == whole.resolutions) break;
+    }
+    hvc_decoder_destroy(decoder);
+    free(bytes);
+}
+
 /* A real 4096x4096 9/7 frame, where the Tier-1 cache budget, the strip count
  * of the vertical pass and the worker count matter: every worker count and
  * every repeat, with cache hits, must give the pixels of a fresh decode. */
 static void verify_large_frame(void) {
-    FILE *file = fopen(AIA, "rb");
-    check(file != NULL, "open " AIA);
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    uint8_t *bytes = malloc((size_t)size);
-    check(bytes != NULL && fread(bytes, 1, (size_t)size, file) == (size_t)size, "read " AIA);
-    fclose(file);
+    long size;
+    uint8_t *bytes = read_fixture(AIA, &size);
     /* The codestream box of the JP2 file. */
     long at = 0;
     while (at + 8 <= size && memcmp(bytes + at + 4, "jp2c", 4) != 0)
@@ -521,6 +846,15 @@ static void verify_large_frame(void) {
                 "large frame differs between worker counts or with cached blocks");
         }
         check(hvc_decoder_codeblock_stat(decoder, 1) > 0, "large frame reused no blocks");
+        check(hvc_decoder_codeblock_stat(decoder, 0) <= OPJ_T1_CACHE_BUDGET,
+              "large frame exceeded codeblock budget");
+        size_t hits = hvc_decoder_codeblock_stat(decoder, 1);
+        size_t retained = hvc_decoder_retained(decoder);
+        check(hvc_decoder_swap_codeblocks(decoder) &&
+              hvc_decoder_codeblock_stat(decoder, 1) == 0 &&
+              hvc_decoder_retained(decoder) > retained, "second block cache");
+        check(hvc_decoder_swap_codeblocks(decoder) &&
+              hvc_decoder_codeblock_stat(decoder, 1) == hits, "restored block cache");
         hvc_decoder_destroy(decoder);
     }
     free(reference[0].pixels);
@@ -561,6 +895,32 @@ static void verify_tag_tree_growth(void) {
     opj_tgt_destroy(decoder);
 }
 
+/* Use a caller-owned buffer with nonaligned edges and guard bytes. */
+static void verify_strip_target(hvc_decoder *decoder, const output *encoded,
+                                const hvc_image *ref, unsigned w, unsigned h, unsigned reduce) {
+    const uint32_t region[4] = {w / 5 + 1, 0, w - w / 6, h};
+    const unsigned mask = (1u << reduce) - 1u;
+    const unsigned x0 = (region[0] + mask) >> reduce;
+    const unsigned width = ((region[2] + mask) >> reduce) - x0;
+    const size_t size = (size_t)width * ref->height;
+    uint8_t *target = malloc(size + 2);
+    check(target && size, "strip target allocation");
+    target[0] = 23;
+    target[size + 1] = 67;
+    hvc_image crop;
+    char error[256] = {0};
+    hvc_decoder_output(decoder, target + 1, size, 0);
+    check(hvc_openjpeg_decode_region(decoder, encoded->data, encoded->size, (int)reduce,
+          NULL, region, &crop, error, sizeof error) == 0, error);
+    check(crop.pixels == target + 1 && crop.x == x0 && crop.y == 0 &&
+          crop.width == width && crop.height == ref->height, "strip target geometry");
+    check(target[0] == 23 && target[size + 1] == 67, "strip target overrun");
+    for (unsigned y = 0; y < crop.height; y++)
+        check(!memcmp(crop.pixels + (size_t)y * width,
+              ref->pixels + (size_t)y * ref->width + x0, width), "strip target samples");
+    free(target);
+}
+
 /* Odd/even 9/7 shapes (both grayscale fused gray8 and 3-component RGB/RGBA
  * with MCT), multi-job DWT/MCT thresholds, 12/16-bit signed & unsigned gray8,
  * and sparse/empty codeblocks must match across reductions, boundary-touching
@@ -596,10 +956,13 @@ static void verify_irreversible_shapes(void) {
             encode_mct(input, &out, 1, comps == 3);
             opj_image_destroy(input);
 
-            const uint32_t regions[3][4] = {
+            const uint32_t regions[][4] = {
                 {3, 2, w - 2, h - 3},
                 {0, 0, w - 1, h - 1},
                 {1, 1, w, h},
+                {0, 0, w - 3, h},
+                {w / 4, 0, w - w / 4, h},
+                {w / 3, 0, w, h},
             };
             char error[256] = {0};
             for (int reduce = 0; reduce <= 2; ++reduce) {
@@ -611,6 +974,7 @@ static void verify_irreversible_shapes(void) {
                     if (threads && !opj_has_thread_support()) continue;
                     hvc_decoder *dec = hvc_decoder_create(threads);
                     check(dec != NULL, "irreversible decoder allocation");
+                    if (comps == 1) verify_strip_target(dec, &out, &ref, w, h, (unsigned)reduce);
                     hvc_image got, part;
                     check(hvc_openjpeg_decode_context(dec, out.data, out.size, reduce,
                         NULL, &got, error, sizeof error) == 0, error);
@@ -636,7 +1000,7 @@ static void verify_irreversible_shapes(void) {
                         free(rgba);
                         hvc_decoder_output(dec, NULL, 0, 0);
                     }
-                    for (size_t ri = 0; ri < 3; ++ri) {
+                    for (size_t ri = 0; ri < sizeof regions / sizeof *regions; ++ri) {
                         check(hvc_openjpeg_decode_region(dec, out.data, out.size, reduce,
                             NULL, regions[ri], &part, error, sizeof error) == 0, error);
                         for (unsigned y = 0; y < part.height; ++y) {
@@ -713,23 +1077,39 @@ static void verify_irreversible_shapes(void) {
      * & unsigned fused gray8, and flat/sparse empty codeblocks in whole-tile
      * and region decode. */
     {
-        static const struct { unsigned w, h, prec, sgnd, flat; int rev_only; } gcases[] = {
-            {513, 513, 8, 0, 0, 0},
-            {513, 514, 8, 0, 0, 0},
-            {10500, 26, 8, 0, 0, 0},
-            {24, 24, 8, 0, 0, 0},
-            {69, 65, 12, 0, 0, 0},
-            {69, 65, 12, 1, 0, 0},
-            {69, 65, 16, 0, 0, 0},
-            {69, 65, 16, 1, 0, 0},
-            {129, 129, 8, 0, 1, 0},
-            {2, 2, 8, 0, 0, 1},
-            {3, 3, 8, 0, 0, 1},
-            {9, 9, 8, 0, 0, 1},
-            {10, 10, 8, 0, 0, 1},
-            {17, 17, 8, 0, 0, 1},
-            {18, 18, 8, 0, 0, 1},
-            {65, 65, 8, 0, 0, 1},
+        enum { RANDOM_SAMPLES, ONE_POINT, MIXED_DENSITY, HORIZONTAL_BANDS };
+        static const struct { unsigned w, h, prec, sgnd, pattern; int rev_only; } gcases[] = {
+            {513, 513, 8, 0, RANDOM_SAMPLES, 0},
+            {513, 514, 8, 0, RANDOM_SAMPLES, 0},
+            /* The coarser 9/7 pass starts at 64x64. Exercise both sides,
+             * odd ring tails and unequal worker bands across a short strip. */
+            {126, 129, 8, 0, RANDOM_SAMPLES, 0},
+            {127, 127, 8, 0, RANDOM_SAMPLES, 0},
+            {131, 135, 16, 1, RANDOM_SAMPLES, 0},
+            {1029, 515, 8, 0, RANDOM_SAMPLES, 0},
+            {2051, 131, 8, 0, RANDOM_SAMPLES, 0},
+            {10500, 26, 8, 0, RANDOM_SAMPLES, 0},
+            {24, 24, 8, 0, RANDOM_SAMPLES, 0},
+            {69, 65, 12, 0, RANDOM_SAMPLES, 0},
+            {69, 65, 12, 1, RANDOM_SAMPLES, 0},
+            {69, 65, 16, 0, RANDOM_SAMPLES, 0},
+            {69, 65, 16, 1, RANDOM_SAMPLES, 0},
+            {129, 129, 8, 0, ONE_POINT, 0},
+            {2, 2, 8, 0, RANDOM_SAMPLES, 1},
+            {3, 3, 8, 0, RANDOM_SAMPLES, 1},
+            {9, 9, 8, 0, RANDOM_SAMPLES, 1},
+            {10, 10, 8, 0, RANDOM_SAMPLES, 1},
+            {17, 17, 8, 0, RANDOM_SAMPLES, 1},
+            {18, 18, 8, 0, RANDOM_SAMPLES, 1},
+            {65, 65, 8, 0, RANDOM_SAMPLES, 1},
+            /* Lossless MQ refinement with partial groups in both axes.
+             * The finest subbands end in widths/heights 66, 67, 69 and 70. */
+            {133, 139, 8, 0, RANDOM_SAMPLES, 1},
+            {139, 133, 8, 0, RANDOM_SAMPLES, 1},
+            /* Sparse and dense 64x64 detail blocks plus partial stripes. */
+            {391, 263, 8, 0, MIXED_DENSITY, 1},
+            /* Full 64x64 detail blocks with empty stripes between bands. */
+            {128, 128, 8, 0, HORIZONTAL_BANDS, 1},
         };
         for (int irrev = 0; irrev <= 1; ++irrev) {
             for (size_t gi = 0; gi < sizeof gcases / sizeof gcases[0]; ++gi) {
@@ -751,8 +1131,14 @@ static void verify_irreversible_shapes(void) {
                 const int lo = sgnd ? -(1 << (prec - 1u)) : 0;
                 const unsigned mask = (1u << prec) - 1u;
                 for (unsigned i = 0; i < w * h; ++i) {
-                    if (gcases[gi].flat) {
+                    if (gcases[gi].pattern == ONE_POINT) {
                         input->comps[0].data[i] = (i == 0) ? 200 : 0;
+                    } else if (gcases[gi].pattern == HORIZONTAL_BANDS) {
+                        unsigned y = i / w;
+                        input->comps[0].data[i] = (y == 0 || y == 7 || y == 8 || y == 127)
+                            ? (int)((i * 73u + y) & 255u) : 128;
+                    } else if (gcases[gi].pattern == MIXED_DENSITY && i % w < 192) {
+                        input->comps[0].data[i] = i % 251 == 0 ? 255 : i % 197 == 0 ? 0 : 128;
                     } else {
                         seed = seed * 1103515245u + 12345u;
                         input->comps[0].data[i] = lo + (int)((seed >> 8) & mask);
@@ -785,6 +1171,7 @@ static void verify_irreversible_shapes(void) {
                     if (threads && !opj_has_thread_support()) continue;
                     hvc_decoder *dec = hvc_decoder_create(threads);
                     check(dec != NULL, "gray8 edge decoder allocation");
+                    if (irrev) verify_strip_target(dec, &out, &ref, w, h, 0);
                     hvc_image got, part;
                     check(hvc_openjpeg_decode_context(dec, out.data, out.size, 0,
                         NULL, &got, error, sizeof error) == 0, error);
@@ -881,8 +1268,13 @@ static void verify_irreversible_shapes(void) {
     free(out.data);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) verify_fixture_crops(argv[i]);
     verify_tag_tree_growth();
+    verify_tiny_levels();
+    verify_plt_window();
+    verify_irreversible_boundary();
+    check(!hvc_decoder_create(9), "worker limit");
     verify_codeblock_cache();
     verify(1, 0);
     verify(4, 0);

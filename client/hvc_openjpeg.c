@@ -60,8 +60,8 @@ static OPJ_BOOL seek_memory(OPJ_OFF_T position, void *user) {
     return OPJ_TRUE;
 }
 
-/* OpenJPEG reports why it failed through this, a line at a time: the last
- * line is kept. */
+/* Keep the original error before the outer decoder adds a generic
+ * tile failure. */
 typedef struct {
     char *text;
     size_t size;
@@ -70,6 +70,7 @@ typedef struct {
 
 static void keep_error(const char *text, void *user) {
     message *m = user;
+    if (m->reported) return;
     size_t length = strlen(text);
     while (length > 0 && text[length - 1] == '\n')
         length--;
@@ -108,6 +109,9 @@ void hvc_decoder_destroy(hvc_decoder *decoder) {
 }
 void *hvc_decoder_input(hvc_decoder *decoder, size_t size) {
     return reserve(&decoder->input, &decoder->input_capacity, size, &decoder->growths);
+}
+int hvc_decoder_swap_codeblocks(hvc_decoder *decoder) {
+    return opj_decoder_workspace_swap_codeblocks(decoder->workspace);
 }
 size_t hvc_decoder_retained(const hvc_decoder *decoder) {
     return decoder ? decoder->input_capacity + decoder->output_capacity + opj_decoder_workspace_retained(decoder->workspace) : 0;
@@ -496,8 +500,8 @@ static int decode(hvc_decoder *context, const uint8_t *codestream, size_t size, 
         if (!opj_set_decode_area(codec, image, image->x0 + region[0], image->y0 + region[1],
                                 image->x0 + region[2], image->y0 + region[3])) goto done;
     }
-    /* One whole gray tile: the DC shift packs each row while it is in cache. */
-    if (context && !region && out->components == 1 && !indexed)
+    /* One gray tile or full-height strip can pack directly into the target. */
+    if (context && out->components == 1 && !indexed)
         packed = opj_decoder_gray8_size(codec, image, components[0], (OPJ_UINT32)reduce);
     if (packed) {
         why = target ? "output buffer too small" : "out of memory";

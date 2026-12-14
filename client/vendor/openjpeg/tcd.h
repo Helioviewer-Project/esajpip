@@ -181,10 +181,19 @@ typedef struct opj_tcd_resolution {
     OPJ_UINT32 pw, ph;
     /* number of sub-bands for the resolution level (1 for lowest resolution level, 3 otherwise) */
     OPJ_UINT32 numbands;
+    /* Precinct and code-block grid for on-demand packet parsing. */
+    OPJ_INT32 tlcbgxstart, tlcbgystart;
+    OPJ_UINT32 cbgwidthexpn, cbgheightexpn;
+    OPJ_UINT32 cblkwidthexpn, cblkheightexpn;
+    /* RPCL keeps all layers of one precinct together. Only precincts
+     * with parsed headers occupy slots in the band arrays. */
+    OPJ_BOOL compact;
+    OPJ_UINT32 numprecincts;
+    OPJ_UINT32 last_precno;
     /* subband information */
     opj_tcd_band_t bands[3];
 
-    /* dimension of the resolution limited to window of interest. Only valid if tcd->whole_tile_decoding is set */
+    /* Clipped decode window in resolution coordinates. */
     OPJ_UINT32 win_x0;
     OPJ_UINT32 win_y0;
     OPJ_UINT32 win_x1;
@@ -217,7 +226,9 @@ typedef struct opj_tcd_tilecomp {
 
     /** data of the component limited to window of interest. Only valid for decoding and if tcd->whole_tile_decoding is NOT set (so exclusive of data member) */
     OPJ_INT32 *data_win;
-    /* dimension of the component limited to window of interest. Only valid for decoding and  if tcd->whole_tile_decoding is NOT set */
+    /* Nonzero width when data_win holds a padded 9/7 coefficient strip. */
+    OPJ_UINT32 strip_left, strip_width;
+    /* Clipped decode window in component coordinates. */
     OPJ_UINT32 win_x0;
     OPJ_UINT32 win_y0;
     OPJ_UINT32 win_x1;
@@ -279,21 +290,19 @@ typedef struct opj_tcd {
     OPJ_BITFIELD m_is_decoder : 1;
     /** Thread pool */
     opj_thread_pool_t* thread_pool;
-    /** Coordinates of the window of interest, in grid reference space */
-    OPJ_UINT32 win_x0;
-    OPJ_UINT32 win_y0;
-    OPJ_UINT32 win_x1;
-    OPJ_UINT32 win_y1;
-    /** Only valid for decoding. Whether the whole tile is decoded, or just the region in win_x0/win_y0/win_x1/win_y1 */
+    /** Whether all selected components use the whole tile. */
     OPJ_BOOL   whole_tile_decoding;
     /* Array of size image->numcomps indicating if a component must be decoded. NULL if all components must be decoded */
     OPJ_BOOL* used_component;
-    /* Not NULL: the DC shift writes component gray8_compno of a whole tile
-     * here as 8-bit samples (unsigned, most significant bits), instead of
-     * shifting the tile's samples in place. */
+    /* The final wavelet pass or DC shift can write the selected component
+     * of a single tile or full-height crop directly as 8-bit samples. */
     OPJ_BYTE *gray8;
     OPJ_UINT32 gray8_compno;
     OPJ_BOOL gray8_done;
+    /* Whole-tile RPCL may queue the coarse resolutions during Tier-2. */
+    OPJ_UINT32 t1_first_res;
+    OPJ_UINT64 t1_next_ordinal;
+    volatile OPJ_BOOL t1_ok;
 } opj_tcd_t;
 
 /**
@@ -477,6 +486,13 @@ OPJ_BOOL opj_tcd_copy_tile_data(opj_tcd_t *p_tcd,
  */
 OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec);
 
+void opj_tcd_precinct_bounds(const opj_tcd_resolution_t *res,
+                             const opj_tcd_band_t *band, OPJ_UINT32 precno,
+                             opj_tcd_precinct_t *prec);
+
+OPJ_BOOL opj_tcd_append_precinct(opj_tcd_resolution_t *res, OPJ_UINT32 precno,
+                             opj_event_mgr_t *manager);
+
 /** Returns whether a sub-band is empty (i.e. whether it has a null area)
  * @param band Sub-band handle.
  * @return OPJ_TRUE whether the sub-band is empty.
@@ -487,8 +503,7 @@ OPJ_BOOL opj_tcd_is_band_empty(opj_tcd_band_t* band);
 void opj_tcd_reinit_segment(opj_tcd_seg_t* seg);
 
 
-/** Returns whether a sub-band region contributes to the area of interest
- * tcd->win_x0,tcd->win_y0,tcd->win_x1,tcd->win_y1.
+/** Returns whether a sub-band region contributes to the resolution window.
  *
  * @param tcd    TCD handle.
  * @param compno Component number
