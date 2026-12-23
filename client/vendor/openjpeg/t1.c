@@ -1061,7 +1061,6 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
     /* Only cleanup uses the aggregation context. Keep it local across
      * consecutive run decisions, then publish the final state once. */
     OPJ_UINT64 agg = mqc->dctxs[T1_CTXNO_AGG];
-    OPJ_UINT64 *const uni = &mqc->dctxs[T1_CTXNO_UNI];
     opj_mqc_regs_t r = opj_mqc_load_regs(mqc);
     OPJ_UINT32 x, y;
 
@@ -1073,6 +1072,7 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
 
         for (x = 0; x < t1->w; x += 8, ++g, data += 8) {
             OPJ_UINT64 todo, runs;
+            OPJ_UINT32 col;
             opj_t1_window_load(&w, g, stride, vsc);
             todo = T1_SAMPLES & ~(g->sig | g->visited | g->refined);
             if (!w.sig && todo == T1_SAMPLES) {
@@ -1083,6 +1083,23 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
                         r.a >= ((OPJ_UINT64)1 << 63) + eight) {
                     r.a -= eight;
                     r.c -= eight;
+                    continue;
+                }
+                /* Otherwise decode the runs one by one up to the first
+                 * significant sample. The loop below does the rest. */
+                for (col = 0; col < 8U; ++col) {
+                    if (OPJ_MQC_UNLIKELY(opj_mqc_decode_skewed(mqc, &r, &agg))) {
+                        OPJ_UINT32 bit = 6U * col, v;
+                        bit += opj_mqc_decode_uni(mqc, &r) << 1;
+                        bit += opj_mqc_decode_uni(mqc, &r);
+                        v = opj_mqc_decode(mqc, &r, &mqc->dctxs[T1_CTXNO_SC]);
+                        opj_t1_set_significant(&w, bit, v);
+                        data[t1->offsets[bit]] = v ? -oneplushalf : oneplushalf;
+                        todo &= ~(((OPJ_UINT64)2 << bit) - 1U);
+                        break;
+                    }
+                }
+                if (col == 8U) {
                     continue;
                 }
             }
@@ -1100,8 +1117,8 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
                         todo &= ~((OPJ_UINT64)15 << bit);
                         continue;
                     }
-                    v = opj_mqc_decode(mqc, &r, uni) << 1;
-                    v |= opj_mqc_decode(mqc, &r, uni);
+                    v = opj_mqc_decode_uni(mqc, &r) << 1;
+                    v |= opj_mqc_decode_uni(mqc, &r);
                     todo &= ~((OPJ_UINT64)((2U << v) - 1U) << bit);
                     bit += v;
                     /* No neighbour is significant: the neutral context. */
@@ -1168,7 +1185,7 @@ static void opj_t1_dec_clnpass(opj_t1_t *t1, OPJ_INT32 bpno, OPJ_UINT32 cblksty)
         opj_mqc_regs_t r = opj_mqc_load_regs(mqc);
         int i;
         for (i = 0; i < 4; ++i) {
-            opj_mqc_decode(mqc, &r, &mqc->dctxs[T1_CTXNO_UNI]);
+            opj_mqc_decode_uni(mqc, &r);
         }
         opj_mqc_store_regs(mqc, &r);
     }

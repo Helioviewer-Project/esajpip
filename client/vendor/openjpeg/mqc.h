@@ -107,6 +107,10 @@ typedef struct opj_mqc {
 
 #define BYPASS_CT_INIT  0xDEADBEEF
 
+/* The decoding passes address it directly, even in position-independent code. */
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
 extern const OPJ_UINT64 opj_mqc_dstates_next[47 * 2 * 2];
 
 #include "mqc_inl.h"

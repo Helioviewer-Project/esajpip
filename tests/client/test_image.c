@@ -1407,6 +1407,74 @@ static void verify_irreversible_shapes(void) {
     free(out.data);
 }
 
+/* The last 9/7 pass takes whole rows of a multiple of 16 samples in chunks and
+ * skips empty code-blocks. Windows take the general path and must agree. */
+static void verify_irreversible_chunks(void) {
+    static const unsigned widths[] = {144, 160, 256, 272, 400};
+    const unsigned h = 86;
+    output out = {malloc(1u << 20), 0, 0, 1u << 20};
+    check(out.data != NULL, "chunk test output allocation");
+    for (size_t wi = 0; wi < sizeof widths / sizeof *widths; ++wi) {
+        const unsigned w = widths[wi];
+        for (unsigned block = 16; block <= 64; block *= 2) {
+            opj_image_cmptparm_t parm = {0};
+            parm.dx = parm.dy = 1;
+            parm.w = w;
+            parm.h = h;
+            parm.prec = 8;
+            opj_image_t *input = opj_image_create(1, &parm, OPJ_CLRSPC_GRAY);
+            check(input != NULL, "chunk test image allocation");
+            input->x1 = w;
+            input->y1 = h;
+            uint32_t seed = w + block;
+            for (unsigned i = 0; i < w * h; ++i) {
+                const unsigned x = i % w, y = i / w;
+                seed = seed * 1103515245u + 12345u;
+                /* Noise, vertical and horizontal stripes, and flat parts. */
+                input->comps[0].data[i] = (x / 48 + y / 40) % 4 == 0 ? (int)(seed >> 16 & 255) :
+                    (x / 48 + y / 40) % 4 == 1 ? (int)(x & 1) * 255 :
+                    (x / 48 + y / 40) % 4 == 2 ? (int)(y & 1) * 255 : 128;
+            }
+            opj_cparameters_t parameters;
+            opj_set_default_encoder_parameters(&parameters);
+            parameters.numresolution = 3;
+            parameters.tcp_numlayers = 1;
+            parameters.cp_disto_alloc = 1;
+            parameters.irreversible = 1;
+            parameters.cblockw_init = parameters.cblockh_init = (int)block;
+            out.at = out.size = 0;
+            encode_samples(input, &out, &parameters);
+            opj_image_destroy(input);
+            for (size_t t = 0; t < sizeof worker_counts / sizeof *worker_counts; ++t) {
+                if (worker_counts[t] && !opj_has_thread_support()) continue;
+                const uint32_t regions[][4] = {{0, 0, w - 16, h}, {16, 0, w, h}};
+                char error[256] = {0};
+                hvc_decoder *decoder = hvc_decoder_create(worker_counts[t]);
+                check(decoder != NULL, "chunk test decoder allocation");
+                for (size_t ri = 0; ri < sizeof regions / sizeof *regions; ++ri) {
+                    hvc_image whole, part;
+                    check(hvc_openjpeg_decode_region(decoder, out.data, out.size, 0, NULL,
+                        regions[ri], &part, error, sizeof error) == 0, error);
+                    const size_t size = (size_t)part.width * part.height;
+                    uint8_t *expected = malloc(size);
+                    check(expected && part.width == w - 16 && part.height == h, "chunk test window");
+                    memcpy(expected, part.pixels, size);
+                    check(hvc_openjpeg_decode_context(decoder, out.data, out.size, 0, NULL,
+                        &whole, error, sizeof error) == 0, error);
+                    for (unsigned y = 0; y < h; ++y) {
+                        check(!memcmp(whole.pixels + (size_t)y * w + regions[ri][0],
+                                      expected + (size_t)y * (w - 16), w - 16),
+                              "chunked rows differ from a window");
+                    }
+                    free(expected);
+                }
+                hvc_decoder_destroy(decoder);
+            }
+        }
+    }
+    free(out.data);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) verify_fixture_crops(argv[i]);
     verify_tag_tree_growth();
@@ -1426,6 +1494,7 @@ int main(int argc, char **argv) {
     verify_unused_subsampling();
     verify_wide_rows();
     verify_irreversible_shapes();
+    verify_irreversible_chunks();
 #ifdef OPJ_SIMD_128
     verify_centered_gray8();
 #endif

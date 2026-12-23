@@ -90,14 +90,30 @@ opj_t1_slot *opj_t1_cache_claim(opj_t1_cache *c, OPJ_UINT64 ordinal, OPJ_BOOL wh
     return &c->slots[selected];
 }
 
-static void append(unsigned char **p, const void *data, size_t n) {
-    if (n) memcpy(*p, data, n);
+/* Writes the next part of a key, or compares it with the stored one. */
+static OPJ_BOOL key_part(OPJ_BYTE **p, const void *data, size_t n, OPJ_BOOL store) {
+    if (n && store) memcpy(*p, data, n);
+    else if (n && memcmp(*p, data, n) != 0) return OPJ_FALSE;
     *p += n;
+    return OPJ_TRUE;
+}
+
+static OPJ_BOOL transfer_key(OPJ_BYTE *p, const OPJ_UINT32 *header, size_t header_size,
+                             const opj_tcd_cblk_dec_t *b, OPJ_BOOL store) {
+    if (!key_part(&p, header, header_size, store)) return OPJ_FALSE;
+    for (OPJ_UINT32 i=0; i<b->real_num_segs; ++i) {
+        if (!key_part(&p, &b->segs[i].len, 4, store) ||
+                !key_part(&p, &b->segs[i].real_num_passes, 4, store)) return OPJ_FALSE;
+    }
+    for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
+        if (!key_part(&p, &b->chunks[i].len, 4, store) ||
+                !key_part(&p, b->chunks[i].data, b->chunks[i].len, store)) return OPJ_FALSE;
+    }
+    return OPJ_TRUE;
 }
 
 OPJ_BOOL opj_t1_cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
     OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style, OPJ_INT32 *pixels, OPJ_BOOL store) {
-    unsigned char key[LARGE_BYTES], *p = key;
     OPJ_UINT32 header[] = {(OPJ_UINT32)(b->x1-b->x0), (OPJ_UINT32)(b->y1-b->y0),
         orient, roishift, style, b->numbps, b->Mb, b->real_num_segs, b->numchunks};
     /* MQ coefficients carry a sign and one extra midpoint bit. */
@@ -106,35 +122,27 @@ OPJ_BOOL opj_t1_cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
     size_t count = (size_t)header[0] * header[1];
     size_t bytes = count * (b->numbps <= 6 ? 1 : 2);
     size_t size = sizeof(header);
-    if (!count || count > 4096 || b->real_num_segs > (sizeof(key)-size)/8) return OPJ_FALSE;
+    if (!count || count > 4096 || b->real_num_segs > (LARGE_BYTES-size)/8) return OPJ_FALSE;
     size += (size_t)b->real_num_segs*8;
-    if (b->numchunks > (sizeof(key)-size)/4) return OPJ_FALSE;
+    if (b->numchunks > (LARGE_BYTES-size)/4) return OPJ_FALSE;
     size += (size_t)b->numchunks*4;
     for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
-        if (b->chunks[i].len > sizeof(key)-size) return OPJ_FALSE;
+        if (b->chunks[i].len > LARGE_BYTES-size) return OPJ_FALSE;
         size += b->chunks[i].len;
     }
     if (bytes + size > slot->limit) return OPJ_FALSE;
-    if (!store && (slot->key_size != size || slot->pixel_size != bytes)) {
-        ++slot->misses;
-        return OPJ_FALSE;
-    }
-    append(&p, header, sizeof(header));
-    for (OPJ_UINT32 i=0; i<b->real_num_segs; ++i) {
-        append(&p, &b->segs[i].len, 4); append(&p, &b->segs[i].real_num_passes, 4);
-    }
-    for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
-        append(&p, &b->chunks[i].len, 4); append(&p, b->chunks[i].data, b->chunks[i].len);
-    }
     if (!store) {
-        if (memcmp(slot->data + bytes, key, size) != 0) {
+        if (slot->key_size != size || slot->pixel_size != bytes ||
+                !transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_FALSE)) {
             ++slot->misses;
             return OPJ_FALSE;
         }
         if (b->numbps <= 6) {
-            for (size_t i = 0; i < count; ++i) pixels[i] = ((int8_t *)slot->data)[i];
+            const int8_t *data = (const int8_t *)slot->data;
+            for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
         } else {
-            for (size_t i = 0; i < count; ++i) pixels[i] = ((int16_t *)slot->data)[i];
+            const int16_t *data = (const int16_t *)slot->data;
+            for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
         }
         ++slot->hits;
         return OPJ_TRUE;
@@ -148,10 +156,11 @@ OPJ_BOOL opj_t1_cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
     slot->key_size = (OPJ_UINT32)size;
     slot->pixel_size = (OPJ_UINT32)bytes;
     if (b->numbps <= 6) {
-        for (size_t i = 0; i < count; ++i) ((int8_t *)slot->data)[i] = (int8_t)pixels[i];
+        int8_t *data = (int8_t *)slot->data;
+        for (size_t i = 0; i < count; ++i) data[i] = (int8_t)pixels[i];
     } else {
-        for (size_t i = 0; i < count; ++i) ((int16_t *)slot->data)[i] = (int16_t)pixels[i];
+        int16_t *data = (int16_t *)slot->data;
+        for (size_t i = 0; i < count; ++i) data[i] = (int16_t)pixels[i];
     }
-    memcpy(slot->data + bytes, key, size);
-    return OPJ_TRUE;
+    return transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_TRUE);
 }

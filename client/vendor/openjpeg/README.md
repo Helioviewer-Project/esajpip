@@ -39,7 +39,7 @@ has more space for the larger coefficients and keys at coarse resolutions.
 On a crop the coordinator probes up to 16 slots, preferring the previous
 spatial tag and then the least recently claimed slot. A tile generation
 prevents two jobs from claiming the same slot. Matching tags only guide
-placement. Lookup compares the complete key before expanding coefficients. ROI shift,
+placement. Lookup compares the complete key, in place, before expanding coefficients. ROI shift,
 higher precision, HT and termination checks bypass this cache.
 `decoder_workspace.c` owns its lifetime, the persistent thread pool, and up to
 64 MiB of reusable aligned coefficient buffers. Its opaque local interface in
@@ -84,8 +84,8 @@ SIMD helpers across `dwt.c`, `tcd.c`, `mct.c`, `t1.c`, and `sparse_array.c`;
 and `dwt.c` transposes four rows at a time with SSE or NEON as it does with
 WebAssembly SIMD.
 For whole-tile irreversible 9/7 transforms with even origin (`cas == 0`,
-dimension `>= 12`), `dwt.c` runs single-pass register-pipelined horizontal (4
-rows with SIMD transpose, or 1 row scalar) and in-place vertical (32-column
+dimension `>= 12`), `dwt.c` runs single-pass register-pipelined horizontal (one
+row at a time, four pairs of samples per SIMD step) and in-place vertical (32-column
 strips with a 4-row L1 state window) lifting, keeping all four lifting steps in
 registers/L1 without multi-pass sweeps over the full wavelet buffer.
 For odd origins (`cas == 1`), vertical lifting still uses the 4-strip path and
@@ -124,6 +124,10 @@ Other requests take the paths below.
   left for lack of blocks, it submits jobs for them.
 - Rows of coefficients are spaced by 48 samples more than their width. A
   power-of-two distance would map the rows of a filter to the same cache sets.
+- For whole rows of centered 8-bit output, a multiple of 16 samples wide, the last
+  pass works on four row pairs and about 128 columns at a time. It dequantizes,
+  runs both lifting steps and packs without leaving the L1 cache, reads
+  coefficients in place, and skips high bands without any coded blocks.
 Afterwards `gray8_done` is set. `j2k.c` then passes on the coefficient buffer, which
 can be smaller than the image, without reading it.
 
@@ -153,6 +157,8 @@ symbol and the offset of the two next states. The interval, the code value and
 its bit reservoir stay in registers during a pass. Decisions close to random
 use selects instead of branches, and load both next states while the decision
 is pending. Predictable ones branch. Renormalization is a single `clz` shift.
+Refilling the reservoir is a call that preserves nearly all registers where the
+compiler supports it. The uniform context never changes, so it has its own decision.
 PTERM checks reconcile buffered input through `opj_mqc_dec_unread`.
 The decoding passes in `t1.c` no longer use the encoder's flags. A group holds
 8 columns of a four-row stripe as 48-bit maps of significance, signs, visited
@@ -170,8 +176,8 @@ the sign context while the zero decision is pending. The two use disjoint
 contexts. Refinement lists the block's samples first. It then decodes them
 without unpredictable branches, with its three context states in registers.
 Cleanup decodes eight likely runs of an empty group at once if none of them
-needs a renormalization, and the first sign after a run with the neutral
-context. It checks the no-neighbour context once per pass. When zero is at
+needs a renormalization, and otherwise one by one until a sample becomes
+significant. It decodes the first sign after a run with the neutral context. It checks the no-neighbour context once per pass. When zero is at
 least as likely as at reset, the decoder branches on zeros and waits for a
 significant coefficient before looking up its sign context.
 `t1.c` runs single-threaded

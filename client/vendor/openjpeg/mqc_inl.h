@@ -185,11 +185,50 @@ static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT64 a)
 #endif
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define OPJ_MQC_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define OPJ_MQC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define OPJ_MQC_LIKELY(x)   (x)
+#define OPJ_MQC_UNLIKELY(x) (x)
+#endif
+
+#if defined(__has_attribute)
+#if __has_attribute(preserve_most) && (defined(__aarch64__) || defined(__x86_64__))
+#define OPJ_MQC_PRESERVE_MOST __attribute__((preserve_most))
+#endif
+#endif
+
+#ifdef OPJ_MQC_PRESERVE_MOST
+/* A call that keeps nearly all registers, so that the rare refill does not make
+ * a pass spill its state around each decision. */
+typedef struct {
+    OPJ_UINT64 c;
+    OPJ_UINT32 ct;
+} opj_mqc_refill_t;
+
+static OPJ_NOINLINE OPJ_MQC_PRESERVE_MOST opj_mqc_refill_t opj_mqc_refill(
+        opj_mqc_t *mqc, OPJ_UINT64 c, OPJ_UINT32 ct)
+{
+    opj_mqc_refill_t out;
+    opj_mqc_bytein_macro(mqc, c, ct);
+    out.c = c;
+    out.ct = ct;
+    return out;
+}
+#endif
+
 static OPJ_ALWAYS_INLINE void opj_mqc_renormd(opj_mqc_t *mqc, opj_mqc_regs_t *r,
                                    OPJ_UINT32 shift)
 {
-    if (shift > r->ct) {
+    if (OPJ_MQC_UNLIKELY(shift > r->ct)) {
+#ifdef OPJ_MQC_PRESERVE_MOST
+        opj_mqc_refill_t ref = opj_mqc_refill(mqc, r->c, r->ct);
+        r->c = ref.c;
+        r->ct = ref.ct;
+#else
         opj_mqc_bytein_macro(mqc, r->c, r->ct);
+#endif
     }
     r->a <<= shift;
     r->c <<= shift;
@@ -247,6 +286,21 @@ static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode(opj_mqc_t *mqc,
     return opj_mqc_decode_state(mqc, r, ctx, *ctx);
 }
 
+/* Uniform context (state 46, Qe = 0x5601, MPS = 0): never changes state. */
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode_uni(opj_mqc_t *mqc,
+        opj_mqc_regs_t *r)
+{
+    const OPJ_UINT64 qe = (OPJ_UINT64)0x5601 << 48;
+    const OPJ_UINT64 rest = r->a - qe;
+    const OPJ_UINT64 above = r->c - qe;
+    const OPJ_BOOL low = r->c < qe;
+    const OPJ_BOOL exchange = rest < qe;
+    r->c = low ? r->c : above;
+    r->a = low ? qe : rest;
+    opj_mqc_renormd(mqc, r, opj_mqc_renorm_shift(r->a));
+    return (OPJ_UINT32)low ^ (OPJ_UINT32)exchange;
+}
+
 /* The same decision for contexts with a predictable symbol. */
 static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode_skewed(opj_mqc_t *mqc,
         opj_mqc_regs_t *r, OPJ_UINT64 *ctx)
@@ -256,10 +310,10 @@ static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode_skewed(opj_mqc_t *mqc,
     const OPJ_UINT64 rest = r->a - qe;
     OPJ_UINT32 exchange;
 
-    if (r->c >= qe) {
+    if (OPJ_MQC_LIKELY(r->c >= qe)) {
         r->c -= qe;
         r->a = rest;
-        if (rest >> 63) {
+        if (OPJ_MQC_LIKELY(rest >> 63)) {
             return (OPJ_UINT32)(state >> 32) & 1;
         }
         exchange = rest < qe;
