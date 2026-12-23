@@ -1,6 +1,7 @@
 /* Pixel conversion on lossless codestreams with known sample values. */
 #include "hvc_openjpeg.h"
 #define OPJ_SKIP_POISON
+#include "simd_128.h"
 #include "opj_includes.h"
 #include "t1_cache.h"
 #include "decoder_header.h"
@@ -327,6 +328,25 @@ static void verify_gray_windows(void) {
         free(out.data);
     }
 }
+
+#ifdef OPJ_SIMD_128
+/* Clipping, ties to even, large positive overflow and an unaligned store. */
+static void verify_centered_gray8(void) {
+    const float samples[16] = {
+        -1e20f, -129.0f, -128.0f, -127.5f, -126.5f, -1.5f, -0.5f, 0.0f,
+        0.5f, 1.5f, 2.5f, 125.5f, 126.5f, 127.0f, 128.0f, 1e20f
+    };
+    const uint8_t expected[16] = {
+        0, 0, 0, 0, 2, 126, 128, 128, 128, 130, 130, 254, 254, 255, 255, 255
+    };
+    uint8_t out[18] = {0};
+    opj_simd_store_centered_u8x16(out + 1,
+        opj_simd_f32_load(samples), opj_simd_f32_load(samples + 4),
+        opj_simd_f32_load(samples + 8), opj_simd_f32_load(samples + 12));
+    check(out[0] == 0 && out[17] == 0 && !memcmp(out + 1, expected, sizeof expected),
+          "centered gray8 packing");
+}
+#endif
 
 /* A single empty LL packet. The 1x1 image has no detail subbands
  * with samples, so both advertised resolutions give the same gray. */
@@ -938,6 +958,49 @@ static void verify_large_frame(void) {
     free(bytes);
 }
 
+/* One lossless code-block per image. Exercise every combination of
+ * partial 8-column groups and 4-row stripes, including complete groups. */
+static void verify_group_edges(void) {
+    static const int modes[] = {0, J2K_CCP_CBLKSTY_VSC, J2K_CCP_CBLKSTY_LAZY,
+                                J2K_CCP_CBLKSTY_VSC | J2K_CCP_CBLKSTY_LAZY};
+    uint8_t bytes[8192], expected[40 * 36];
+    for (unsigned w = 33; w <= 40; ++w) {
+        for (unsigned h = 33; h <= 36; ++h) {
+            opj_image_cmptparm_t parm = {0};
+            parm.dx = parm.dy = 1;
+            parm.w = w;
+            parm.h = h;
+            parm.prec = 8;
+            for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
+                opj_image_t *input = opj_image_create(1, &parm, OPJ_CLRSPC_GRAY);
+                check(input != NULL, "group edge allocation");
+                input->x1 = w;
+                input->y1 = h;
+                for (unsigned i = 0; i < w * h; ++i) {
+                    expected[i] = i % w < 16 && i % 53 ? 128 : (uint8_t)(i * 73u);
+                    input->comps[0].data[i] = expected[i];
+                }
+                opj_cparameters_t parameters;
+                opj_set_default_encoder_parameters(&parameters);
+                parameters.numresolution = 1;
+                parameters.tcp_numlayers = 1;
+                parameters.cp_disto_alloc = 1;
+                parameters.mode = modes[m];
+                output out = {bytes, 0, 0, sizeof bytes};
+                encode_samples(input, &out, &parameters);
+                opj_image_destroy(input);
+                char error[256] = {0};
+                hvc_image got;
+                check(hvc_openjpeg_decode(out.data, out.size, 0, NULL, &got,
+                    error, sizeof error) == 0, error);
+                check(got.width == w && got.height == h && got.components == 1 &&
+                      memcmp(got.pixels, expected, w * h) == 0, "lossless group edge");
+                free(got.pixels);
+            }
+        }
+    }
+}
+
 static void verify_tag_tree_growth(void) {
     opj_event_mgr_t manager = {0};
     opj_tgt_tree_t *encoder = opj_tgt_create(1, 1, &manager);
@@ -1347,6 +1410,7 @@ static void verify_irreversible_shapes(void) {
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) verify_fixture_crops(argv[i]);
     verify_tag_tree_growth();
+    verify_group_edges();
     verify_tiny_levels();
     verify_plt_window();
     verify_irreversible_boundary();
@@ -1362,6 +1426,9 @@ int main(int argc, char **argv) {
     verify_unused_subsampling();
     verify_wide_rows();
     verify_irreversible_shapes();
+#ifdef OPJ_SIMD_128
+    verify_centered_gray8();
+#endif
     verify_large_frame();
     return 0;
 }

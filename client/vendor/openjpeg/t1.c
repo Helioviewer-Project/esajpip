@@ -897,7 +897,12 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_sigpass_internal(opj_t1_t *t1,
         for (x = 0; x < t1->w; x += 8, ++g, data += 8) {
             OPJ_UINT64 samples, todo, visited;
             opj_t1_window_load(&w, g, stride, vsc);
-            samples = opj_t1_group_samples(t1->w - x, t1->h - y) & ~g->sig;
+            /* With no significant neighbours this group has no symbols.
+             * The preceding cleanup pass already cleared visited. */
+            if (!w.sig) {
+                continue;
+            }
+            samples = T1_SAMPLES & ~(g->sig | g->refined);
             visited = todo = opj_t1_window_near(&w) & samples;
 
             while (todo) {
@@ -1053,7 +1058,9 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
     const OPJ_BYTE *const lut_zc = mqc->lut_ctxno_zc_orient;
     const OPJ_INT32 oneplushalf = (1 << bpno) | ((1 << bpno) >> 1);
     const OPJ_UINT32 stride = t1->groups_stride;
-    OPJ_UINT64 *const agg = &mqc->dctxs[T1_CTXNO_AGG];
+    /* Only cleanup uses the aggregation context. Keep it local across
+     * consecutive run decisions, then publish the final state once. */
+    OPJ_UINT64 agg = mqc->dctxs[T1_CTXNO_AGG];
     OPJ_UINT64 *const uni = &mqc->dctxs[T1_CTXNO_UNI];
     opj_mqc_regs_t r = opj_mqc_load_regs(mqc);
     OPJ_UINT32 x, y;
@@ -1065,33 +1072,31 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
         opj_t1_window_start(&w, g, stride, vsc);
 
         for (x = 0; x < t1->w; x += 8, ++g, data += 8) {
-            OPJ_UINT64 todo, runs = 0;
+            OPJ_UINT64 todo, runs;
             opj_t1_window_load(&w, g, stride, vsc);
-            todo = opj_t1_group_samples(t1->w - x, t1->h - y) &
-                   ~(g->sig | g->visited);
-            if (t1->h - y >= 4) {
-                /* The first samples of columns with no significant neighbour.
-                 * No earlier pass of this bit-plane coded samples in them. */
-                if (!w.sig && todo == T1_SAMPLES) {
-                    /* Eight likely runs that need no renormalization. */
-                    const OPJ_UINT64 eight = (*agg & OPJ_MQC_QE_MASK) << 3;
-                    if (!(*agg >> 32 & 1) && (*agg >> 60) == 0 && r.c >= eight &&
-                            r.a - eight >= (OPJ_UINT64)1 << 63 && r.a >= eight) {
-                        r.a -= eight;
-                        r.c -= eight;
-                        continue;
-                    }
+            todo = T1_SAMPLES & ~(g->sig | g->visited | g->refined);
+            if (!w.sig && todo == T1_SAMPLES) {
+                /* Eight likely runs without renormalization. Qe < 0x1000
+                 * keeps their sum below half the interval range. */
+                const OPJ_UINT64 eight = (agg & OPJ_MQC_QE_MASK) << 3;
+                if (!(agg >> 32 & 1U) && (agg >> 60) == 0 && r.c >= eight &&
+                        r.a >= ((OPJ_UINT64)1 << 63) + eight) {
+                    r.a -= eight;
+                    r.c -= eight;
+                    continue;
                 }
-                runs = opj_t1_window_near(&w);
-                runs |= runs >> 1;
-                runs = ~(runs | runs >> 2) & T1_ROW0 & todo;
             }
+            /* A run needs a full column with no significant neighbour.
+             * Check row three to exclude incomplete bottom stripes. */
+            runs = opj_t1_window_near(&w);
+            runs |= runs >> 1;
+            runs = ~(runs | runs >> 2) & T1_ROW0 & todo & (todo >> 3);
 
             while (todo) {
                 OPJ_UINT32 bit = opj_t1_first_bit(todo);
                 OPJ_UINT32 v, sc;
                 if (runs >> bit & 1) {
-                    if (!opj_mqc_decode_skewed(mqc, &r, agg)) {
+                    if (!opj_mqc_decode_skewed(mqc, &r, &agg)) {
                         todo &= ~((OPJ_UINT64)15 << bit);
                         continue;
                     }
@@ -1116,13 +1121,15 @@ static OPJ_ALWAYS_INLINE void opj_t1_dec_clnpass_internal(opj_t1_t *t1,
                 v = opj_mqc_decode(mqc, &r, &mqc->dctxs[sc & 0x1f]) ^ (sc >> 7);
                 opj_t1_set_significant(&w, bit, v);
                 data[t1->offsets[bit]] = v ? -oneplushalf : oneplushalf;
-                /* The next column now has a significant neighbour. */
-                runs &= ~((OPJ_UINT64)0xfc0 << (bit - bit % 6));
+                /* Only row zero can start a run. In a six-bit column,
+                 * the next such bit is 3 to 6 positions ahead. */
+                runs &= ~((OPJ_UINT64)0x78 << bit);
             }
             g->visited = 0;
             opj_t1_window_store(&w, g);
         }
     }
+    mqc->dctxs[T1_CTXNO_AGG] = agg;
     opj_mqc_store_regs(mqc, &r);
 }
 
@@ -2383,11 +2390,28 @@ static OPJ_BOOL opj_t1_decode_cblk(opj_t1_t *t1,
     {
         const OPJ_UINT32 count = t1->groups_stride * ((t1->h + 3U) / 4U + 2U);
         OPJ_UINT32 bit;
-        for (bit = 0; bit < 48; ++bit) {
-            t1->offsets[bit] = (OPJ_UINT16)(bit % 6 * t1->w + bit / 6);
+        /* Bit one is the second row of column zero. Its offset is the
+         * width used to build this worker's table. */
+        if (t1->offsets[1] != t1->w) {
+            for (bit = 0; bit < 48; ++bit) {
+                t1->offsets[bit] = (OPJ_UINT16)(bit % 6 * t1->w + bit / 6);
+            }
         }
         assert(count <= T1_MAX_GROUPS);
         memset(t1->groups, 0, count * sizeof(*t1->groups));
+    }
+    /* Mark padding once instead of clipping the groups in every pass.
+     * A real refined sample is already significant. Padding stays
+     * insignificant, so it cannot affect neighbours or be refined. */
+    if ((t1->w & 7U) || (t1->h & 3U)) {
+        OPJ_UINT32 y;
+        for (y = 0; y < t1->h; y += 4U) {
+            opj_t1_group_t *g = opj_t1_stripe_groups(t1, y);
+            OPJ_UINT32 x = t1->h - y < 4U ? 0U : (t1->w & ~7U);
+            for (; x < t1->w; x += 8U) {
+                g[x / 8U].refined = T1_SAMPLES ^ opj_t1_group_samples(t1->w - x, t1->h - y);
+            }
+        }
     }
     opj_mqc_reset_dec(mqc);
 

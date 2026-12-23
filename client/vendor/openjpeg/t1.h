@@ -183,7 +183,7 @@ typedef struct {
     OPJ_UINT64 sig;     /**< significant */
     OPJ_UINT64 neg;     /**< significant and negative */
     OPJ_UINT64 visited; /**< coded by the last significance pass */
-    OPJ_UINT64 refined; /**< refined at least once */
+    OPJ_UINT64 refined; /**< refined at least once, or outside this block */
 } opj_t1_group_t;
 
 /** Groups of the narrowest code-block, 4x1024, with a border on each side */

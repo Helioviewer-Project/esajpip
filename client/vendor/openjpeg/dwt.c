@@ -4750,6 +4750,12 @@ static INLINE void opj_v8dwt_pack_gray8_scalar(const OPJ_FLOAT32 *src,
 static INLINE void opj_v8dwt_pack_gray8_16(V97_T v0, V97_T v1, V97_T v2, V97_T v3,
         OPJ_BYTE *dst, const opj_dwt_gray8_t *g)
 {
+    /* For centered 8-bit output, saturate to signed bytes and flip the
+     * sign bit to add the level shift to all 16 samples at once. */
+    if (g->shr == 0 && g->add == 128) {
+        opj_simd_store_centered_u8x16(dst, v0, v1, v2, v3);
+        return;
+    }
     const opj_simd_f32x4_t vlo = opj_simd_f32_splat((OPJ_FLOAT32)g->lo);
     const opj_simd_f32x4_t vhi = opj_simd_f32_splat((OPJ_FLOAT32)g->hi);
     const opj_simd_i32x4_t vadd = opj_simd_i32_splat(g->add);

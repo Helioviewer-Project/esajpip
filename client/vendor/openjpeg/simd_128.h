@@ -45,6 +45,19 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
     return wasm_i32x4_trunc_sat_f32x4(
                wasm_f32x4_min(wasm_f32x4_max(wasm_f32x4_nearest(x), lo), hi));
 }
+static inline void opj_simd_store_centered_u8x16(uint8_t *dst,
+        opj_simd_f32x4_t v0, opj_simd_f32x4_t v1,
+        opj_simd_f32x4_t v2, opj_simd_f32x4_t v3)
+{
+    const v128_t a = wasm_i16x8_narrow_i32x4(
+        wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(v0)),
+        wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(v1)));
+    const v128_t b = wasm_i16x8_narrow_i32x4(
+        wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(v2)),
+        wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(v3)));
+    wasm_v128_store(dst, wasm_v128_xor(wasm_i8x16_narrow_i16x8(a, b),
+                                        wasm_i8x16_splat(-128)));
+}
 #define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
     wasm_v128_store((dst), wasm_u8x16_narrow_i16x8( \
                         wasm_i16x8_narrow_i32x4((v0), (v1)), \
@@ -88,6 +101,17 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
 {
     return vcvtnq_s32_f32(vminq_f32(vmaxq_f32(x, lo), hi));
 }
+static inline void opj_simd_store_centered_u8x16(uint8_t *dst,
+        opj_simd_f32x4_t v0, opj_simd_f32x4_t v1,
+        opj_simd_f32x4_t v2, opj_simd_f32x4_t v3)
+{
+    const int16x8_t a = vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(v0)),
+                                        vcvtnq_s32_f32(v1));
+    const int16x8_t b = vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(v2)),
+                                        vcvtnq_s32_f32(v3));
+    const int8x16_t packed = vqmovn_high_s16(vqmovn_s16(a), b);
+    vst1q_u8(dst, veorq_u8(vreinterpretq_u8_s8(packed), vdupq_n_u8(128)));
+}
 #define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
     vst1q_u8((dst), vcombine_u8( \
                  vqmovun_s16(vcombine_s16(vmovn_s32(v0), vmovn_s32(v1))), \
@@ -129,6 +153,20 @@ static inline opj_simd_i32x4_t opj_simd_f32_clamp_round_i32(opj_simd_f32x4_t x,
                                                             opj_simd_f32x4_t hi)
 {
     return _mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(x, lo), hi));
+}
+static inline void opj_simd_store_centered_u8x16(uint8_t *dst,
+        opj_simd_f32x4_t v0, opj_simd_f32x4_t v1,
+        opj_simd_f32x4_t v2, opj_simd_f32x4_t v3)
+{
+    /* CVTPS2DQ returns INT_MIN on positive overflow. Keep the float
+     * clamp for that case and for the existing NaN and MXCSR behavior. */
+    const __m128 lo = _mm_set1_ps(-128.0f), hi = _mm_set1_ps(127.0f);
+    const __m128i a = _mm_packs_epi32(opj_simd_f32_clamp_round_i32(v0, lo, hi),
+                                      opj_simd_f32_clamp_round_i32(v1, lo, hi));
+    const __m128i b = _mm_packs_epi32(opj_simd_f32_clamp_round_i32(v2, lo, hi),
+                                      opj_simd_f32_clamp_round_i32(v3, lo, hi));
+    _mm_storeu_si128((__m128i *)dst, _mm_xor_si128(_mm_packs_epi16(a, b),
+                                                  _mm_set1_epi8(-128)));
 }
 #define opj_simd_store_u8x16(dst, v0, v1, v2, v3) \
     _mm_storeu_si128((__m128i *)(dst), \

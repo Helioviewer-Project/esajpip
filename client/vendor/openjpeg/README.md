@@ -156,7 +156,10 @@ is pending. Predictable ones branch. Renormalization is a single `clz` shift.
 PTERM checks reconcile buffered input through `opj_mqc_dec_unread`.
 The decoding passes in `t1.c` no longer use the encoder's flags. A group holds
 8 columns of a four-row stripe as 48-bit maps of significance, signs, visited
-and refined samples. A pass loads a group and its surroundings into one word
+and refined samples. Padding in a partial group starts marked as refined
+but insignificant. This excludes it from propagation and cleanup without
+changing neighbourhoods. Refinement only visits significant samples.
+A pass loads a group and its surroundings into one word
 for significance and one for signs. A shift then gives the 3x3 neighbourhood
 of any sample, and `t1_dec_luts.h` its zero and sign coding contexts. The passes
 visit just the set bits of a map in scan order, which preserves the MQ symbol
