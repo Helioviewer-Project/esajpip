@@ -39,41 +39,21 @@
 #ifndef OPJ_MQC_INL_H
 #define OPJ_MQC_INL_H
 
-/* For internal use of opj_mqc_decode_macro() */
-#define opj_mqc_mpsexchange_macro(d, curctx, a) \
-{ \
-    const OPJ_UINT32 w_ = *(curctx); \
-    if (a < (w_ >> 16)) { \
-        d = !(w_ & 1); \
-        *curctx = opj_mqc_dstates_next[2 * (w_ & 0x7f) + 1]; \
-    } else { \
-        d = w_ & 1; \
-        *curctx = opj_mqc_dstates_next[2 * (w_ & 0x7f)]; \
-    } \
-}
-
-/* For internal use of opj_mqc_decode_macro() */
-#define opj_mqc_lpsexchange_macro(d, curctx, a) \
-{ \
-    const OPJ_UINT32 w_ = *(curctx); \
-    if (a < (w_ >> 16)) { \
-        a = w_ >> 16; \
-        d = w_ & 1; \
-        *curctx = opj_mqc_dstates_next[2 * (w_ & 0x7f)]; \
-    } else { \
-        a = w_ >> 16; \
-        d = !(w_ & 1); \
-        *curctx = opj_mqc_dstates_next[2 * (w_ & 0x7f) + 1]; \
-    } \
-}
-
+/* For decoder passes specialized by their constant arguments. */
+#if defined(__GNUC__)
+#define OPJ_ALWAYS_INLINE __inline__ __attribute__((always_inline))
+#define OPJ_NOINLINE __attribute__((noinline))
+#else
+#define OPJ_ALWAYS_INLINE INLINE
+#define OPJ_NOINLINE
+#endif
 
 /**
 Decode a symbol using raw-decoder. Cfr p.506 TAUBMAN
 @param mqc MQC handle
 @return Returns the decoded symbol (0 or 1)
 */
-static INLINE OPJ_UINT32 opj_mqc_raw_decode(opj_mqc_t *mqc)
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_raw_decode(opj_mqc_t *mqc)
 {
     OPJ_UINT32 d;
     if (mqc->ct == 0) {
@@ -162,94 +142,136 @@ static INLINE OPJ_BOOL opj_mqc_no_ff32(const OPJ_BYTE *p)
         } \
 }
 
-/* The left shift that brings a (1 to 0xffff) to at least 0x8000. */
-static INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT32 a)
+/* The decoder's interval, held in registers during a pass. Both values are
+ * left-aligned: a in bits 48..63, and c as in mqc->c. */
+typedef struct {
+    OPJ_UINT64 a, c;
+    OPJ_UINT32 ct;
+} opj_mqc_regs_t;
+
+#define OPJ_MQC_QE_MASK ((OPJ_UINT64)0xffff << 48)
+
+static OPJ_ALWAYS_INLINE opj_mqc_regs_t opj_mqc_load_regs(const opj_mqc_t *mqc)
+{
+    opj_mqc_regs_t r;
+    r.a = (OPJ_UINT64)mqc->a << 48;
+    r.c = mqc->c;
+    r.ct = mqc->ct;
+    return r;
+}
+
+static OPJ_ALWAYS_INLINE void opj_mqc_store_regs(opj_mqc_t *mqc, const opj_mqc_regs_t *r)
+{
+    mqc->a = (OPJ_UINT32)(r->a >> 48);
+    mqc->c = r->c;
+    mqc->ct = r->ct;
+}
+
+/* The left shift that brings a nonzero a to at least 0x8000 << 48. */
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT64 a)
 {
 #if defined(__GNUC__)
-    return (OPJ_UINT32)__builtin_clz(a) - 16U;
+    return (OPJ_UINT32)__builtin_clzll(a);
 #elif defined(_MSC_VER)
     unsigned long msb;
-    _BitScanReverse(&msb, a);
-    return 15U - (OPJ_UINT32)msb;
+    _BitScanReverse(&msb, (unsigned long)(a >> 32));
+    return 31U - (OPJ_UINT32)msb;
 #else
     OPJ_UINT32 n = 0;
-    for (; a < 0x8000; a <<= 1) {
+    for (; !(a >> 63); a <<= 1) {
         ++n;
     }
     return n;
 #endif
 }
 
-/* For internal use of opj_mqc_decode_macro() */
-#define opj_mqc_renormd_macro(mqc, a, c, ct) \
-{ \
-    const OPJ_UINT32 shift_ = opj_mqc_renorm_shift(a); \
-    if (shift_ > ct) { \
-        opj_mqc_bytein_macro(mqc, c, ct); \
-    } \
-    a <<= shift_; \
-    c <<= shift_; \
-    ct -= shift_; \
+static OPJ_ALWAYS_INLINE void opj_mqc_renormd(opj_mqc_t *mqc, opj_mqc_regs_t *r,
+                                   OPJ_UINT32 shift)
+{
+    if (shift > r->ct) {
+        opj_mqc_bytein_macro(mqc, r->c, r->ct);
+    }
+    r->a <<= shift;
+    r->c <<= shift;
+    r->ct -= shift;
 }
 
-#define opj_mqc_decode_macro(d, mqc, curctx, a, c, ct) \
-{ \
-    /* Implements ISO 15444-1 C.3.2 Decoding a decision (DECODE) */ \
-    /* Note: alternate "J.2 - Decoding an MPS or an LPS in the */ \
-    /* software-conventions decoder" has been tried, but does not bring any */ \
-    /* improvement. See https://github.com/uclouvain/openjpeg/issues/921 */ \
-    a -= *(curctx) >> 16;  \
-    if ((c >> 48) < (*(curctx) >> 16)) {  \
-        opj_mqc_lpsexchange_macro(d, curctx, a);  \
-        opj_mqc_renormd_macro(mqc, a, c, ct);  \
-    } else {  \
-        c -= (OPJ_UINT64)(*(curctx) >> 16) << 48;  \
-        if ((a & 0x8000) == 0) { \
-            opj_mqc_mpsexchange_macro(d, curctx, a); \
-            opj_mqc_renormd_macro(mqc, a, c, ct); \
-        } else { \
-            d = *(curctx) & 1; \
-        } \
-    } \
+/* Keeps a value in a register: compilers otherwise merge the two loads below
+ * into one that waits for the decision. */
+#if defined(__GNUC__)
+#define opj_mqc_keep(x) __asm__("" : "+r"(x))
+#else
+#define opj_mqc_keep(x) (void)(x)
+#endif
+
+/* Implements ISO 15444-1 C.3.2 Decoding a decision (DECODE), for contexts
+ * whose symbols are close to random: selects replace the LPS/MPS branches, so
+ * a mispredicted symbol costs no branch. Both possible next states are loaded
+ * while the decision is pending, as decisions in one context depend on each
+ * other. state is *ctx, which a caller can load ahead. */
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode_state(opj_mqc_t *mqc,
+        opj_mqc_regs_t *r, OPJ_UINT64 *ctx, OPJ_UINT64 state)
+{
+    const OPJ_BYTE *const next = (const OPJ_BYTE *)opj_mqc_dstates_next +
+                                 (OPJ_UINT32)state;
+    OPJ_UINT64 after_mps = ((const OPJ_UINT64 *)next)[0];
+    OPJ_UINT64 after_lps = ((const OPJ_UINT64 *)next)[1];
+    const OPJ_UINT64 qe = state & OPJ_MQC_QE_MASK;
+    const OPJ_UINT64 rest = r->a - qe;
+    const OPJ_UINT64 above = r->c - qe;
+    const OPJ_BOOL low = r->c < qe;         /* the lower subinterval */
+    const OPJ_BOOL exchange = rest < qe;    /* the MPS has the smaller one */
+    OPJ_UINT64 upper, lower;
+
+    opj_mqc_keep(after_mps);
+    opj_mqc_keep(after_lps);
+    /* Without a renormalization the state stays. That is only possible in the
+     * upper subinterval, and then rest is at least qe. */
+    upper = rest >> 63 ? state : after_mps;
+    opj_mqc_keep(upper);
+    upper = exchange ? after_lps : upper;
+    lower = exchange ? after_mps : after_lps;
+    opj_mqc_keep(upper);
+    opj_mqc_keep(lower);
+    *ctx = low ? lower : upper;
+
+    r->c = low ? r->c : above;
+    r->a = low ? qe : rest;
+    opj_mqc_renormd(mqc, r, opj_mqc_renorm_shift(r->a));
+    return (OPJ_UINT32)(state >> 32 & 1) ^ (OPJ_UINT32)low ^ (OPJ_UINT32)exchange;
 }
 
-/* The same decision as opj_mqc_decode_macro(), for contexts whose symbols are
- * close to random: selects replace the LPS/MPS branches and one shift the
- * renormalization loop, so a mispredicted symbol costs no branch. Only a
- * renormalization that needs a new byte loops. */
-#define opj_mqc_decode_branchless_macro(d, mqc, curctx, a, c, ct) \
-{ \
-    const OPJ_UINT32 state_ = *(curctx); \
-    OPJ_UINT32 qeval_ = state_ >> 16, lps_, exchange_, shift_, next_; \
-    a -= qeval_; \
-    lps_ = (c >> 48) < qeval_; \
-    exchange_ = lps_ ^ (a < qeval_); \
-    d = (state_ & 1) ^ exchange_; \
-    c -= lps_ ? 0 : (OPJ_UINT64)qeval_ << 48; \
-    a = lps_ ? qeval_ : a; \
-    shift_ = opj_mqc_renorm_shift(a); \
-    /* The state changes only with a renormalization. */ \
-    next_ = opj_mqc_dstates_next[2 * (state_ & 0x7f) + exchange_]; \
-    *(curctx) = state_ ^ ((state_ ^ next_) & (0U - (OPJ_UINT32)(shift_ != 0))); \
-    if (shift_ > ct) { \
-        opj_mqc_bytein_macro(mqc, c, ct); \
-    } \
-    a <<= shift_; \
-    c <<= shift_; \
-    ct -= shift_; \
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode(opj_mqc_t *mqc,
+        opj_mqc_regs_t *r, OPJ_UINT64 *ctx)
+{
+    return opj_mqc_decode_state(mqc, r, ctx, *ctx);
 }
 
-#define DOWNLOAD_MQC_DEC_VARIABLES(mqc, curctx, a, c, ct) \
-        register OPJ_UINT32 *curctx = mqc->dcurctx; \
-        register OPJ_UINT64 c = mqc->c; \
-        register OPJ_UINT32 a = mqc->a; \
-        register OPJ_UINT32 ct = mqc->ct
+/* The same decision for contexts with a predictable symbol. */
+static OPJ_ALWAYS_INLINE OPJ_UINT32 opj_mqc_decode_skewed(opj_mqc_t *mqc,
+        opj_mqc_regs_t *r, OPJ_UINT64 *ctx)
+{
+    const OPJ_UINT64 state = *ctx;
+    const OPJ_UINT64 qe = state & OPJ_MQC_QE_MASK;
+    const OPJ_UINT64 rest = r->a - qe;
+    OPJ_UINT32 exchange;
 
-#define UPLOAD_MQC_DEC_VARIABLES(mqc, curctx, a, c, ct) \
-        mqc->dcurctx = curctx; \
-        mqc->c = c; \
-        mqc->a = a; \
-        mqc->ct = ct;
+    if (r->c >= qe) {
+        r->c -= qe;
+        r->a = rest;
+        if (rest >> 63) {
+            return (OPJ_UINT32)(state >> 32) & 1;
+        }
+        exchange = rest < qe;
+    } else {
+        r->a = qe;
+        exchange = rest >= qe;
+    }
+    *ctx = ((const OPJ_UINT64 *)((const OPJ_BYTE *)opj_mqc_dstates_next +
+                                 (OPJ_UINT32)state))[exchange];
+    opj_mqc_renormd(mqc, r, opj_mqc_renorm_shift(r->a));
+    return ((OPJ_UINT32)(state >> 32) & 1) ^ exchange;
+}
 
 #define DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct) \
         register const opj_mqc_state_t **curctx = mqc->curctx; \
@@ -262,31 +284,6 @@ static INLINE OPJ_UINT32 opj_mqc_renorm_shift(OPJ_UINT32 a)
         mqc->c = c; \
         mqc->a = a; \
         mqc->ct = ct;
-
-/**
-Input a byte
-@param mqc MQC handle
-*/
-static INLINE void opj_mqc_bytein(opj_mqc_t *const mqc)
-{
-    opj_mqc_bytein_macro(mqc, mqc->c, mqc->ct);
-}
-
-/**
-Renormalize mqc->a and mqc->c while decoding
-@param mqc MQC handle
-*/
-#define opj_mqc_renormd(mqc) \
-    opj_mqc_renormd_macro(mqc, mqc->a, mqc->c, mqc->ct)
-
-/**
-Decode a symbol
-@param d OPJ_UINT32 value where to store the decoded symbol
-@param mqc MQC handle
-@return Returns the decoded symbol (0 or 1) in d
-*/
-#define opj_mqc_decode(d, mqc) \
-    opj_mqc_decode_macro(d, mqc, mqc->dcurctx, mqc->a, mqc->c, mqc->ct)
 
 /**
 Output a byte, doing bit-stuffing if necessary.

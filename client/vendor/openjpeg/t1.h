@@ -178,6 +178,17 @@ in T1.C are used by some function in TCD.C.
 /** Flags for 4 consecutive rows of a column */
 typedef OPJ_UINT32 opj_flag_t;
 
+/** Decoder state of 8 columns of a stripe: see the decoding passes in t1.c */
+typedef struct {
+    OPJ_UINT64 sig;     /**< significant */
+    OPJ_UINT64 neg;     /**< significant and negative */
+    OPJ_UINT64 visited; /**< coded by the last significance pass */
+    OPJ_UINT64 refined; /**< refined at least once */
+} opj_t1_group_t;
+
+/** Groups of the narrowest code-block, 4x1024, with a border on each side */
+#define T1_MAX_GROUPS (3U * 258U)
+
 /**
 Tier-1 coding (coding of code-block coefficients)
 */
@@ -200,13 +211,22 @@ typedef struct opj_t1 {
     OPJ_UINT32 flagssize;
     OPJ_BOOL   encoder;
 
-    /* The 3 variables below are only used by the decoder */
+    /* The variables below are only used by the decoder */
     /* set to TRUE in multithreaded context */
     OPJ_BOOL     mustuse_cblkdatabuffer;
     /* Temporary buffer to concatenate all chunks of a codebock */
     OPJ_BYTE    *cblkdatabuffer;
     /* Maximum size available in cblkdatabuffer */
     OPJ_UINT32   cblkdatabuffersize;
+    /* Groups by stripe, with a border, groups_stride apart */
+    OPJ_UINT32   groups_stride;
+    opj_t1_group_t groups[T1_MAX_GROUPS];
+    /* Position in data of each bit of a sample map, for the current width.
+     * Bit 63 ends a list. */
+    OPJ_UINT16   offsets[64];
+    /* Samples of a refinement pass. A group is listed in fours. */
+    OPJ_UINT16   list_offset[4096 + 4];
+    OPJ_BYTE     list_ctxno[4096 + 4];
 } opj_t1_t;
 
 /** @name Exported functions */
@@ -248,6 +268,15 @@ static INLINE void opj_t1_status_fail(volatile OPJ_BOOL* pret)
 #error "opj_t1_status_fail requires __atomic or _Interlocked intrinsics"
 #endif
 }
+
+/* Lets Tier-1 run the wavelet transform of a whole gray 9/7 tile: the coarse
+ * levels once their blocks are decoded, and the finest two in strips of rows,
+ * while the coefficients are still in the processor's caches. Call it before
+ * the first opj_t1_decode_cblks of the tile. It sets tcd->t1_strips if the tile
+ * qualifies. */
+void opj_t1_strips_create(opj_tcd_t *tcd);
+/* Call it once all jobs have drained. */
+void opj_t1_strips_destroy(opj_tcd_t *tcd);
 
 /**
 Decode the code-blocks of a tile

@@ -495,7 +495,7 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
      * Every layer of every coarser resolution precedes the final one.
      * Threaded MQ reads private chunk copies, leaving packet bytes intact. */
     OPJ_UINT32 split = 0;
-    if (tcd->whole_tile_decoding && p_tile->numcomps == 1 &&
+    if ((tcd->whole_tile_decoding || tcd->t1_strips) && p_tile->numcomps == 1 &&
             (!tcd->used_component || tcd->used_component[0]) &&
             l_tcp->prg == OPJ_RPCL && !l_tcp->POC && !l_tcp->numpocs &&
             l_tcp->tccps[0].cblksty == 0 && p_tile->comps[0].minimum_num_resolutions > 1 &&

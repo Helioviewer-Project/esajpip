@@ -103,17 +103,19 @@ size_t opj_decoder_gray8_size(opj_codec_t *codec, const opj_image_t *image, OPJ_
     const opj_cp_t *cp = &j2k->m_cp;
     const opj_image_comp_t *gray = &image->comps[component];
     if (!j2k->m_tcd || reduce >= 32 || gray->prec > 16 || gray->dx != 1 || gray->dy != 1 ||
-        cp->tw != 1 || cp->th != 1 || cp->tx0 != 0 || cp->ty0 != 0 || image->y0 != 0 ||
-        image->y1 != cp->tdy || image->x1 > cp->tdx) return 0;
-    if (image->x0 || image->x1 != cp->tdx) {
-        /* A subpixel margin on both sides selects whole-tile reconstruction,
-         * which can be wider than the requested output. */
-        if (image->numcomps != 1 || j2k->m_private_image->x0 != 0 ||
-            j2k->m_private_image->x1 != cp->tdx ||
-            ((image->x0 >> reduce) == 0 && ((cp->tdx - image->x1) >> reduce) == 0)) return 0;
+        cp->tw != 1 || cp->th != 1 || cp->tx0 != 0 || cp->ty0 != 0 ||
+        image->y1 > cp->tdy || image->x1 > cp->tdx) return 0;
+    if (image->x0 || image->y0 || image->x1 != cp->tdx || image->y1 != cp->tdy) {
+        /* Subpixel margins on all sides select whole-tile reconstruction,
+         * which can be larger than the requested output. */
+        const opj_image_t *full = j2k->m_private_image;
+        if (image->numcomps != 1 || full->x0 != 0 || full->y0 != 0 ||
+            full->x1 != cp->tdx || full->y1 != cp->tdy ||
+            ((image->x0 >> reduce) == 0 && ((cp->tdx - image->x1) >> reduce) == 0 &&
+             (image->y0 >> reduce) == 0 && ((cp->tdy - image->y1) >> reduce) == 0)) return 0;
     }
     const size_t width = opj_uint_ceildivpow2(image->x1, reduce) - opj_uint_ceildivpow2(image->x0, reduce);
-    const size_t height = opj_uint_ceildivpow2(image->y1, reduce);
+    const size_t height = opj_uint_ceildivpow2(image->y1, reduce) - opj_uint_ceildivpow2(image->y0, reduce);
     return height && width <= SIZE_MAX / height ? width * height : 0;
 }
 void opj_decoder_gray8_output(opj_codec_t *codec, OPJ_UINT32 component, OPJ_BYTE *pixels) {

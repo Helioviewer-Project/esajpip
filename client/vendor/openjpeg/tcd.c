@@ -1601,7 +1601,8 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
         }
     }
 
-    if (p_tcd->whole_tile_decoding) {
+    opj_t1_strips_create(p_tcd);
+    if (p_tcd->whole_tile_decoding && !p_tcd->t1_strips) {
         for (compno = 0; compno < p_tcd->image->numcomps; compno++) {
             opj_tcd_tilecomp_t* tilec = &(p_tcd->tcd_image->tiles->comps[compno]);
             opj_tcd_resolution_t *l_res = &
@@ -1679,13 +1680,14 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
             opj_t1_status_fail(&p_tcd->t1_ok);
             opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
         }
+        opj_t1_strips_destroy(p_tcd);
         return OPJ_FALSE;
     }
     /* FIXME _ProfStop(PGROUP_T2); */
 
     /* Tier-2 established the decoded resolution. Allocate a dense strip
      * before Tier-1 so workers can place coefficients in disjoint ranges. */
-    if (!p_tcd->whole_tile_decoding) {
+    if (!p_tcd->whole_tile_decoding && !p_tcd->t1_strips) {
         for (compno = 0; compno < p_tcd->image->numcomps; compno++) {
             opj_tcd_tilecomp_t* tilec = &(p_tcd->tcd_image->tiles->comps[compno]);
             opj_image_comp_t* image_comp = &(p_tcd->image->comps[compno]);
@@ -2067,6 +2069,10 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     if (p_manager_mutex) {
         opj_mutex_destroy(p_manager_mutex);
     }
+    if (p_tcd->t1_strips) {
+        p_tcd->gray8_done = OPJ_TRUE;
+        opj_t1_strips_destroy(p_tcd);
+    }
     if (!opj_t1_status_ok(&p_tcd->t1_ok)) {
         if (p_tcd->t1_first_res) opj_event_msg(p_manager, EVT_ERROR, "Tier-1 decoding failed\n");
         return OPJ_FALSE;
@@ -2089,6 +2095,9 @@ static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
             continue;
         }
 
+        if (p_tcd->gray8_done && compno == p_tcd->gray8_compno) {
+            continue;   /* Tier-1 ran the transform. */
+        }
         if (l_tccp->qmfbid == 1) {
             if (! opj_dwt_decode(p_tcd, l_tile_comp,
                                  l_img_comp->resno_decoded + 1)) {

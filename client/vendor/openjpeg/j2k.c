@@ -10303,6 +10303,20 @@ static OPJ_BOOL opj_j2k_update_image_data(opj_tcd_t * p_tcd,
             continue;
         }
 
+        if (p_tcd->gray8_done && i == p_tcd->gray8_compno &&
+                l_img_comp_dest->data == NULL) {
+            /* The samples were packed elsewhere. This buffer can be smaller
+             * than the image, and only shows that there was a component. */
+            l_img_comp_dest->data = p_tcd->whole_tile_decoding ?
+                                    l_tilec->data : l_tilec->data_win;
+            if (p_tcd->whole_tile_decoding) {
+                l_tilec->data = NULL;
+            } else {
+                l_tilec->data_win = NULL;
+            }
+            continue;
+        }
+
         l_width_src = (OPJ_UINT32)(res_x1 - res_x0);
         l_height_src = (OPJ_UINT32)(res_y1 - res_y0);
 

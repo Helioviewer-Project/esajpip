@@ -303,6 +303,8 @@ typedef struct opj_tcd {
     OPJ_UINT32 t1_first_res;
     OPJ_UINT64 t1_next_ordinal;
     volatile OPJ_BOOL t1_ok;
+    /* Set while Tier-1 also runs the last wavelet levels. */
+    struct opj_t1_strips *t1_strips;
 } opj_tcd_t;
 
 /**

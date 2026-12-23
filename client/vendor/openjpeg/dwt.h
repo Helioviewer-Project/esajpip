@@ -108,6 +108,70 @@ Get the norm of a wavelet function of a subband at a specified level for the irr
 OPJ_FLOAT64 opj_dwt_getnorm_real(OPJ_UINT32 level, OPJ_UINT32 orient);
 
 OPJ_BOOL opj_dwt_init_strip_97(opj_tcd_tilecomp_t *tilec);
+
+/* How the last wavelet pass packs its samples to bytes. */
+typedef struct {
+    OPJ_BYTE *out;                  /* row y0, column x0 */
+    OPJ_SIZE_T stride;              /* also the number of columns */
+    OPJ_UINT32 x0, y0, y1;
+    OPJ_INT32 lo, hi, add;
+    OPJ_UINT32 shr;
+} opj_dwt_gray8_t;
+
+/* The area of a resolution that a 9/7 window needs, on the resolution's grid.
+ * data holds it as the wavelet transform does: first the low band, then the
+ * high band, in both directions. */
+typedef struct {
+    OPJ_UINT32 x0, y0, x1, y1;
+    OPJ_FLOAT32 *data;
+    OPJ_UINT32 stride;
+} opj_dwt97_plane_t;
+
+/* A gray window, or a whole tile, whose two finest 9/7 levels are
+ * reconstructed in strips of rows as Tier-1 completes them. */
+typedef struct {
+    OPJ_UINT32 top;                 /* the finest decoded resolution */
+    opj_dwt_gray8_t gray8;
+    /* planes[top] has no data: its LL is the output of planes[top - 1], and its
+     * other bands are in slots. */
+    opj_dwt97_plane_t planes[OPJ_J2K_MAXRLVLS];
+    OPJ_SIZE_T plane_samples;       /* in all planes */
+    OPJ_BOOL whole;                 /* every block of the planes is decoded */
+    OPJ_SIZE_T scratch_samples;     /* needed by each concurrent strip */
+    /* The coefficients of the bands HL, LH and HH of the finest level, before
+     * dequantization. A slot holds the part in the window of a unit, a row of
+     * OPJ_DWT97_UNIT_ROWS band rows. units[] point to slots. coded marks the
+     * code-blocks that were written. The others are zero. */
+    OPJ_UINT32 num_units;
+    OPJ_INT16 **units;
+    OPJ_BYTE *coded;
+    OPJ_UINT32 slot_stride;
+    OPJ_UINT32 block_w, block_h;    /* log2 of the size of a code-block */
+    OPJ_UINT32 blocks_w, blocks_h;  /* number of them that a band can have */
+    OPJ_FLOAT32 step[3];
+} opj_dwt97_strips_t;
+
+#define OPJ_DWT97_UNIT_ROWS 64U
+#define OPJ_DWT97_SLOT_SAMPLES(s) (3U * OPJ_DWT97_UNIT_ROWS * (OPJ_SIZE_T)(s)->slot_stride)
+
+/* Returns OPJ_FALSE if the tile component needs the ordinary transform. The
+ * caller provides units and coded, and memory through opj_dwt97_strips_bind. */
+OPJ_BOOL opj_dwt97_strips_init(const opj_tcd_t *p_tcd,
+                               const opj_tcd_tilecomp_t *tilec, opj_dwt97_strips_t *s);
+void opj_dwt97_strips_bind(opj_dwt97_strips_t *s, OPJ_FLOAT32 *data);
+/* The unit of a row of a finest band. */
+OPJ_UINT32 opj_dwt97_strips_unit(const opj_dwt97_strips_t *s, OPJ_INT32 y);
+/* Stores the coefficients of a code-block, or zeros if data is NULL. */
+void opj_dwt97_strips_store(const opj_dwt97_strips_t *s, OPJ_UINT32 resno,
+                            const opj_tcd_band_t *band,
+                            const opj_tcd_cblk_dec_t *cblk, const OPJ_INT32 *data);
+/* Reconstructs the levels below the finest two on the calling thread. */
+OPJ_BOOL opj_dwt97_strips_coarse(const opj_dwt97_strips_t *s);
+/* Writes the output rows of a strip. There are as many strips as units. Each
+ * one needs the coarse levels and the blocks of its own unit and of the
+ * previous one. */
+void opj_dwt97_strips_decode(const opj_dwt97_strips_t *s, OPJ_FLOAT32 *scratch,
+                             OPJ_UINT32 strip);
 /**
 Explicit calculation of the Quantization Stepsizes
 @param tccp Tile-component coding parameters

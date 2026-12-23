@@ -197,7 +197,7 @@ static void verify_areas(output in, unsigned layers, int packed) {
         unsigned width = a[2] - a[0], height = a[3] - a[1];
         check(opj_set_decode_area(codec, image, a[0], a[1], a[2], a[3]), "repeated area setup");
         size_t size = packed ? opj_decoder_gray8_size(codec, image, 0, 0) : 0;
-        check(size == ((packed && !a[1]) ? width * height : 0), "repeated gray8 size");
+        check(size == (packed ? width * height : 0), "repeated gray8 size");
         opj_decoder_gray8_output(codec, 0, size ? gray : NULL);
         check(opj_decode(codec, stream, image), "repeated area decode");
         check(image->comps[0].w == width && image->comps[0].h == height, "repeated area size");
@@ -250,6 +250,82 @@ static void verify_irreversible_boundary(void) {
     verify_areas(out, 0, 0);
     verify_areas(out, 0, 1);
     free(out.data);
+}
+
+/* Packed gray windows are reconstructed from their own part of each level, in
+ * strips. They must match the whole image from the ordinary transform, next to
+ * the edges, across code-block rows and when most blocks are empty. */
+static void verify_gray_windows(void) {
+    static const struct { unsigned w, h, precinct, block_w, block_h, bits, layers, empty; } cases[] = {
+        {700, 590, 0, 64, 64, 8, 1, 0}, {521, 643, 128, 64, 64, 12, 3, 0},
+        {640, 640, 64, 32, 32, 8, 2, 1}, {611, 487, 0, 128, 16, 16, 1, 0}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const unsigned w = cases[i].w, h = cases[i].h;
+        output out = {malloc(4u << 20), 0, 0, 4u << 20};
+        opj_image_cmptparm_t component = {0};
+        component.dx = component.dy = 1;
+        component.w = w;
+        component.h = h;
+        component.prec = cases[i].bits;
+        opj_image_t *input = opj_image_create(1, &component, OPJ_CLRSPC_GRAY);
+        check(out.data && input, "gray window image");
+        input->x1 = w;
+        input->y1 = h;
+        uint32_t seed = 5;
+        for (unsigned k = 0; k < w * h; k++) {
+            const unsigned x = k % w, y = k / w;
+            seed = seed * 1103515245u + 12345u;
+            input->comps[0].data[k] = cases[i].empty && (x < w / 2 || y > h / 4) ? 1 << (cases[i].bits - 1) :
+                                      (int)((seed >> 12) & ((1u << cases[i].bits) - 1u));
+        }
+        opj_cparameters_t parameters;
+        opj_set_default_encoder_parameters(&parameters);
+        parameters.numresolution = 6;
+        parameters.irreversible = 1;
+        parameters.prog_order = OPJ_RPCL;
+        parameters.cblockw_init = (int)cases[i].block_w;
+        parameters.cblockh_init = (int)cases[i].block_h;
+        parameters.tcp_numlayers = (int)cases[i].layers;
+        parameters.cp_disto_alloc = 1;
+        for (unsigned l = 0; l < cases[i].layers; ++l)
+            parameters.tcp_rates[l] = (float)(4 * (cases[i].layers - l));
+        if (cases[i].precinct) {
+            parameters.csty = 1;
+            parameters.res_spec = parameters.numresolution;
+            for (int l = 0; l < parameters.res_spec; ++l)
+                parameters.prcw_init[l] = parameters.prch_init[l] = (int)cases[i].precinct;
+        }
+        encode_samples(input, &out, &parameters);
+        opj_image_destroy(input);
+
+        const uint32_t regions[][4] = {
+            {0, 0, w, h}, {0, 0, 200, 150}, {w - 199, h - 171, w, h}, {131, 77, 452, 398},
+            {250, 0, 290, h}, {0, 241, w, 283}, {3, 5, w - 2, h - 1}, {17, h - 64, 400, h - 1},
+            {100, 480, 140, 484}
+        };
+        for (size_t t = 0; t < sizeof worker_counts / sizeof *worker_counts; ++t) {
+            if (worker_counts[t] && !opj_has_thread_support()) continue;
+            hvc_decoder *decoder = hvc_decoder_create(worker_counts[t]);
+            check(decoder != NULL, "gray window decoder");
+            for (int reduce = 0; reduce < 4; ++reduce) {
+                hvc_image whole, crop;
+                char error[256] = {0};
+                check(!hvc_openjpeg_decode(out.data, out.size, reduce, NULL, &whole, error, sizeof error), error);
+                for (size_t k = 0; k < sizeof regions / sizeof *regions; ++k) {
+                    check(!hvc_openjpeg_decode_region(decoder, out.data, out.size, reduce, NULL,
+                          regions[k], &crop, error, sizeof error), error);
+                    for (unsigned y = 0; y < crop.height; y++)
+                        check(!memcmp(crop.pixels + y * crop.width,
+                              whole.pixels + (y + crop.y) * whole.width + crop.x, crop.width),
+                              "gray window pixels");
+                }
+                free(whole.pixels);
+            }
+            hvc_decoder_destroy(decoder);
+        }
+        free(out.data);
+    }
 }
 
 /* A single empty LL packet. The 1x1 image has no detail subbands
@@ -1274,6 +1350,7 @@ int main(int argc, char **argv) {
     verify_tiny_levels();
     verify_plt_window();
     verify_irreversible_boundary();
+    verify_gray_windows();
     check(!hvc_decoder_create(9), "worker limit");
     verify_codeblock_cache();
     verify(1, 0);

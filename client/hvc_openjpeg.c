@@ -500,7 +500,7 @@ static int decode(hvc_decoder *context, const uint8_t *codestream, size_t size, 
         if (!opj_set_decode_area(codec, image, image->x0 + region[0], image->y0 + region[1],
                                 image->x0 + region[2], image->y0 + region[3])) goto done;
     }
-    /* One gray tile or full-height strip can pack directly into the target. */
+    /* One gray tile, or a window in it, can pack directly into the target. */
     if (context && out->components == 1 && !indexed)
         packed = opj_decoder_gray8_size(codec, image, components[0], (OPJ_UINT32)reduce);
     if (packed) {

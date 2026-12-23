@@ -28,7 +28,7 @@ build for WebAssembly.
 Local changes touch `dwt.c`, `dwt.h`, `ht_dec.c`, `j2k.c`, `j2k.h`, `mct.c`, `mqc.c`, `mqc.h`,
 `mqc_inl.h`, `openjpeg.c`, `opj_includes.h`, `sparse_array.c`, `t1.c`, `t1.h`, `t2.c`, `tcd.c`, `tcd.h`,
 `tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`,
-`simd_128.h`, and `decoder_header.h`.
+`simd_128.h`, `t1_dec_luts.h`, and `decoder_header.h`.
 `decoder_header.h` declares the scalar main-header coding accessor implemented
 in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
 `t1_cache.c` owns the bounded Tier-1 cache. The coordinator assigns a private
@@ -54,7 +54,7 @@ still processes full `l_samples`). `mct.c` uses unaligned SSE/SSE2 loads and
 stores in the inverse MCT kernels (allowing unaligned row/band offsets) and adds
 AArch64 NEON and WebAssembly SIMD128 kernels alongside them while preserving
 exact floating-point operation order.
-For a supported whole-tile grayscale decode, the `gray8`, `gray8_compno`, and
+For a supported single-tile grayscale decode, the `gray8`, `gray8_compno`, and
 `gray8_done` fields in `tcd.h` select caller-owned byte output. When irreversible
 9/7 DWT reaches the final resolution level with `mct == 0`, 8-to-16-bit
 precision, supported DC shift, `numres > 1`, even horizontal and vertical
@@ -101,7 +101,33 @@ coefficients. The two lifting pipelines and ring share the worker's existing
 32-row scratch slice, rounded to 32 samples. This avoids writing a complete
 intermediate level and waiting for all workers between those two levels.
 
-For full-height 9/7 crops of zero-origin tiles, `tcd.c` allocates the
+Gray8 output of a 9/7 tile or of any window in it does not wait for all of
+Tier-1. `opj_t1_strips_t` in `t1.c` and `opj_dwt97_strips_t` in `dwt.c` reconstruct
+the two finest levels in strips of 64 row pairs, on whichever worker
+completes their input. This needs a single component with zero origins, at
+least three decoded resolutions, a finest window of at least 32 by 32 samples
+with its margins, at most 14 bitplanes in the finest bands, no ROI and no HT.
+Other requests take the paths below.
+- Each resolution has a plane with the samples the window needs: a margin of 16
+  at the finest level and 8 at the others, clipped to the tile. The finest
+  plane starts at multiples of 4, so that the plane below is exactly its low
+  band. A plane equal to the low band of the next is stored inside it, as in a
+  whole tile. Others are separate, and their result is copied.
+- Finest blocks are stored as 16-bit coefficients, before dequantization, in the
+  slot of their unit of 64 band rows. Flags mark the coded blocks, and the
+  others cost no memory access. The horizontal pass dequantizes. Workers
+  decode finest blocks unit by unit, so a few slots are reused from strip to
+  strip and stay in the caches. The full-size float plane is never allocated.
+- A strip waits for the levels below the finest two and for the blocks of its
+  unit and the previous one. The worker that delivers the last of these runs
+  the strip next. If more strips are ready than that and workers have already
+  left for lack of blocks, it submits jobs for them.
+- Rows of coefficients are spaced by 48 samples more than their width. A
+  power-of-two distance would map the rows of a filter to the same cache sets.
+Afterwards `gray8_done` is set. `j2k.c` then passes on the coefficient buffer, which
+can be smaller than the image, without reading it.
+
+For other full-height 9/7 crops of zero-origin tiles, `tcd.c` allocates the
 coefficient strip in `data_win` before Tier-1. A four-sample halo at the
 coarsest level preserves the filter support. Each worker clips its block
 to the strip and writes dequantized coefficients in place. Empty and
@@ -122,30 +148,30 @@ column-major reads and writes.
 node arrays use separate allocations, with ordinary resize and destruction.
 The decoder creates absent trees only when a packet header is nonempty. Existing
 trees are still reset and resized for each tile; the encoder creates them eagerly.
-`mqc.c`, `mqc.h` and `mqc_inl.h` use packed decoder states, single-shift `clz`
-renormalization, and a 64-bit reservoir; PTERM checks reconcile buffered input
-through `opj_mqc_dec_unread`.
-`t1.c` groups four columns of a stripe into a mask for MQ magnitude
-refinement. Only coefficients significant before the current bitplane
-enter the mask. Decoding the set bits in order preserves the MQ symbol
-sequence, including at partial block edges. On 64×64 blocks without vertical
-stripe causality, MQ significance propagation checks the flags of each
-four-row stripe just before visiting it. A stripe with no significant
-samples or neighbours needs no propagation. The same check records which
-stripes already contain significant samples so refinement can skip the rest.
-In an empty column, cleanup decodes the first sign directly with the neutral
-context.
-Significance propagation and cleanup share a decoder for a zero decision
-and its optional sign. Their disjoint MQ contexts allow the sign state to
-be read early. Only a significant coefficient consumes and updates it.
-For 64×64 blocks without vertical stripe causality, cleanup checks the
-no-neighbour context once per pass. When zero is at least as likely as
-at reset, the decoder waits for a significant coefficient before looking
-up its sign context.
-`t1.c` caches the zero-coding orientation LUT across Tier-1 passes, uses the
-branchless MQ path for uniform run-length decoding, adds a 4-column bulk-MPS
-fast path for `T1_CTXNO_AGG` in cleanup passes when four consecutive columns
-have zero flags and no renormalization is needed, runs single-threaded
+`mqc.c`, `mqc.h` and `mqc_inl.h` decode with one 64-bit word per context: Qe, the
+symbol and the offset of the two next states. The interval, the code value and
+its bit reservoir stay in registers during a pass. Decisions close to random
+use selects instead of branches, and load both next states while the decision
+is pending. Predictable ones branch. Renormalization is a single `clz` shift.
+PTERM checks reconcile buffered input through `opj_mqc_dec_unread`.
+The decoding passes in `t1.c` no longer use the encoder's flags. A group holds
+8 columns of a four-row stripe as 48-bit maps of significance, signs, visited
+and refined samples. A pass loads a group and its surroundings into one word
+for significance and one for signs. A shift then gives the 3x3 neighbourhood
+of any sample, and `t1_dec_luts.h` its zero and sign coding contexts. The passes
+visit just the set bits of a map in scan order, which preserves the MQ symbol
+sequence, including at partial block edges and with vertical stripe causality.
+A new significant sample changes registers only. Significance propagation
+adds the later neighbours to the samples still to visit, and reads the state of
+the sign context while the zero decision is pending. The two use disjoint
+contexts. Refinement lists the block's samples first. It then decodes them
+without unpredictable branches, with its three context states in registers.
+Cleanup decodes eight likely runs of an empty group at once if none of them
+needs a renormalization, and the first sign after a run with the neutral
+context. It checks the no-neighbour context once per pass. When zero is at
+least as likely as at reset, the decoder branches on zeros and waits for a
+significant coefficient before looking up its sign context.
+`t1.c` runs single-threaded
 codeblock decode jobs from the stack without per-block heap allocation,
 dispatches multi-threaded Tier-1 decoding via a per-component descriptor array
 and atomic work-stealing across up to `num_workers + 1` worker jobs (workers
@@ -167,8 +193,8 @@ together.
 `t2.c` keeps its packet-header bit reader on the stack and defers tag trees
 until a nonempty packet needs them.
 
-For a threaded whole tile with one plain MQ component in RPCL order and
-no progression changes, the first packet of the finest requested resolution
+For a threaded whole tile, or window in strips, with one plain MQ component in
+RPCL order and no progression changes, the first packet of the finest requested resolution
 closes every coarser one. The coordinator submits those completed blocks
 while it parses the remaining packets. Workers read private chunk copies
 and write disjoint coefficient ranges. Both batches share one tile status
@@ -234,7 +260,7 @@ a copy against an upstream checkout:
 
 ```sh
 for f in client/vendor/openjpeg/*.[ch]; do
-    case $f in */opj_config*.h|*/wasm-dwt-simd.h|*/neon-dwt-simd.h|*/simd_128.h|*/decoder_header.h|*/decoder_workspace.[ch]|*/t1_cache.[ch]) continue;; esac
+    case $f in */opj_config*.h|*/wasm-dwt-simd.h|*/neon-dwt-simd.h|*/simd_128.h|*/t1_dec_luts.h|*/decoder_header.h|*/decoder_workspace.[ch]|*/t1_cache.[ch]) continue;; esac
     cmp $f /path/to/openjpeg/src/lib/openjp2/$(basename $f)
 done
 ```

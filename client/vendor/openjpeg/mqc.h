@@ -96,9 +96,7 @@ typedef struct opj_mqc {
         };
         struct {
             /** Contexts for the decoder, packed as in opj_mqc_dstates */
-            OPJ_UINT32 dctxs[MQC_NUMCTXS];
-            /** Active decoder context */
-            OPJ_UINT32 *dcurctx;
+            OPJ_UINT64 dctxs[MQC_NUMCTXS];
         };
     };
     /* lut_ctxno_zc shifted by (1 << 9) * bandno */
@@ -108,6 +106,8 @@ typedef struct opj_mqc {
 } opj_mqc_t;
 
 #define BYPASS_CT_INIT  0xDEADBEEF
+
+extern const OPJ_UINT64 opj_mqc_dstates_next[47 * 2 * 2];
 
 #include "mqc_inl.h"
 
@@ -148,9 +148,6 @@ Set the current context used for coding/decoding
 @param ctxno Number that identifies the context
 */
 #define opj_mqc_setcurctx(mqc, ctxno)   (mqc)->curctx = &(mqc)->ctxs[(OPJ_UINT32)(ctxno)]
-#define opj_mqc_setdcurctx(mqc, ctxno)   (mqc)->dcurctx = &(mqc)->dctxs[(OPJ_UINT32)(ctxno)]
-
-extern const OPJ_UINT32 opj_mqc_dstates_next[47 * 2 * 2];
 
 /**
 Flush the encoder, so that all remaining data is written
@@ -283,12 +280,6 @@ end_of_byte_stream_counter match it
 */
 void opj_mqc_dec_unread(opj_mqc_t *mqc);
 
-/**
-Decode a symbol
-@param mqc MQC handle
-@return Returns the decoded symbol (0 or 1)
-*/
-/*static INLINE OPJ_UINT32 opj_mqc_decode(opj_mqc_t * const mqc);*/
 /* ----------------------------------------------------------------------- */
 /*@}*/
 
