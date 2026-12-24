@@ -62,27 +62,19 @@ bool GenerateChannelId(string *id) {
 
 string OptionalHeaders(const jpip::Request &request, bool cnew = false) {
     string result;
-    if (request.routing.tid && !cnew)
+    string exposed;
+    if (cnew) {
+        exposed = "JPIP-cnew,JPIP-tid";
+    } else if (request.routing.tid) {
         result += "JPIP-tid: 0\r\n";
-    if (request.routing.handled)
-        result += JPIP_HANDLED_HEADER;
-    if (request.routing.tid || request.routing.handled || cnew) {
-        result += "Access-Control-Expose-Headers: ";
-        bool comma = false;
-        if (cnew) {
-            result += "JPIP-cnew,JPIP-tid";
-            comma = true;
-        } else if (request.routing.tid) {
-            result += "JPIP-tid";
-            comma = true;
-        }
-        if (request.routing.handled) {
-            if (comma)
-                result += ',';
-            result += "JPIP-handled";
-        }
-        result += "\r\n";
+        exposed = "JPIP-tid";
     }
+    if (request.routing.handled) {
+        result += JPIP_HANDLED_HEADER;
+        exposed += exposed.empty() ? "JPIP-handled" : ",JPIP-handled";
+    }
+    if (!exposed.empty())
+        result += "Access-Control-Expose-Headers: " + exposed + "\r\n";
     return result;
 }
 
