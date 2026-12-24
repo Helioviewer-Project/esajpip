@@ -60,8 +60,6 @@ void Connection::DoStart() {
     error_code error;
     socket.set_option(tcp::no_delay(true), error);
     if (!error)
-        socket.set_option(asio::socket_base::send_buffer_size(524288), error);
-    if (!error)
         socket.non_blocking(true, error);
     if (error) {
         DoAbort();
