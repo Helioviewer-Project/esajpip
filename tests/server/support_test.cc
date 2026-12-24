@@ -163,8 +163,17 @@ static void CheckMappedSource() {
           "Reported a short source-file read as written");
 }
 
+static void CheckIrregularSources() {
+    for (const char *path : {"/tmp", "/dev/null"}) {
+        server::File file;
+        Check(file.Open(path, 1024) == server::File::OpenResult::NOT_REGULAR,
+              "A directory or device was opened as a source");
+    }
+}
+
 int main() {
     CheckConfig();
     CheckMappedSource();
+    CheckIrregularSources();
     return EXIT_SUCCESS;
 }

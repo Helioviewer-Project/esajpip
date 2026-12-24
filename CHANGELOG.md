@@ -59,6 +59,10 @@ replaced without losing the channel.
   501, 503) and a short description. `JPIP-tid` no longer exposes file
   paths.
 - Each channel's image index and cache model take less memory.
+- A window whose data the channel has already sent is answered without
+  reading its sources.
+- A closed standard output ends logging, not the server. Only regular files are
+  served as images. `Accept-Encoding` weights are honored.
 
 ### Client
 

@@ -176,6 +176,27 @@ static void CheckHeaders() {
     }
 }
 
+static void CheckContentCodings() {
+    const struct { const char *value; bool gzip; } cases[] = {
+        {"gzip", true}, {"GZip", true}, {"deflate, gzip;q=0.5", true},
+        {"br;q=1.0 , gzip ; q=0.001", true}, {"gzip;q=1", true},
+        {",gzip", true}, {"gzip;q=0, gzip", true}, {"gzip;q=0", false}, {"gzip; Q=0.000, br", false},
+        {"identity", false}, {"notgzip", false}, {"gzipped", false}, {"", false}
+    };
+    for (const auto &test : cases) {
+        string head = string("GET /jpip?cid=7 HTTP/1.1\r\nHost: a\r\nAccept-Encoding: ") +
+                test.value + "\r\n\r\n";
+        RequestHeadParser parser;
+        size_t consumed;
+        Check(parser.Parse(head.data(), head.size(), &consumed) == RequestHeadParser::COMPLETE,
+              "Could not parse an Accept-Encoding header");
+        if (parser.TakeRequest().accepts_gzip != test.gzip) {
+            cerr << "Accept-Encoding: " << test.value << '\n';
+            Check(false, "Wrong gzip negotiation");
+        }
+    }
+}
+
 static void CheckLimits() {
     for (size_t size : {size_t(2047), size_t(2048), size_t(2049)}) {
         string line = "GET /jpip?cid=7&pad=";
@@ -220,6 +241,7 @@ int main() {
     CheckSplitPoints();
     CheckIndependentParsers();
     CheckHeaders();
+    CheckContentCodings();
     CheckLimits();
     return EXIT_SUCCESS;
 }

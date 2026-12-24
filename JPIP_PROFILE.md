@@ -41,7 +41,7 @@ not Annex J conformance.
 | HTTP request bodies | Not supported | Requests with a nonzero or invalid `Content-Length`, or with any `Transfer-Encoding`, receive `400 Bad Request`. The connection and any referenced channel are then closed so body bytes cannot be interpreted as another request. |
 | Stateless requests | Not supported | Requests require `cnew`, `cid`, or a usable `cclose`. All cache and image state belongs to one channel. |
 | Concurrent requests | Not supported | Responses are not preempted by a newer request and requests are not served concurrently within a channel. `qid`, `wait`, and window-change cancellation are not implemented. Serial service avoids shared JPEG 2000 state and is compatible with JHelioviewer. |
-| Compression | Reduced | If a request contains `metareq` and `Accept-Encoding` contains `gzip`, the JPP response is gzip encoded. Other content codings and general HTTP content negotiation are not implemented. |
+| Compression | Reduced | If a request contains `metareq` and `Accept-Encoding` lists `gzip` with a weight other than zero, the JPP response is gzip encoded. Other content codings and general HTTP content negotiation are not implemented. |
 | Errors | Reduced | Identified requests receive `400` for malformed supported fields, `404` for a missing, invalidly named, unsupported, or profile-excluded target, `431` for a request line over 2 KiB or headers over 4 KiB, `501` for an unsupported channel transport, `503` for an invalid or conflicting channel state, or `500` for an unreadable source and other server failures. The server also returns `503` when the channel is unknown, has ended, or already has a request waiting. Each HTTP error response has a short plain-text body identifying the failure. An error terminates the connection and any referenced channel; routing rejections leave an existing channel unchanged. The rejected request does not modify the channel cache before termination. Traffic rejected before JPIP identification is closed without an HTTP response. The complete JPIP correction-header model is not implemented. |
 
 The HTTP parser accepts at most a 2 KiB request line and passes the complete
@@ -137,6 +137,7 @@ expectations, not that it conforms completely to JP2 or JPX.
 
 ### JP2
 
+- The path must lead to a regular file.
 - The file name must end in `.jp2`.
 - The first box must be the standard JPEG 2000 signature box, followed by the
   file-type box with the `jp2 ` brand and compatibility entry.

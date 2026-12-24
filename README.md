@@ -292,6 +292,9 @@ can no longer be written or rotated, file logging stops rather than
 silently falling back to standard output. The server does not start when
 it cannot open the configured log file.
 
+Closing the reader of standard output stops logging, not the server. A reader
+that stops reading without closing can keep the server from exiting.
+
 ## Troubleshooting
 
 The server writes configuration and startup failures to standard error. If the

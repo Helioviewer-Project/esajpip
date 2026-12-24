@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <csignal>
 #include <string>
 #include <thread>
 
@@ -18,6 +19,8 @@ using namespace std;
 const unsigned int IMAGE_OPEN_THREADS = 8;
 
 int main(int argc, char **argv) {
+    // A closed output pipe is a write error that ends logging, not the server.
+    signal(SIGPIPE, SIG_IGN);
     if (argc > 1)
         return CERR("Invalid command");
 

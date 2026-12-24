@@ -362,25 +362,49 @@ namespace jpip {
         return SegmentResult::COMPLETE;
     }
 
+    void DataBinServer::Advance(size_t stream_idx,
+                                const CodingParameters *coding_parameters) {
+        Stream &stream = streams[stream_idx];
+        active_streams.pop_front();
+        int layer = stream.composer.GetCurrentPacket().layer;
+        stream.composer.GetNextPacket(coding_parameters);
+        if (stream.composer.HasPacket() &&
+            stream.composer.GetCurrentPacket().layer == layer)
+            stream.bin_idx++;
+        else
+            stream.bin_idx = 0;
+        if (stream.composer.HasPacket())
+            active_streams.push_back(stream_idx);
+    }
+
     DataBinServer::SegmentResult DataBinServer::WritePackets(
             SourceProvider &sources, ImageIndex *image_index) {
         while (!active_streams.empty()) {
             size_t stream_idx = active_streams.front();
             Stream &stream = streams[stream_idx];
+            const Packet &packet = stream.composer.GetCurrentPacket();
+            const CodingParameters *coding_parameters =
+                    image_index->GetCodingParameters(stream.id);
+            int bin_id = coding_parameters->GetPrecinctDataBinId(packet);
+            // Skip a complete bin without its source or packet index. It stays
+            // complete, so the offset recorded for it is never used.
+            if (cache_model.GetDataBin(DataBinClass::PRECINCT, stream.id,
+                                       bin_id) == INT_MAX) {
+                if (packet.layer == 0)
+                    stream.bin_offsets.push_back(0);
+                Advance(stream_idx, coding_parameters);
+                continue;
+            }
             if (stream.file == NULL)
                 stream.file = OpenSource(sources, image_index->GetPathName(stream.id));
             if (stream.file == NULL)
                 return SegmentResult::FAILED;
-            const Packet &packet = stream.composer.GetCurrentPacket();
-            const CodingParameters *coding_parameters =
-                    image_index->GetCodingParameters(stream.id);
             FileSegment segment;
             if (!image_index->GetPacket(stream.file, stream.id, packet,
                                         &segment)) {
                 error = image_index->GetError();
                 return SegmentResult::FAILED;
             }
-            int bin_id = coding_parameters->GetPrecinctDataBinId(packet);
             bool last_packet =
                     packet.layer >= coding_parameters->num_layers - 1;
 
@@ -414,8 +438,6 @@ namespace jpip {
             if (result == SegmentResult::FULL)
                 return result;
 
-            active_streams.pop_front();
-
             if (segment.length > static_cast<uint64_t>(INT_MAX - bin_offset)) {
                 error = "Precinct data-bin exceeds the supported offset range";
                 return SegmentResult::FAILED;
@@ -426,15 +448,7 @@ namespace jpip {
             else
                 stream.bin_offsets[stream.bin_idx] = next_offset;
 
-            int layer = packet.layer;
-            stream.composer.GetNextPacket(coding_parameters);
-            if (stream.composer.HasPacket() &&
-                stream.composer.GetCurrentPacket().layer == layer)
-                stream.bin_idx++;
-            else
-                stream.bin_idx = 0;
-            if (stream.composer.HasPacket())
-                active_streams.push_back(stream_idx);
+            Advance(stream_idx, coding_parameters);
         }
         return SegmentResult::COMPLETE;
     }

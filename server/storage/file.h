@@ -24,6 +24,7 @@ namespace server {
         enum class OpenResult {
             OPENED,
             NOT_FOUND,
+            NOT_REGULAR,
             EMPTY,
             TOO_LARGE,
             FAILED
@@ -64,6 +65,11 @@ namespace server {
                 ERROR("Unable to inspect file: '" << EscapeForLog(file_name) << "': "
                       << g_strerror(stat_error));
                 return OpenResult::FAILED;
+            }
+            if (!S_ISREG(file_stat.st_mode)) {
+                close(fd);
+                ERROR("Not a regular file: '" << EscapeForLog(file_name) << "'");
+                return OpenResult::NOT_REGULAR;
             }
             if (file_stat.st_size == 0) {
                 close(fd);

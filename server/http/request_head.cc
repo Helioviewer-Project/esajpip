@@ -14,28 +14,6 @@ namespace {
 const size_t MAX_INITIAL_REQUEST_LINE = 2048;
 const size_t MAX_REQUEST_HEADERS = 4096;
 
-bool HasToken(const string &value, const char *token) {
-    size_t position = 0;
-    while (position < value.size()) {
-        while (position < value.size() &&
-               (value[position] == ' ' || value[position] == '\t' ||
-                value[position] == ','))
-            position++;
-        size_t end = value.find(',', position);
-        if (end == string::npos)
-            end = value.size();
-        size_t token_end = end;
-        while (token_end > position &&
-               (value[token_end - 1] == ' ' || value[token_end - 1] == '\t'))
-            token_end--;
-        if (token_end - position == strlen(token) &&
-            strncasecmp(value.data() + position, token, strlen(token)) == 0)
-            return true;
-        position = end + 1;
-    }
-    return false;
-}
-
 string Trim(const string &value) {
     size_t begin = 0;
     while (begin < value.size() &&
@@ -46,6 +24,41 @@ string Trim(const string &value) {
            (value[end - 1] == ' ' || value[end - 1] == '\t'))
         end--;
     return value.substr(begin, end - begin);
+}
+
+// Remove and return the trimmed text before the first separator.
+string TakeField(string *rest, char separator) {
+    size_t end = rest->find(separator);
+    string field = Trim(rest->substr(0, end));
+    rest->erase(0, end == string::npos ? end : end + 1);
+    return field;
+}
+
+bool HasToken(string value, const char *token) {
+    while (!value.empty())
+        if (!strcasecmp(TakeField(&value, ',').c_str(), token))
+            return true;
+    return false;
+}
+
+// Whether any entry of a list of codings is gzip with a weight other than zero.
+bool AcceptsGzip(string value) {
+    while (!value.empty()) {
+        string parameters = TakeField(&value, ',');
+        if (strcasecmp(TakeField(&parameters, ';').c_str(), "gzip"))
+            continue;
+        bool accepted = true;
+        while (!parameters.empty()) {
+            string weight = TakeField(&parameters, ';');
+            string name = TakeField(&weight, '=');
+            if (!strcasecmp(name.c_str(), "q") && !weight.empty() &&
+                Trim(weight).find_first_not_of("0.") == string::npos)
+                accepted = false;
+        }
+        if (accepted)
+            return true;
+    }
+    return false;
 }
 
 }
@@ -127,7 +140,7 @@ void RequestHeadParser::ProcessHeader() {
         if (value.empty())
             malformed = true;
     } else if (!strcasecmp(header_name.c_str(), "Accept-Encoding")) {
-        if (value.find("gzip") != string::npos)
+        if (AcceptsGzip(value))
             request.accepts_gzip = true;
     } else if (!strcasecmp(header_name.c_str(), "Connection")) {
         if (HasToken(value, "close"))

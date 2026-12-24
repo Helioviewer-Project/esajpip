@@ -40,6 +40,8 @@ int main() {
     // A link to itself can not be opened, whatever the user's privileges.
     Check(symlink("loop.jp2", (directory + "/loop.jp2").c_str()) == 0,
           "Could not create the unreadable source fixture");
+    Check(mkdir((directory + "/directory.jp2").c_str(), 0700) == 0,
+          "Could not create the directory source fixture");
 
     uint16_t port = ReservePort();
     string config_text =
@@ -128,6 +130,18 @@ int main() {
     CheckClosed(unreadable, 1000,
                 "Unreadable-image response retained its connection");
     close(unreadable);
+
+    int irregular = Connect(port);
+    Check(irregular >= 0, "Could not connect for the directory-source test");
+    SendRequest(irregular, "/directory.jp2?cnew=http");
+    Response irregular_response = ReadResponse(irregular);
+    Check(irregular_response.headers.find("404 Not Found") != string::npos &&
+                  irregular_response.body ==
+                      "The requested image is not a valid supported JPEG 2000 source",
+          "A directory did not return 404 with an explanation");
+    CheckClosed(irregular, 1000,
+                "Directory-source response retained its connection");
+    close(irregular);
 
     int bad_image = Connect(port);
     Check(bad_image >= 0, "Could not connect for the bad-image test");
@@ -655,6 +669,7 @@ int main() {
     Check(logs.find("Server stopping") != string::npos,
           "Orderly server shutdown was not recorded");
 
+    rmdir((directory + "/directory.jp2").c_str());
     RemoveDirectory(directory);
     return EXIT_SUCCESS;
 }

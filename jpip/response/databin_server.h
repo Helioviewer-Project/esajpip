@@ -148,6 +148,9 @@ namespace jpip {
                                     ImageIndex *image_index);
         SegmentResult WriteHeaders(SourceProvider &sources,
                                    ImageIndex *image_index);
+        // Move the front active stream to its next packet and to the back.
+        void Advance(size_t stream_idx,
+                     const CodingParameters *coding_parameters);
         SegmentResult WritePackets(SourceProvider &sources,
                                    ImageIndex *image_index);
 

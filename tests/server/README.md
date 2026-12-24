@@ -11,6 +11,7 @@ are tested independently under [tests/jpip](../jpip/README.md).
 | `server_connection` | Direct connection reports with scripted responses: request order, read/write/blocked deadlines, chunk framing, backpressure and its recovery, a final chunk finished by the write callback, failure before/after headers, a peer reset, an interrupted reply, abort and closure |
 | `server` | Live HTTP/JPIP routing, source acceptance including an unreadable source, limits, independent bin reconstruction, gzip, cache continuation, a later request without a JPIP route, descriptor exhaustion, a queued image open that times out, shutdown while an image open is blocked, and startup failures |
 | `server_overlap` | Live active/waiting/busy exchanges, both disconnect paths, cache preservation, generation failure before/after HTTP headers, an invalid request for a busy channel, a waiting request that expires, and shutdown with a response, a waiting request and an image open pending |
+| `server_executable` | The built program with default signal actions, serving after its standard output closes |
 | `server_support`, `logging` | Configuration/storage support and logging behavior |
 
 The former `jpeg2000` server test is now `server_storage`. Its file and response

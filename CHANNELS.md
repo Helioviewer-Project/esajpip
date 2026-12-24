@@ -69,8 +69,9 @@ The client must not use it to recover cache state in another channel.
 
 Image responses contain a chunked JPP stream. Each completed response ends with
 a JPIP end-of-response message, followed by the terminating HTTP chunk. If the
-request contains `metareq` and `Accept-Encoding` contains `gzip`, the chunked
-body is gzip encoded and the response includes `Content-Encoding: gzip`.
+request contains `metareq` and `Accept-Encoding` lists `gzip` with a weight
+other than zero, the chunked body is gzip encoded and the response includes
+`Content-Encoding: gzip`.
 
 ## Continue a channel
 

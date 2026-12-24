@@ -53,7 +53,8 @@ namespace server {
         File file;
         File::OpenResult opened = file.Open(path.c_str(), INT_MAX);
         if (opened == File::OpenResult::NOT_FOUND) return OpenResult::NOT_FOUND;
-        if (opened == File::OpenResult::EMPTY || opened == File::OpenResult::TOO_LARGE)
+        if (opened == File::OpenResult::NOT_REGULAR || opened == File::OpenResult::EMPTY ||
+            opened == File::OpenResult::TOO_LARGE)
             return OpenResult::INVALID;
         if (opened != File::OpenResult::OPENED) return OpenResult::UNREADABLE;
         if (!index->Open(file, *this, extension == ".jpx")) {

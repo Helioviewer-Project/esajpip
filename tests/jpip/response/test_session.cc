@@ -18,10 +18,11 @@ static void check(bool condition, const char *message) {
 }
 
 struct MemorySources : jpip::SourceProvider {
-    int released = 0;
+    int released = 0, acquired = 0;
     std::map<std::string, Bytes> bytes;
     std::map<std::string, jpip::Source> views;
     const jpip::Source *GetSource(const std::string &path) override {
+        ++acquired;
         std::string key = path;
         while (key.compare(0,2,"./") == 0) key.erase(0,2);
         key.insert(0,"./");
@@ -258,6 +259,27 @@ static void verify_zoom_and_links() {
     check(fresh.SetRequest(image,full),"fresh full window rejected");
     reference.decode(generate(fresh,sources,1024));
     check(accumulated.bins==reference.bins && accumulated.complete==reference.complete,"zoom lost or duplicated bin data");
+
+    // A new window over complete bins needs neither sources nor packets.
+    sources.acquired=0;
+    check(session.SetRequest(image,low) && generate(session,sources,128)==Bytes({0,2,0}) &&
+          sources.acquired==0,"a complete window acquired its sources");
+    // Skipped bins must not disturb the offsets of the bins between them.
+    auto alternate=full;
+    alternate.has.model=true;
+    std::map<Key, Bytes> remaining;
+    int precincts=0;
+    for(const auto &bin : reference.bins) {
+        if(std::get<0>(bin.first)==jpip::PRECINCT && ++precincts%2)
+            alternate.model.push_back({jpip::PRECINCT,true,0,0,std::get<2>(bin.first),INT_MAX});
+        else remaining.insert(bin);
+    }
+    check(precincts>1,"zoom fixture has too few precincts");
+    jpip::DataBinServer skipping;
+    Received others;
+    check(skipping.SetRequest(image,alternate),"alternate complete bins rejected");
+    others.decode(generate(skipping,sources,128));
+    check(others.bins==remaining,"skipping complete bins changed the others");
 
     sources.load("jpx-graph-repeated.jpx");
     sources.load("jpx-linked-frame1.jp2");
