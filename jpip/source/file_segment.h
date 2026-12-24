@@ -1,14 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <iostream>
 
 namespace jpip {
 
     /**
      * Identifies a data segment of a file. This segment is defined by an offset
      * and a length (number of bytes), both of them with an unsigned integer of
-     * 64 bits. This class is serializable and can be printed.
+     * 64 bits.
      */
     class FileSegment {
     public:
@@ -54,11 +53,6 @@ namespace jpip {
 
         bool operator!=(const FileSegment &segment) const {
             return offset != segment.offset || length != segment.length;
-        }
-
-        friend std::ostream &operator<<(std::ostream &out, const FileSegment &segment) {
-            out << "[" << segment.offset << ":" << segment.length << "]";
-            return out;
         }
     };
 }

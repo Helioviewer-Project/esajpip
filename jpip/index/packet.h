@@ -1,13 +1,10 @@
 #pragma once
 
-#include <ostream>
-
 #include "point.h"
 
 namespace jpip {
     /**
-     * Contains the information of a packet. This
-     * class can be printed.
+     * Contains the information of a packet.
      */
     class Packet {
     public:
@@ -31,13 +28,6 @@ namespace jpip {
             this->resolution = resolution;
             this->component = component;
             this->precinct_xy = precinct_xy;
-        }
-
-        friend std::ostream &operator<<(std::ostream &out, const Packet &packet) {
-            out << packet.layer << "\t" << packet.resolution << "\t" << packet.component << "\t"
-                << packet.precinct_xy.y << "\t" << packet.precinct_xy.x;
-
-            return out;
         }
     };
 }

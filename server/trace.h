@@ -37,15 +37,4 @@ void Write(const std::string &message);
         }                                                                       \
     } while (false)
 
-#if defined(SHOW_TRACES) && !defined(NDEBUG)
-#define TRACE(a)                                                                \
-    do {                                                                        \
-        std::ostringstream log_message;                                         \
-        log_message << __FILE__ << ":" << __LINE__ << ": TRACE: " << a;         \
-        ::server::trace::Write(log_message.str());                              \
-    } while (false)
-#else
-#define TRACE(a) do { } while (false)
-#endif /* SHOW_TRACES && !NDEBUG */
-
 #define CERR(a) (std::cerr << a << std::endl, -1)
