@@ -214,11 +214,9 @@ class Server {
     Connection::Events ConnectionEvents(uint64_t id) {
         Connection::Events events;
         events.request = [this, id](server::RequestHead &&head) {
-            shared_ptr<server::RequestHead> data =
-                    make_shared<server::RequestHead>(std::move(head));
-            asio::post(control, [this, id, data] {
+            asio::post(control, [this, id, head = std::move(head)]() mutable {
                 if (Client *client = Find(id))
-                    Route(*client, std::move(*data));
+                    Route(*client, std::move(head));
             });
         };
         events.read_failed = [this, id](Connection::ReadFailure failure,
@@ -551,10 +549,9 @@ class Server {
         if (channel.engine_lent)
             return;
         channel.engine_lent = true;
-        server::ChannelEngine *engine = channel.engine.release();
-        string id = channel.id;
-        asio::post(io, [this, engine, id] {
-            delete engine;
+        asio::post(io, [this, engine = std::move(channel.engine),
+                        id = channel.id]() mutable {
+            engine.reset();
             asio::post(control, [this, id] {
                 channels.erase(id);
                 FinishStop();

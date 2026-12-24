@@ -28,7 +28,7 @@ These terms recur here and in the other documents.
 
 ## Build and install
 
-The full build requires C11 and C++11 compilers, CMake 3.20 or newer, pkg-config,
+The full build requires C11 and C++14 compilers, CMake 3.20 or newer, pkg-config,
 GLib, llhttp, zlib, and POSIX threads. The Asio networking library is included in the source
 tree under `server/vendor/asio`, so no system copy is used. Debian 13 is the
 minimum supported Debian release; install the packages there with:

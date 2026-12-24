@@ -41,14 +41,16 @@ void Connection::Start() {
 
 void Connection::Reply(string text) {
     auto self = shared_from_this();
-    shared_ptr<string> data = make_shared<string>(std::move(text));
-    asio::post(strand, [self, data] { self->DoReply(std::move(*data)); });
+    asio::post(strand, [self, text = std::move(text)]() mutable {
+        self->DoReply(std::move(text));
+    });
 }
 
 void Connection::Respond(Response next) {
     auto self = shared_from_this();
-    shared_ptr<Response> data = make_shared<Response>(std::move(next));
-    asio::post(strand, [self, data] { self->DoRespond(std::move(*data)); });
+    asio::post(strand, [self, next = std::move(next)]() mutable {
+        self->DoRespond(std::move(next));
+    });
 }
 
 void Connection::Abort() {

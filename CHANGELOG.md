@@ -23,7 +23,7 @@ replaced without losing the channel.
   at 1 GiB and keep one backup.
 - File logging is off unless `logging.file_enabled` is `true`; CMake turns
   it on when `ESAJPIP_LOG_DIRECTORY` is set.
-- Building the server needs C11 and C++11 compilers, CMake 3.20,
+- Building the server needs C11 and C++14 compilers, CMake 3.20,
   pkg-config, GLib, llhttp, zlib and POSIX threads; Debian 13 is the minimum
   supported Debian release. A client-only build
   (`-DESAJPIP_CLIENT_ONLY=ON`) needs none of pkg-config, GLib, llhttp or

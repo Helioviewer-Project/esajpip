@@ -49,6 +49,14 @@ void operator delete[](void *p) noexcept {
     operator delete(p);
 }
 
+void operator delete(void *p, size_t) noexcept {
+    operator delete(p);
+}
+
+void operator delete[](void *p, size_t) noexcept {
+    operator delete(p);
+}
+
 struct AllocationLimit {
     size_t previous;
 
