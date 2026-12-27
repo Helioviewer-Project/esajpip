@@ -12,6 +12,20 @@ void hvc_cache_begin(hvc_cache *cache) {
     *cache = (hvc_cache){0};
 }
 
+/* Complete bins are never removed or resized, so small ones need no allocation
+ * each. */
+struct hvc_chunk {
+    struct hvc_chunk *next;
+    size_t used;
+    uint8_t data[];
+};
+
+enum {
+    CHUNK_BYTES = (32 << 10) - (int) sizeof(struct hvc_chunk),
+    PACKED_BYTES = CHUNK_BYTES / 4, /* of the largest bin in a chunk */
+    OPEN_CHUNKS = 4                 /* the newest ones, which may have room */
+};
+
 /* Unsigned arithmetic that wraps on purpose, which Clang's
  * -fsanitize=integer would report. */
 #if defined(__clang__)
@@ -20,81 +34,147 @@ void hvc_cache_begin(hvc_cache *cache) {
 #define WRAPS
 #endif
 
-/* The table is open-addressed: a bin sits at the first free slot from the one
+/* The table is open-addressed: a page sits at the first free slot from the one
  * its identity hashes to, and the table is at most half full. */
-WRAPS static size_t Slot(const hvc_bin *bins, size_t capacity, int bin_class,
-                         uint64_t codestream, uint64_t bin_id) {
+WRAPS static size_t Slot(hvc_page *const *pages, size_t slots, int bin_class,
+                         uint64_t codestream, uint64_t first) {
     uint64_t hash = (codestream * 8 + (uint64_t) bin_class) * UINT64_C(0x9E3779B97F4A7C15) ^
-                    bin_id;
+                    first;
     size_t index;
     hash ^= hash >> 31;
     hash *= UINT64_C(0xBF58476D1CE4E5B9);
     hash ^= hash >> 29;
-    for (index = (size_t) hash & (capacity - 1); bins[index].used;
-         index = (index + 1) & (capacity - 1)) {
-        if (bins[index].bin_class == bin_class && bins[index].codestream == codestream &&
-            bins[index].bin_id == bin_id)
+    for (index = (size_t) hash & (slots - 1); pages[index] != NULL;
+         index = (index + 1) & (slots - 1)) {
+        if (pages[index]->bin_class == bin_class && pages[index]->codestream == codestream &&
+            pages[index]->first == first)
             break;
     }
     return index;
 }
 
+hvc_page *hvc_cache_page(const hvc_cache *cache, int bin_class, uint64_t codestream,
+                         uint64_t bin_id) {
+    hvc_page *last = cache->last;
+    uint64_t first = bin_id - bin_id % HVC_PAGE_BINS;
+    if (cache->capacity == 0) return NULL;
+    if (last != NULL && last->first == first && last->codestream == codestream &&
+        last->bin_class == bin_class)
+        return last;
+    return cache->pages[Slot(cache->pages, cache->capacity / HVC_PAGE_BINS, bin_class,
+                             codestream, first)];
+}
+
 const hvc_bin *hvc_cache_find(const hvc_cache *cache, int bin_class,
                                uint64_t codestream, uint64_t bin_id) {
+    hvc_page *page = NULL;
+    return hvc_cache_walk(cache, bin_class, codestream, bin_id, &page);
+}
+
+const hvc_bin *hvc_cache_at(const hvc_cache *cache, size_t position, const hvc_page **page) {
     const hvc_bin *bin;
-    if (cache->capacity == 0) return NULL;
-    bin = &cache->bins[Slot(cache->bins, cache->capacity, bin_class, codestream, bin_id)];
+    *page = cache->pages[position / HVC_PAGE_BINS];
+    if (*page == NULL) return NULL;
+    bin = &(*page)->bins[position % HVC_PAGE_BINS];
     return bin->used ? bin : NULL;
 }
 
-/* Makes room for one more bin. A failed growth leaves the table as it was. */
-static int Grow(hvc_cache *cache) {
-    size_t capacity = cache->capacity ? cache->capacity * 2 : 64;
-    size_t index;
-    hvc_bin *bins;
-    if (2 * (cache->count + 1) <= cache->capacity) return 0;
-    if (capacity > (size_t) -1 / sizeof *bins) return -1;
-    bins = (hvc_bin *) calloc(capacity, sizeof *bins);
-    if (bins == NULL) return -1;
-    for (index = 0; index < cache->capacity; index++) {
-        const hvc_bin *bin = &cache->bins[index];
-        if (bin->used)
-            bins[Slot(bins, capacity, bin->bin_class, bin->codestream, bin->bin_id)] = *bin;
+/* Adds an empty page. A failure leaves the table as it was. */
+static hvc_page *AddPage(hvc_cache *cache, const hvc_jpp_message *message) {
+    size_t slots = cache->capacity / HVC_PAGE_BINS, index;
+    hvc_page *page;
+    if (2 * (cache->page_count + 1) > slots) {
+        size_t wider = slots ? slots * 2 : 16;
+        hvc_page **pages;
+        if (wider > SIZE_MAX / HVC_PAGE_BINS) return NULL;
+        pages = (hvc_page **) calloc(wider, sizeof *pages);
+        if (pages == NULL) return NULL;
+        for (index = 0; index < slots; index++) {
+            page = cache->pages[index];
+            if (page != NULL)
+                pages[Slot(pages, wider, page->bin_class, page->codestream, page->first)] = page;
+        }
+        free(cache->pages);
+        cache->pages = pages;
+        cache->capacity = wider * HVC_PAGE_BINS;
+        slots = wider;
     }
-    free(cache->bins);
-    cache->bins = bins;
-    cache->capacity = capacity;
+    page = (hvc_page *) calloc(1, sizeof *page);
+    if (page == NULL) return NULL;
+    page->bin_class = message->bin_class;
+    page->codestream = message->codestream;
+    page->first = message->bin_id - message->bin_id % HVC_PAGE_BINS;
+    cache->pages[Slot(cache->pages, slots, page->bin_class, page->codestream, page->first)] = page;
+    cache->page_count++;
+    return page;
+}
+
+/* Space for a small complete bin. */
+static uint8_t *Pack(hvc_cache *cache, size_t size) {
+    struct hvc_chunk *chunk = cache->chunks;
+    int tried;
+    for (tried = 0; chunk != NULL && size > CHUNK_BYTES - chunk->used; chunk = chunk->next)
+        if (++tried == OPEN_CHUNKS) {
+            chunk = NULL;
+            break;
+        }
+    if (chunk == NULL) {
+        chunk = (struct hvc_chunk *) malloc(sizeof *chunk + CHUNK_BYTES);
+        if (chunk == NULL) return NULL;
+        chunk->used = 0;
+        chunk->next = cache->chunks;
+        cache->chunks = chunk;
+    }
+    chunk->used += size;
+    return chunk->data + chunk->used - size;
+}
+
+/* Grows an unfinished bin's buffer geometrically. */
+static int Reserve(hvc_bin *bin, size_t needed) {
+    size_t capacity = bin->capacity ? bin->capacity : 256;
+    uint8_t *grown;
+    if (needed <= bin->capacity) return 0;
+    while (capacity < needed) capacity = capacity <= UINT32_MAX / 2 ? capacity * 2 : UINT32_MAX;
+    grown = (uint8_t *) realloc(bin->data, capacity);
+    if (grown == NULL) return -1;
+    bin->data = grown;
+    bin->capacity = (uint32_t) capacity;
     return 0;
 }
 
-/* Grow unfinished bins geometrically; completed bins need only their final size.
- * Failed shrinking retains the buffer, while failed growth rejects the message. */
-static int Reserve(hvc_bin *bin, size_t needed, int complete) {
-    size_t capacity;
-    uint8_t *grown;
-    if (needed == bin->capacity || (!complete && needed < bin->capacity)) return 0;
-    capacity = complete ? needed : bin->capacity ? bin->capacity : 256;
-    while (capacity < needed) {
-        if (capacity > (size_t) -1 / 2) return -1;
-        capacity *= 2;
+/* Completes a bin with the bytes that follow the ones it holds. */
+static int Complete(hvc_cache *cache, hvc_bin *bin, const uint8_t *suffix, size_t count) {
+    size_t size = bin->length + count;
+    uint8_t *data = NULL;
+    if (size > PACKED_BYTES) {
+        data = (uint8_t *) realloc(bin->data, size);
+        if (data == NULL) return -1;
+        bin->capacity = (uint32_t) size;
+    } else if (size != 0) {
+        data = Pack(cache, size);
+        if (data == NULL) return -1;
+        if (bin->length != 0) memcpy(data, bin->data, bin->length);
+        if (bin->capacity != 0) free(bin->data);
+        bin->capacity = 0;
     }
-    grown = (uint8_t *) realloc(bin->data, capacity);
-    if (grown == NULL) return needed <= bin->capacity ? 0 : -1;
-    bin->data = grown;
-    bin->capacity = capacity;
+    if (count != 0) memcpy(data + bin->length, suffix, count);
+    bin->data = data;
+    bin->length = (uint32_t) size;
+    bin->complete = 1;
     return 0;
 }
 
 int hvc_cache_apply(hvc_cache *cache, const hvc_jpp_message *message) {
-    hvc_bin fresh = {0};
-    hvc_bin *bin = (hvc_bin *) hvc_cache_find(cache, message->bin_class, message->codestream,
-                                            message->bin_id);
+    hvc_page *page = hvc_cache_page(cache, message->bin_class, message->codestream,
+                                    message->bin_id);
+    hvc_bin *bin = page != NULL ? &page->bins[message->bin_id % HVC_PAGE_BINS] : NULL;
     size_t needed, held = bin != NULL ? bin->length : 0, overlap;
+    const uint8_t *suffix;
 
     cache->error[0] = 0;
 
-    if (message->offset > SIZE_MAX || message->length > SIZE_MAX - message->offset) {
-        strcpy(cache->error, "Data-bin range overflows");
+    if (message->offset > UINT32_MAX || message->length > UINT32_MAX - message->offset) {
+        strcpy(cache->error, "Data-bin range reaches 4 GiB");
         return 0;
     }
     needed = (size_t) message->offset + (size_t) message->length;
@@ -120,38 +200,33 @@ int hvc_cache_apply(hvc_cache *cache, const hvc_jpp_message *message) {
         strcpy(cache->error, "Message conflicts with cached data-bin bytes");
         return 0;
     }
-    if (bin != NULL && needed <= held) {
-        if (message->last_byte && !bin->complete) {
-            Reserve(bin, held, 1);
-            bin->complete = 1;
-        }
-        return 1;
-    }
-    if (bin == NULL) {
-        if (Grow(cache) != 0) {
+    if (page == NULL) {
+        page = AddPage(cache, message);
+        if (page == NULL) {
             strcpy(cache->error, "Out of memory for the data-bin table");
             return 0;
         }
-        fresh.used = 1;
-        fresh.bin_class = message->bin_class;
-        fresh.codestream = message->codestream;
-        fresh.bin_id = message->bin_id;
+        bin = &page->bins[message->bin_id % HVC_PAGE_BINS];
     }
-    if (Reserve(bin != NULL ? bin : &fresh, needed, message->last_byte) != 0) {
-        strcpy(cache->error, "Out of memory for a data-bin");
-        return 0;
+    cache->last = page;
+    suffix = overlap ? message->data + overlap : message->data;
+    if (message->last_byte && !bin->complete) {
+        if (Complete(cache, bin, suffix, needed - held) != 0) {
+            strcpy(cache->error, "Out of memory for a data-bin");
+            return 0;
+        }
+    } else if (needed > held) {
+        if (Reserve(bin, needed) != 0) {
+            strcpy(cache->error, "Out of memory for a data-bin");
+            return 0;
+        }
+        memcpy(bin->data + held, suffix, needed - held);
+        bin->length = (uint32_t) needed;
     }
-    if (bin == NULL) {
-        bin = &cache->bins[Slot(cache->bins, cache->capacity, fresh.bin_class,
-                                fresh.codestream, fresh.bin_id)];
-        *bin = fresh;
+    if (!bin->used) {
+        bin->used = 1;
         cache->count++;
     }
-    if (needed > held) {
-        memcpy(bin->data + held, message->data + overlap, needed - held);
-        bin->length = needed;
-    }
-    if (message->last_byte) bin->complete = 1;
     return 1;
 }
 
@@ -164,35 +239,38 @@ int hvc_cache_model(const hvc_cache *cache, size_t *cursor, char *text, size_t s
     if (size == 0) return -1;
     text[0] = '\0';
     while (*cursor < cache->capacity) {
-        const hvc_bin *bin = &cache->bins[*cursor];
+        const hvc_page *page;
+        const hvc_bin *bin = hvc_cache_at(cache, *cursor, &page);
+        uint64_t bin_id;
         char descriptor[128];
         int length;
         const char *kind;
-        if (!bin->used || (!bin->complete && bin->length == 0)) {
+        if (bin == NULL || (!bin->complete && bin->length == 0)) {
             ++*cursor;
             continue;
         }
-        switch (bin->bin_class) {
+        bin_id = page->first + *cursor % HVC_PAGE_BINS;
+        switch (page->bin_class) {
         case HVC_BIN_META_DATA: kind = "M"; break;
         case HVC_BIN_MAIN_HEADER: kind = "Hm"; break;
         case HVC_BIN_TILE_HEADER: kind = "H"; break;
         case HVC_BIN_PRECINCT: kind = "P"; break;
         default: return -1;
         }
-        if ((bin->bin_class == HVC_BIN_META_DATA && !bin->complete) ||
-            (!bin->complete && bin->length >= INT_MAX) || bin->bin_id > INT_MAX ||
-            ((bin->bin_class == HVC_BIN_MAIN_HEADER || bin->bin_class == HVC_BIN_TILE_HEADER) &&
-             bin->bin_id != 0)) return -1;
-        if (bin->bin_class == HVC_BIN_META_DATA)
-            length = snprintf(descriptor, sizeof descriptor, "M%" PRIu64, bin->bin_id);
-        else if (bin->bin_class == HVC_BIN_MAIN_HEADER)
-            length = snprintf(descriptor, sizeof descriptor, "[%" PRIu64 "]Hm", bin->codestream);
+        if ((page->bin_class == HVC_BIN_META_DATA && !bin->complete) ||
+            (!bin->complete && bin->length >= INT_MAX) || bin_id > INT_MAX ||
+            ((page->bin_class == HVC_BIN_MAIN_HEADER || page->bin_class == HVC_BIN_TILE_HEADER) &&
+             bin_id != 0)) return -1;
+        if (page->bin_class == HVC_BIN_META_DATA)
+            length = snprintf(descriptor, sizeof descriptor, "M%" PRIu64, bin_id);
+        else if (page->bin_class == HVC_BIN_MAIN_HEADER)
+            length = snprintf(descriptor, sizeof descriptor, "[%" PRIu64 "]Hm", page->codestream);
         else
             length = snprintf(descriptor, sizeof descriptor, "[%" PRIu64 "]%s%" PRIu64,
-                              bin->codestream, kind, bin->bin_id);
+                              page->codestream, kind, bin_id);
         if (!bin->complete)
             length += snprintf(descriptor + length, sizeof descriptor - (size_t)length,
-                               ":%zu", bin->length);
+                               ":%" PRIu32, bin->length);
         if (length < 0 || (size_t)length >= sizeof descriptor) return -1;
         if (used + (used != 0) + (size_t)length >= size)
             return used ? (int)used : -1;
@@ -217,11 +295,20 @@ int hvc_cache_match_metadata(const hvc_cache *cache, const hvc_jpp_message *mess
 }
 
 void hvc_cache_release(hvc_cache *cache) {
-    size_t index;
-    for (index = 0; index < cache->capacity; index++) {
-        hvc_frame_free(cache->bins[index].frame);
-        free(cache->bins[index].data);
+    size_t slot, index;
+    for (slot = 0; slot < cache->capacity / HVC_PAGE_BINS; slot++) {
+        hvc_page *page = cache->pages[slot];
+        if (page == NULL) continue;
+        for (index = 0; index < HVC_PAGE_BINS; index++)
+            if (page->bins[index].capacity != 0) free(page->bins[index].data);
+        hvc_frame_free(page->frame);
+        free(page);
     }
-    free(cache->bins);
+    while (cache->chunks != NULL) {
+        struct hvc_chunk *next = cache->chunks->next;
+        free(cache->chunks);
+        cache->chunks = next;
+    }
+    free(cache->pages);
     *cache = (hvc_cache){0};
 }

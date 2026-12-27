@@ -375,9 +375,10 @@ internal server errors are not retried.
 
 A source keeps every byte it receives until `close()`: the server does not
 send data twice on a channel, and takes no note of a client that drops some. A
-movie fetched whole at full size retains its codestream payload, allocation
-headers and alignment, and the tables that index the data-bins. Partial bins
-reserve room geometrically until completed. The WASM build links WASI libc's
+movie fetched whole at full size retains its codestream payload plus the tables
+that index the data-bins, about 26 bytes per bin. Complete bins of up to 8 KiB
+are packed into chunks of 32 KiB. A partial bin reserves room geometrically in a
+buffer of its own until completed. The WASM build links WASI libc's
 `dlmalloc`, avoiding Zig's power-of-two allocation rounding. System growth uses
 chunks between one eighth and one quarter of current linear memory, with a
 64 KiB minimum, capped by remaining wasm32 address space, to limit repeated

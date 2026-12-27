@@ -39,6 +39,7 @@ static size_t reconstruct(const hvc_cache *cache, uint64_t codestream, int reduc
     static const uint8_t eoc[] = {0xFF, 0xD9};
     const hvc_bin *tile_header = hvc_cache_find(cache, HVC_BIN_TILE_HEADER, codestream, 0);
     const hvc_frame *frame;
+    hvc_page *page = NULL;
     uint64_t precincts, id, layer;
 
     frame = hvc_frame_get(cache, codestream, error, error_size);
@@ -58,7 +59,8 @@ static size_t reconstruct(const hvc_cache *cache, uint64_t codestream, int reduc
      * increasing identifiers are the RPCL order. */
     put(o, tile_part, sizeof tile_part);
     for (id = 0; id < precincts; id++) {
-        const hvc_bin *bin = id < retained ? hvc_cache_find(cache, HVC_BIN_PRECINCT, codestream, id) : NULL;
+        const hvc_bin *bin = id < retained ?
+            hvc_cache_walk(cache, HVC_BIN_PRECINCT, codestream, id, &page) : NULL;
         if (bin != NULL && bin->complete) {
             put(o, bin->data, bin->length);
         } else {
@@ -99,6 +101,7 @@ size_t hvc_reconstruct_alloc(const hvc_cache *cache, uint64_t codestream, int re
 int hvc_reconstruct_confirm(hvc_cache *cache, uint64_t codestream, int reduce, int layers,
                              char *error, size_t error_size) {
     const hvc_frame *frame = hvc_frame_get(cache, codestream, error, error_size);
+    hvc_page *page = NULL;
     uint64_t id, end;
     if (frame == NULL) return -1;
     if (reduce < 0 || reduce >= frame->resolutions || layers < 1 || layers > frame->layers) {
@@ -107,7 +110,7 @@ int hvc_reconstruct_confirm(hvc_cache *cache, uint64_t codestream, int reduce, i
     }
     end = frame->precinct_end[frame->resolutions - 1 - reduce];
     for (id = 0; id < end; id++) {
-        const hvc_bin *bin = hvc_cache_find(cache, HVC_BIN_PRECINCT, codestream, id);
+        const hvc_bin *bin = hvc_cache_walk(cache, HVC_BIN_PRECINCT, codestream, id, &page);
         if (bin == NULL || (!bin->complete &&
             (bin->length == 0 || layers == frame->layers))) {
             hv_fail(error, error_size, "precinct data-bin %llu was not delivered",
@@ -116,9 +119,9 @@ int hvc_reconstruct_confirm(hvc_cache *cache, uint64_t codestream, int reduce, i
         }
     }
     for (id = 0; id < end; id++) {
-        hvc_bin *bin = (hvc_bin *) hvc_cache_find(cache, HVC_BIN_PRECINCT, codestream, id);
+        hvc_bin *bin = hvc_cache_walk(cache, HVC_BIN_PRECINCT, codestream, id, &page);
         if (layers > bin->layers) {
-            bin->layers = layers;
+            bin->layers = (uint16_t) layers;
             bin->packet_bytes = bin->length;
         }
     }
@@ -129,6 +132,7 @@ int hvc_reconstruct_status(const hvc_cache *cache, uint64_t codestream, hvc_fram
                            char *error, size_t error_size) {
     const hvc_bin *main_header = hvc_cache_find(cache, HVC_BIN_MAIN_HEADER, codestream, 0);
     const hvc_frame *frame;
+    hvc_page *page = NULL;
     uint64_t id = 0;
     int r, full = 1;
 
@@ -146,7 +150,7 @@ int hvc_reconstruct_status(const hvc_cache *cache, uint64_t codestream, hvc_fram
         uint64_t end = frame->precinct_end[r];
         int quality = frame->layers;
         while (id < end) {
-            const hvc_bin *bin = hvc_cache_find(cache, HVC_BIN_PRECINCT, codestream, id);
+            const hvc_bin *bin = hvc_cache_walk(cache, HVC_BIN_PRECINCT, codestream, id, &page);
             int layers = bin == NULL ? 0 : bin->complete ? frame->layers : bin->layers;
             if (layers < quality) quality = layers;
             id++;

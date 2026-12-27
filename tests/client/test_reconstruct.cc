@@ -306,7 +306,7 @@ static void verify(const std::string &path, bool jpx, bool standard, bool decode
               header_status.height == static_cast<uint32_t>(p.size.y) &&
               header_status.resolutions == p.num_levels + 1 && header_status.complete == 0,
               name + ": header-only response has wrong geometry or contains precinct data");
-        const hvc_frame *prepared = hvc_cache_find(&cache, HVC_BIN_MAIN_HEADER, stream, 0)->frame;
+        const hvc_frame *prepared = hvc_cache_page(&cache, HVC_BIN_MAIN_HEADER, stream, 0)->frame;
         check(prepared != NULL, name + ": frame information was not prepared");
         char confirmation_error[256] = "";
         check(hvc_reconstruct_confirm(&cache, stream, p.num_levels, 1,
@@ -324,7 +324,7 @@ static void verify(const std::string &path, bool jpx, bool standard, bool decode
                   name + ": codestream " + std::to_string(stream) + " is not complete at " +
                   std::to_string(resolutions) + " resolutions");
             Bytes out = reconstruct(cache, stream, name);
-            check(hvc_cache_find(&cache, HVC_BIN_MAIN_HEADER, stream, 0)->frame == prepared,
+            check(hvc_cache_page(&cache, HVC_BIN_MAIN_HEADER, stream, 0)->frame == prepared,
                   name + ": frame information was rebuilt after receiving more data");
             check(out == expected(image, sources, stream, resolutions, name),
                   name + ": codestream " + std::to_string(stream) + " differs with " +
@@ -702,7 +702,7 @@ int main() {
         check(hvc_reconstruct_status(&other, 0, &none, error, sizeof error) == -1 &&
               std::string(error) == "main header: more than 2,147,483,647 packets" && none.complete == 0,
               "huge image status: " + std::string(error));
-        check(hvc_cache_find(&other, HVC_BIN_MAIN_HEADER, 0, 0)->frame == NULL,
+        check(hvc_cache_page(&other, HVC_BIN_MAIN_HEADER, 0, 0)->frame == NULL,
               "failed preparation was cached");
         hvc_cache_release(&other);
         hvc_cache_release(&cache);

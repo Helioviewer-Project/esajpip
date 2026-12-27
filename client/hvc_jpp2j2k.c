@@ -140,9 +140,10 @@ int main(int argc, char **argv) {
     }
     const hvc_frame *frame = hvc_frame_get(&cache, codestream, error, sizeof error);
     for (size_t b = 0; b < cache.capacity; b++) {
-        const hvc_bin *bin = &cache.bins[b];
-        if (bin->used && bin->bin_class == HVC_BIN_PRECINCT && bin->codestream == codestream &&
-            bin->length && (!bin->complete || bin->bin_id >= frame->precinct_end[available.complete - 1])) {
+        const hvc_page *page;
+        const hvc_bin *bin = hvc_cache_at(&cache, b, &page);
+        if (bin && page->bin_class == HVC_BIN_PRECINCT && page->codestream == codestream &&
+            bin->length && (!bin->complete || page->first + b % HVC_PAGE_BINS >= frame->precinct_end[available.complete - 1])) {
             fprintf(stderr, "hvc_jpp2j2k: incomplete resolution or quality data\n");
             goto done;
         }

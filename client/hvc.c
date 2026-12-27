@@ -383,8 +383,10 @@ int hvc_prepare(hvc *client, uint64_t frame, const hvc_options *options,
                                                 client->error, sizeof client->error);
         if (!coding) return -1;
         uint64_t end = coding->precinct_end[coding->resolutions - 1 - view->reduce];
+        hvc_page *page = NULL;
         for (uint64_t id = 0; id < end; id++) {
-            const hvc_bin *bin = hvc_cache_find(&client->cache, HVC_BIN_PRECINCT, view->codestream, id);
+            const hvc_bin *bin = hvc_cache_walk(&client->cache, HVC_BIN_PRECINCT, view->codestream,
+                                                id, &page);
             if (bin && !bin->complete && bin->length > bin->packet_bytes) {
                 /* A previous byte-limited window may have passed the requested
                  * layer and stopped inside a later packet. Only full delivery
@@ -490,8 +492,8 @@ size_t hvc_codestream(hvc *client, uint64_t frame, uint8_t *out, size_t capacity
 
 /* Appends a complete bin as one message of codestream 0. */
 static void export_bin(const hvc_cache *cache, int bin_class, uint64_t codestream, uint64_t id,
-                       uint8_t *out, size_t capacity, size_t *size) {
-    const hvc_bin *bin = hvc_cache_find(cache, bin_class, codestream, id);
+                       hvc_page **page, uint8_t *out, size_t capacity, size_t *size) {
+    const hvc_bin *bin = hvc_cache_walk(cache, bin_class, codestream, id, page);
     if (!bin || !bin->complete) return;
     hvc_jpp_message message = {bin_class, 0, id, 0, bin->length, 1, bin->data};
     size_t room = *size < capacity ? capacity - *size : 0;
@@ -500,6 +502,7 @@ static void export_bin(const hvc_cache *cache, int bin_class, uint64_t codestrea
 
 size_t hvc_export(hvc *client, uint64_t frame, uint8_t *out, size_t capacity) {
     size_t codestream, size = 0;
+    hvc_page *main_header = NULL, *tile_header = NULL, *precincts = NULL;
 #if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
     if (client->local) { fail(client, "JPIP operations require a remote source"); return 0; }
 #endif
@@ -507,10 +510,10 @@ size_t hvc_export(hvc *client, uint64_t frame, uint8_t *out, size_t capacity) {
     const hvc_frame *coding = hvc_frame_get(&client->cache, codestream, client->error, sizeof client->error);
     if (!coding) return 0;
     if (!out) capacity = 0;
-    export_bin(&client->cache, HVC_BIN_MAIN_HEADER, codestream, 0, out, capacity, &size);
-    export_bin(&client->cache, HVC_BIN_TILE_HEADER, codestream, 0, out, capacity, &size);
+    export_bin(&client->cache, HVC_BIN_MAIN_HEADER, codestream, 0, &main_header, out, capacity, &size);
+    export_bin(&client->cache, HVC_BIN_TILE_HEADER, codestream, 0, &tile_header, out, capacity, &size);
     for (uint64_t id = 0; id < coding->precinct_end[coding->resolutions - 1]; id++)
-        export_bin(&client->cache, HVC_BIN_PRECINCT, codestream, id, out, capacity, &size);
+        export_bin(&client->cache, HVC_BIN_PRECINCT, codestream, id, &precincts, out, capacity, &size);
     return size;
 }
 
@@ -523,6 +526,8 @@ static int import_pass(hvc *client, uint64_t codestream, const uint8_t *block, s
     do {
         if (hvc_jpp_next(&reader, &message) != HVC_JPP_MESSAGE || message.offset || !message.last_byte)
             return fail(client, "not an exported frame");
+        if (message.length > UINT32_MAX)
+            return fail(client, "Data-bin range reaches 4 GiB");
         /* Export order: no bin twice. */
         uint64_t order;
         switch (message.bin_class) {

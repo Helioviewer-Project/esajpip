@@ -74,8 +74,9 @@ int hvc_metadata_open(const hvc_cache *cache, const hv_presentation *presentatio
      * allowance rather than multiplying it. Pixel bins do not add allowance. */
     metadata_walk walk = {cache, 0};
     for (size_t i = 0; i < cache->capacity; i++) {
-        const hvc_bin *part = &cache->bins[i];
-        if (!part->used || part->bin_class != HVC_BIN_META_DATA || part->codestream != 0 || !part->complete)
+        const hvc_page *page;
+        const hvc_bin *part = hvc_cache_at(cache, i, &page);
+        if (!part || page->bin_class != HVC_BIN_META_DATA || page->codestream != 0 || !part->complete)
             continue;
         if (part->length > SIZE_MAX - walk.remaining) {
             walk.remaining = SIZE_MAX;

@@ -88,12 +88,13 @@ fail:
 
 const hvc_frame *hvc_frame_get(const hvc_cache *cache, uint64_t codestream,
                                char *error, size_t error_size) {
-    hvc_bin *bin = (hvc_bin *) hvc_cache_find(cache, HVC_BIN_MAIN_HEADER, codestream, 0);
+    hvc_page *page = NULL;
+    const hvc_bin *bin = hvc_cache_walk(cache, HVC_BIN_MAIN_HEADER, codestream, 0, &page);
     if (bin == NULL || !bin->complete) {
         hv_fail(error, error_size, "main header data-bin is %s",
                 bin == NULL ? "missing" : "incomplete");
         return NULL;
     }
-    if (!bin->frame) bin->frame = hvc_frame_read(bin->data, bin->length, error, error_size);
-    return bin->frame;
+    if (!page->frame) page->frame = hvc_frame_read(bin->data, bin->length, error, error_size);
+    return page->frame;
 }

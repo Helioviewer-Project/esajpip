@@ -5,14 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Compile the cache here to inject resize failures without a production hook. */
-static int fail_resize;
+/* Compile the cache here to inject allocation failures without a production hook. */
+static int fail_resize, fail_chunk;
+static void *Allocate(size_t size) {
+    if (fail_chunk) { fail_chunk = 0; return NULL; }
+    return malloc(size);
+}
 static void *Resize(void *data, size_t size) {
     if (fail_resize) { fail_resize = 0; return NULL; }
     return realloc(data, size);
 }
+#define malloc Allocate
 #define realloc Resize
 #include "../../client/hvc_cache.c"
+#undef malloc
 #undef realloc
 
 static int failures;
@@ -312,55 +318,89 @@ static void TestRecoveryModel(void) {
 
 static void TestCompletedStorage(void) {
     hvc_cache cache;
-    uint8_t payload[300] = {1, 2, 3};
+    uint8_t payload[300] = {1, 2, 3}, large[18000];
     hvc_jpp_message message;
     const hvc_bin *bin;
+    size_t index;
+    for (index = 0; index < sizeof large; index++) large[index] = (uint8_t)(index * 31 >> 3);
     hvc_cache_begin(&cache);
     message = Message(HVC_BIN_PRECINCT, 0, 0, 0, (const char *)payload, 3, 0);
+    fail_resize = 1;
+    Check(!hvc_cache_apply(&cache, &message) && cache.count == 0 &&
+          hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 0) == NULL,
+          "failed allocation leaves new partial bin absent");
     Check(hvc_cache_apply(&cache, &message), "partial bin accepted");
     bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 0);
-    size_t capacity = bin->capacity;
-    fail_resize = 1;
+    Check(!bin->complete && bin->capacity >= 3, "a partial bin has its own buffer");
     message = Message(HVC_BIN_PRECINCT, 0, 0, 3, NULL, 0, 1);
-    Check(hvc_cache_apply(&cache, &message), "failed shrink still completes bin");
-    bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 0);
-    Check(bin->complete && bin->length == 3 && bin->capacity == capacity &&
-          memcmp(bin->data, payload, 3) == 0, "failed shrink preserves bytes");
+    fail_chunk = 1;
+    Check(!hvc_cache_apply(&cache, &message) && !bin->complete && bin->length == 3 &&
+          memcmp(bin->data, payload, 3) == 0, "failed completion preserves the partial bin");
+    Check(hvc_cache_apply(&cache, &message) && bin->complete && bin->length == 3 &&
+          bin->capacity == 0 && memcmp(bin->data, payload, 3) == 0, "completed bin is packed");
 
-    message = Message(HVC_BIN_PRECINCT, 0, 1, 0, (const char *)payload, sizeof payload, 1);
-    fail_resize = 1;
-    Check(!hvc_cache_apply(&cache, &message) &&
-          hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 1) == NULL,
-          "failed allocation leaves new bin absent");
-    Check(hvc_cache_apply(&cache, &message), "completed bin allocation retry succeeds");
-    bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 1);
-    Check(bin->complete && bin->capacity == sizeof payload &&
-          memcmp(bin->data, payload, sizeof payload) == 0, "completed bin is exactly sized");
+    message = Message(HVC_BIN_PRECINCT, 0, 16, 0, (const char *)payload, sizeof payload, 1);
+    Check(hvc_cache_apply(&cache, &message), "completed bin accepted");
+    Check(hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 16)->data == bin->data + 3,
+          "completed bins are adjacent");
 
     message = Message(HVC_BIN_PRECINCT, 0, 2, 0, (const char *)payload, 3, 0);
-    Check(hvc_cache_apply(&cache, &message), "growth failure seed accepted");
-    message = Message(HVC_BIN_PRECINCT, 0, 2, 3, (const char *)payload + 3, sizeof payload - 3, 1);
+    Check(hvc_cache_apply(&cache, &message), "growth seed accepted");
+    message = Message(HVC_BIN_PRECINCT, 0, 2, 3, (const char *)payload + 3, sizeof payload - 3, 0);
     fail_resize = 1;
-    Check(!hvc_cache_apply(&cache, &message), "failed completed-bin growth rejected");
     bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 2);
-    Check(!bin->complete && bin->length == 3 && memcmp(bin->data, payload, 3) == 0,
-          "failed growth preserves partial bytes");
-    Check(hvc_cache_apply(&cache, &message), "completed-bin growth retry succeeds");
-    bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 2);
-    Check(bin->complete && bin->capacity == sizeof payload &&
+    Check(!hvc_cache_apply(&cache, &message) && !bin->complete && bin->length == 3 &&
+          memcmp(bin->data, payload, 3) == 0, "failed growth preserves partial bytes");
+    Check(hvc_cache_apply(&cache, &message), "growth retry succeeds");
+    message = Message(HVC_BIN_PRECINCT, 0, 2, 0, (const char *)payload, sizeof payload, 1);
+    Check(hvc_cache_apply(&cache, &message) && bin->complete && bin->length == sizeof payload &&
           memcmp(bin->data, payload, sizeof payload) == 0, "completion preserves appended bytes");
-    message = Message(HVC_BIN_PRECINCT, 0, 3, 0, (const char *)payload, 3, 0);
-    Check(hvc_cache_apply(&cache, &message), "shrink seed accepted");
-    message = Message(HVC_BIN_PRECINCT, 0, 3, 3, NULL, 0, 1);
-    Check(hvc_cache_apply(&cache, &message), "zero-length final message accepted");
-    bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 3);
-    Check(bin->complete && bin->capacity == 3 && memcmp(bin->data, payload, 3) == 0,
-          "completed buffer shrinks without losing bytes");
+    message = Message(HVC_BIN_PRECINCT, 0, 3, 0, NULL, 0, 1);
+    Check(hvc_cache_apply(&cache, &message) &&
+          hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 3)->complete, "empty complete bin");
+
+    message = Message(HVC_BIN_PRECINCT, 0, 4, 0, (const char *)large, 9000, 0);
+    Check(hvc_cache_apply(&cache, &message), "large partial bin accepted");
+    message = Message(HVC_BIN_PRECINCT, 0, 4, 9000, (const char *)large + 9000, 9000, 1);
+    fail_resize = 1;
+    bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, 0, 4);
+    Check(!hvc_cache_apply(&cache, &message) && !bin->complete && bin->length == 9000 &&
+          memcmp(bin->data, large, 9000) == 0, "failed completion preserves the large bin");
+    Check(hvc_cache_apply(&cache, &message) && bin->complete && bin->length == sizeof large &&
+          bin->capacity == sizeof large && memcmp(bin->data, large, sizeof large) == 0,
+          "a large complete bin keeps a buffer of its exact size");
+    hvc_cache_release(&cache);
+}
+
+/* Data of complete bins stays in place while bins of every size follow. */
+static void TestStableData(void) {
+    enum { BINS = 600 };
+    static uint8_t payload[BINS * 97];
+    const uint8_t *data[BINS];
+    hvc_cache cache;
+    hvc_jpp_message message;
+    size_t id, wrong = 0;
+    for (id = 0; id < sizeof payload; id++) payload[id] = (uint8_t)(id * 31 >> 3);
+    hvc_cache_begin(&cache);
+    for (id = 0; id < BINS; id++) {
+        message = Message(HVC_BIN_PRECINCT, id % 3, id, 0, (const char *)payload + id, id * 96, 1);
+        wrong += !hvc_cache_apply(&cache, &message);
+        data[id] = hvc_cache_find(&cache, HVC_BIN_PRECINCT, id % 3, id)->data;
+    }
+    for (id = 0; id < BINS; id++) {
+        const hvc_bin *bin = hvc_cache_find(&cache, HVC_BIN_PRECINCT, id % 3, id);
+        wrong += bin->data != data[id] || bin->length != id * 96 ||
+                 (id && memcmp(bin->data, payload + id, id * 96) != 0);
+    }
+    Check(!wrong, "complete bins stay in place with their bytes");
+    message = Message(HVC_BIN_PRECINCT, 9, 0, UINT32_MAX, "ab", 2, 0);
+    Check(!hvc_cache_apply(&cache, &message), "bins of 4 GiB are refused");
     hvc_cache_release(&cache);
 }
 
 int main(void) {
     TestCompletedStorage();
+    TestStableData();
     TestRecoveryModel();
     TestOverlap();
     TestContiguousAppend();
