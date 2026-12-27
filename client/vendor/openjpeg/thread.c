@@ -599,6 +599,7 @@ struct opj_thread_pool_t {
     opj_mutex_t*                     mutex;
     volatile opj_worker_thread_state state;
     opj_job_list_t*                  job_queue;
+    opj_job_list_t*                  last_job;  /* if the queue is not empty */
     volatile int                     pending_jobs_count;
     opj_worker_thread_t*             waiting_worker_thread_list;
     int                              waiting_worker_thread_count;
@@ -860,8 +861,15 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
         }
     }
 
-    item->next = tp->job_queue;
-    tp->job_queue = item;
+    /* First in, first out: Tier-1 submits the coarser resolutions first, and
+     * the wavelet transform waits for them. */
+    item->next = NULL;
+    if (tp->job_queue) {
+        tp->last_job->next = item;
+    } else {
+        tp->job_queue = item;
+    }
+    tp->last_job = item;
     tp->pending_jobs_count ++;
 
     if (tp->waiting_worker_thread_list) {
