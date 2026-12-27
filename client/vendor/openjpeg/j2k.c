@@ -5069,7 +5069,12 @@ static OPJ_BOOL opj_j2k_read_sod(opj_j2k_t *p_j2k,
         /* Add a margin of OPJ_COMMON_CBLK_DATA_EXTRA to the allocation we */
         /* do so that opj_mqc_init_dec_common() can safely add a synthetic */
         /* 0xFFFF marker. */
-        if (! *l_current_data) {
+        if (! *l_current_data && p_stream->m_memory &&
+                (OPJ_OFF_T)p_j2k->m_specific_param.m_decoder.m_sot_length <=
+                opj_stream_get_number_byte_left(p_stream)) {
+            *l_current_data = (OPJ_BYTE *)p_stream->m_memory + opj_stream_tell(p_stream);
+            l_tcp->m_data_borrowed = OPJ_TRUE;
+        } else if (! *l_current_data) {
             /* LH: oddly enough, in this path, l_tile_len!=0.
              * TODO: If this was consistent, we could simplify the code to only use realloc(), as realloc(0,...) default to malloc(0,...).
              */
@@ -5085,10 +5090,17 @@ static OPJ_BOOL opj_j2k_read_sod(opj_j2k_t *p_j2k,
                 return OPJ_FALSE;
             }
 
-            l_new_current_data = (OPJ_BYTE *) opj_realloc(*l_current_data,
-                                 *l_tile_len + p_j2k->m_specific_param.m_decoder.m_sot_length +
-                                 OPJ_COMMON_CBLK_DATA_EXTRA);
-            if (! l_new_current_data) {
+            l_new_current_data = (OPJ_BYTE *) opj_realloc(
+                                     l_tcp->m_data_borrowed ? NULL : *l_current_data,
+                                     *l_tile_len + p_j2k->m_specific_param.m_decoder.m_sot_length +
+                                     OPJ_COMMON_CBLK_DATA_EXTRA);
+            if (l_tcp->m_data_borrowed) {
+                /* A further tile-part. */
+                if (l_new_current_data) {
+                    memcpy(l_new_current_data, *l_current_data, *l_tile_len);
+                }
+                l_tcp->m_data_borrowed = OPJ_FALSE;
+            } else if (! l_new_current_data) {
                 opj_free(*l_current_data);
                 /*nothing more is done as l_current_data will be set to null, and just
                   afterward we enter in the error path
@@ -5133,7 +5145,12 @@ static OPJ_BOOL opj_j2k_read_sod(opj_j2k_t *p_j2k,
     }
 
     /* Patch to support new PHR data */
-    if (!l_sot_length_pb_detected) {
+    if (!l_sot_length_pb_detected && l_tcp->m_data_borrowed) {
+        l_current_read_size = (OPJ_SIZE_T)opj_stream_skip(
+                                  p_stream,
+                                  p_j2k->m_specific_param.m_decoder.m_sot_length,
+                                  p_manager);
+    } else if (!l_sot_length_pb_detected) {
         l_current_read_size = opj_stream_read_data(
                                   p_stream,
                                   *l_current_data + *l_tile_len,
@@ -9573,8 +9590,11 @@ static void opj_j2k_tcp_data_destroy(opj_tcp_t *p_tcp)
     p_tcp->plt_offsets = NULL;
     p_tcp->plt_count = 0;
     if (p_tcp->m_data) {
-        opj_free(p_tcp->m_data);
+        if (!p_tcp->m_data_borrowed) {
+            opj_free(p_tcp->m_data);
+        }
         p_tcp->m_data = NULL;
+        p_tcp->m_data_borrowed = OPJ_FALSE;
         p_tcp->m_data_size = 0;
     }
 }

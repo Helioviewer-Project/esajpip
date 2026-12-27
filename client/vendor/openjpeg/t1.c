@@ -2275,7 +2275,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                                 grown->p_manager_mutex = p_manager_mutex;
                                 grown->whole_tile_decoding = tcd->whole_tile_decoding;
                                 grown->check_pterm = check_pterm;
-                                grown->threaded = threaded;
+                                grown->threaded = threaded || tcd->tcp->m_data_borrowed;
                                 grown->strips = strips;
                                 grown->count = 0U;
                                 grown->next_index = 0U;
@@ -2304,7 +2304,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                         stack_job.p_manager_mutex = p_manager_mutex;
                         stack_job.p_manager = p_manager;
                         stack_job.check_pterm = check_pterm;
-                        stack_job.mustuse_cblkdatabuffer = OPJ_FALSE;
+                        stack_job.mustuse_cblkdatabuffer = tcd->tcp->m_data_borrowed;
                         stack_job.strips = NULL;
                         opj_thread_pool_submit_job(tp, opj_t1_clbl_decode_processor, &stack_job);
                         if (!opj_t1_status_ok(pret)) {

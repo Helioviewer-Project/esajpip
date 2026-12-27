@@ -97,6 +97,11 @@ typedef struct opj_stream_private {
     OPJ_UINT64              m_user_data_length;
 
     /**
+     * The whole input, if it is in memory and outlives the decoder.
+     */
+    const OPJ_BYTE *        m_memory;
+
+    /**
      * Pointer to actual read function (NULL at the initialization of the cio.
      */
     opj_stream_read_fn      m_read_fn;

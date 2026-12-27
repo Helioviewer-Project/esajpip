@@ -98,6 +98,9 @@ OPJ_BOOL opj_decoder_workspace_submit(opj_decoder_workspace *workspace, opj_job_
     return opj_thread_pool_submit_job(workspace->pool, function, user);
 }
 void opj_decoder_workspace_wait(opj_decoder_workspace *workspace) { opj_thread_pool_wait_completion(workspace->pool, 0); }
+void opj_decoder_stream_memory(opj_stream_t *stream, const void *data) {
+    ((opj_stream_private_t *)stream)->m_memory = data;
+}
 size_t opj_decoder_gray8_size(opj_codec_t *codec, const opj_image_t *image, OPJ_UINT32 component, OPJ_UINT32 reduce) {
     const opj_j2k_t *j2k = (opj_j2k_t *)((opj_codec_private_t *)codec)->m_codec;
     const opj_cp_t *cp = &j2k->m_cp;

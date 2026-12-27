@@ -287,6 +287,8 @@ typedef struct opj_tcp {
     OPJ_BYTE *      m_data;
     /** size of data */
     OPJ_UINT32      m_data_size;
+    /** m_data points into the stream's memory, which must not be written */
+    OPJ_BOOL        m_data_borrowed;
     /* Packet boundaries from one PLT segment, including the end offset. */
     OPJ_UINT32 *plt_offsets;
     OPJ_UINT32 plt_count;

@@ -437,6 +437,7 @@ static int decode(hvc_decoder *context, const uint8_t *codestream, size_t size, 
     opj_stream_set_seek_function(stream, seek_memory);
     opj_stream_set_user_data(stream, &input, NULL);
     opj_stream_set_user_data_length(stream, size);
+    opj_decoder_stream_memory(stream, codestream);
     opj_set_error_handler(codec, keep_error, &failure);
     opj_set_default_decoder_parameters(&parameters);
 

@@ -20,6 +20,9 @@ size_t opj_decoder_workspace_codeblock_stat(const opj_decoder_workspace *workspa
 int opj_decoder_workspace_threads(const opj_decoder_workspace *workspace);
 OPJ_BOOL opj_decoder_workspace_submit(opj_decoder_workspace *workspace, opj_job_fn function, void *user);
 void opj_decoder_workspace_wait(opj_decoder_workspace *workspace);
+/* The stream's whole input, also readable through its callbacks. Tile data is
+ * then decoded in place and never written. It must outlive the codec. */
+void opj_decoder_stream_memory(opj_stream_t *stream, const void *data);
 /* Zero if fused gray output is unavailable; otherwise its required size. */
 size_t opj_decoder_gray8_size(opj_codec_t *codec, const opj_image_t *image, OPJ_UINT32 component, OPJ_UINT32 reduce);
 /* Select after a nonzero gray8_size result, before decode. pixels must hold
