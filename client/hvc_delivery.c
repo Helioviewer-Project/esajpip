@@ -30,10 +30,15 @@ static size_t slot(const bin *bins, size_t capacity, int bin_class, uint64_t cod
     return index;
 }
 
+hvc_delivery *hvc_delivery_find(hvc_delivery *head, uint64_t window) {
+    while (head && head->window != window) head = head->next;
+    return head;
+}
+
 hvc_delivery *hvc_delivery_window(hvc_delivery **head, uint64_t window) {
-    for (hvc_delivery *item = *head; item; item = item->next)
-        if (item->window == window) return item;
-    hvc_delivery *item = calloc(1, sizeof *item);
+    hvc_delivery *item = hvc_delivery_find(*head, window);
+    if (item) return item;
+    item = calloc(1, sizeof *item);
     if (!item) return NULL;
     item->window = window;
     item->next = *head;

@@ -238,17 +238,27 @@ static int completed(int reason) {
     return reason == HVC_EOR_WINDOW_DONE || reason == HVC_EOR_IMAGE_DONE;
 }
 
+/* Starts a window's history with a response already applied. */
+static int record(hvc *client, const uint8_t *body, size_t size, uint64_t window) {
+    hvc_delivery *delivery = hvc_delivery_window(&client->delivery, window);
+    hvc_jpp_reader reader;
+    hvc_jpp_message message;
+    if (!delivery) return -1;
+    hvc_jpp_begin(&reader, body, size);
+    while (hvc_jpp_next(&reader, &message) == HVC_JPP_MESSAGE)
+        if (hvc_delivery_receive(delivery, &message) < 0) return -1;
+    return 0;
+}
+
 static int response(hvc *client, const uint8_t *body, size_t size,
                      uint64_t window, int restoring, int *progress) {
     if (progress) *progress = 0;
 #if !defined(__wasi__) && !defined(__EMSCRIPTEN__)
     if (client->local) return fail(client, "JPIP operations require a remote source");
 #endif
-    hvc_delivery *delivery = NULL;
-    if (progress) {
-        delivery = hvc_delivery_window(&client->delivery, window);
-        if (!delivery) return fail(client, "out of memory tracking response delivery");
-    }
+    /* A window's first response is all progress. Most complete their window and
+     * need no history. */
+    hvc_delivery *delivery = progress ? hvc_delivery_find(client->delivery, window) : NULL;
     hvc_jpp_reader reader;
     hvc_jpp_message message;
     int status;
@@ -263,6 +273,8 @@ static int response(hvc *client, const uint8_t *body, size_t size,
             int changed = hvc_delivery_receive(delivery, &message);
             if (changed < 0) return fail(client, "out of memory tracking response delivery");
             *progress |= changed;
+        } else if (progress) {
+            *progress |= message.length != 0 || message.last_byte;
         }
     }
     if (status == HVC_JPP_ERROR) return fail(client, hvc_jpp_error(&reader));
@@ -285,6 +297,8 @@ static int response(hvc *client, const uint8_t *body, size_t size,
         client->pending = HVC_READY;
     }
     if (delivery && completed(reason)) hvc_delivery_end(&client->delivery, window);
+    else if (progress && !delivery && !completed(reason) && record(client, body, size, window) != 0)
+        return fail(client, "out of memory tracking response delivery");
     return reason;
 }
 
