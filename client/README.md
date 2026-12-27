@@ -805,7 +805,7 @@ input. Local reads use buffered files, including fragmented codestreams. JP2 fil
 after metadata loading and each inspection/decode. The main JPX file remains
 open; seek/read operations are synchronized. Each input owns at most one
 external fragment handle, opened on demand and closed with that input. JPIP
-reconstructs in one pass into owned native memory, copying only resolutions
+reconstructs into owned native memory of the exact size, copying only resolutions
 needed by `reduce`. Higher-resolution packets are empty, preserving the original
 header and exact decoder grids. Subsequent reads and seeks never reconstruct
 again. Use `reduce=0` for all resolutions and `INT_MAX` for header inspection.

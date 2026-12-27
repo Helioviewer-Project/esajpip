@@ -10,22 +10,13 @@
 typedef struct {
     uint8_t *out;
     size_t capacity, size;
-    int allocate, failed;
+    int failed;
 } output;
 
 static void put(output *o, const void *bytes, size_t n) {
     if (o->failed) return;
     if (n > SIZE_MAX - o->size) { o->failed = 1; return; }
     size_t size = o->size + n;
-    if (o->allocate && size > o->capacity) {
-        size_t capacity = o->capacity <= SIZE_MAX / 2 ? o->capacity * 2 : SIZE_MAX;
-        if (capacity < 4096) capacity = 4096;
-        if (capacity < size) capacity = size;
-        uint8_t *out = realloc(o->out, capacity);
-        if (!out) { o->failed = 1; return; }
-        o->out = out;
-        o->capacity = capacity;
-    }
     if (size <= o->capacity && n) memcpy(o->out + o->size, bytes, n);
     o->size = size;
 }
@@ -72,7 +63,7 @@ static size_t reconstruct(const hvc_cache *cache, uint64_t codestream, int reduc
     }
     put(o, eoc, sizeof eoc);
     if (o->failed) {
-        hv_fail(error, error_size, "codestream allocation or size overflow");
+        hv_fail(error, error_size, "codestream size overflow");
         return 0;
     }
     return o->size;
@@ -80,10 +71,10 @@ static size_t reconstruct(const hvc_cache *cache, uint64_t codestream, int reduc
 
 size_t hvc_reconstruct(const hvc_cache *cache, uint64_t codestream, uint8_t *out,
                        size_t capacity, char *error, size_t error_size) {
-    output o = {NULL, 0, 0, 0, 0};
+    output o = {NULL, 0, 0, 0};
     size_t size = reconstruct(cache, codestream, 0, &o, error, error_size);
     if (!out || !size || capacity < size) return size;
-    o = (output){out, capacity, 0, 0, 0};
+    o = (output){out, capacity, 0, 0};
     return reconstruct(cache, codestream, 0, &o, error, error_size);
 }
 
@@ -91,11 +82,13 @@ size_t hvc_reconstruct_alloc(const hvc_cache *cache, uint64_t codestream, int re
                              uint8_t **out, char *error, size_t error_size) {
     *out = NULL;
     if (reduce < 0) { hv_fail(error, error_size, "negative input reduction"); return 0; }
-    output o = {NULL, 0, 0, 1, 0};
+    output o = {NULL, 0, 0, 0};
     size_t size = reconstruct(cache, codestream, reduce, &o, error, error_size);
-    if (!size) free(o.out);
-    else *out = o.out;
-    return size;
+    if (!size) return 0;
+    o = (output){malloc(size), size, 0, 0};
+    if (!o.out) { hv_fail(error, error_size, "out of memory for the codestream"); return 0; }
+    *out = o.out;
+    return reconstruct(cache, codestream, reduce, &o, error, error_size);
 }
 
 int hvc_reconstruct_confirm(hvc_cache *cache, uint64_t codestream, int reduce, int layers,
