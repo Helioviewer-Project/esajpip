@@ -1237,6 +1237,9 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
         for (bandno = 0; bandno < l_res->numbands; ++bandno) {
             if (!opj_tcd_is_band_empty(l_band)) {
                 opj_tcd_precinct_t *l_prc = &l_band->precincts[index];
+                l_prc->incl_low = 0;
+                l_prc->incl_value = 999;
+                l_prc->imsb = 0;
                 opj_tgt_reset(l_prc->incltree);
                 opj_tgt_reset(l_prc->imsbtree);
                 l_cblk = l_prc->cblks.dec;
@@ -1346,13 +1349,13 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
         if (l_nb_code_blocks == 0) {
             continue;
         }
-        if (!l_prc->incltree) {
+        if (l_nb_code_blocks > 1 && !l_prc->incltree) {
             l_prc->incltree = opj_tgt_create(l_prc->cw, l_prc->ch, p_manager);
             if (!l_prc->incltree) {
                 return OPJ_FALSE;
             }
         }
-        if (!l_prc->imsbtree) {
+        if (l_nb_code_blocks > 1 && !l_prc->imsbtree) {
             l_prc->imsbtree = opj_tgt_create(l_prc->cw, l_prc->ch, p_manager);
             if (!l_prc->imsbtree) {
                 return OPJ_FALSE;
@@ -1364,7 +1367,19 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
             OPJ_INT32 n;
 
             /* if cblk not yet included before --> inclusion tagtree */
-            if (!l_cblk->numsegs) {
+            if (!l_cblk->numsegs && l_nb_code_blocks == 1) {
+                /* A single leaf has no parent. Empty packets can skip
+                 * layers, so advance to the requested threshold. */
+                while (l_prc->incl_low <= p_pi->layno &&
+                        l_prc->incl_low < l_prc->incl_value) {
+                    if (opj_bio_read(l_bio, 1)) {
+                        l_prc->incl_value = l_prc->incl_low;
+                    } else {
+                        ++l_prc->incl_low;
+                    }
+                }
+                l_included = l_prc->incl_value <= p_pi->layno;
+            } else if (!l_cblk->numsegs) {
                 l_included = opj_tgt_decode(l_bio, l_prc->incltree, cblkno,
                                             (OPJ_INT32)(p_pi->layno + 1));
                 /* else one bit */
@@ -1384,8 +1399,18 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
             if (!l_cblk->numsegs) {
                 OPJ_UINT32 i = 0;
 
-                while (!opj_tgt_decode(l_bio, l_prc->imsbtree, cblkno, (OPJ_INT32)i)) {
-                    ++i;
+                if (l_nb_code_blocks == 1) {
+                    /* First inclusion reads this leaf to completion. The
+                     * tag tree's initial value bounds even a zero tail. */
+                    if (!l_prc->imsb) {
+                        while (i < 999U && !opj_bio_read(l_bio, 1)) ++i;
+                        l_prc->imsb = i + 1U;
+                    }
+                    i = l_prc->imsb;
+                } else {
+                    while (!opj_tgt_decode(l_bio, l_prc->imsbtree, cblkno, (OPJ_INT32)i)) {
+                        ++i;
+                    }
                 }
                 l_cblk->Mb = (OPJ_UINT32)l_band->numbps;
                 if ((OPJ_UINT32)l_band->numbps + 1 < i) {

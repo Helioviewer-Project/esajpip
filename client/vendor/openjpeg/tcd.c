@@ -837,6 +837,9 @@ static INLINE OPJ_BOOL opj_tcd_init_precinct(const opj_tcd_resolution_t *res,
         prec->block_size = l_nb_code_blocks_size;
     }
 
+    prec->incl_low = 0;
+    prec->incl_value = 999;
+    prec->imsb = 0;
     if (prec->incltree) {
         prec->incltree = opj_tgt_init(prec->incltree,
                                        prec->cw, prec->ch, manager);

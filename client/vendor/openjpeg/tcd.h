@@ -155,6 +155,7 @@ typedef struct opj_tcd_precinct {
         void*               blocks;
     } cblks;
     OPJ_UINT32 block_size;          /* size taken by cblks (in bytes) */
+    OPJ_UINT32 incl_low : 10, incl_value : 10, imsb : 10; /* one-leaf tag trees */
     opj_tgt_tree_t *incltree;       /* inclusion tree */
     opj_tgt_tree_t *imsbtree;       /* IMSB tree */
 } opj_tcd_precinct_t;
