@@ -495,13 +495,14 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
     /* Only plain MQ, single-component RPCL without progression changes.
      * Every layer of every coarser resolution precedes the final one.
      * Threaded MQ reads private chunk copies, leaving packet bytes intact. */
-    OPJ_UINT32 split = 0;
+    OPJ_UINT32 split = 0, last = 0;
     if ((tcd->whole_tile_decoding || tcd->t1_strips) && p_tile->numcomps == 1 &&
             (!tcd->used_component || tcd->used_component[0]) &&
             l_tcp->prg == OPJ_RPCL && !l_tcp->POC && !l_tcp->numpocs &&
             l_tcp->tccps[0].cblksty == 0 && p_tile->comps[0].minimum_num_resolutions > 1 &&
             opj_thread_pool_get_thread_count(tcd->thread_pool) > 0) {
-        split = p_tile->comps[0].minimum_num_resolutions - 1;
+        last = p_tile->comps[0].minimum_num_resolutions - 1;
+        split = opj_uint_max(last, 2) - 1;
     }
 #ifdef TODO_MSD
     OPJ_UINT32 curtp = 0;
@@ -558,12 +559,13 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
             opj_tcd_tilecomp_t *tilec = &p_tile->comps[l_current_pi->compno];
             opj_tcd_resolution_t *res = &tilec->resolutions[l_current_pi->resno];
 
-            if (split && l_current_pi->resno == split) {
+            if (split && l_current_pi->resno >= split && l_current_pi->resno <= last) {
                 /* Leave callbacks to the packet parser. The coordinator
-                 * reports a worker failure once both batches have drained. */
+                 * reports a worker failure once all batches have drained. */
+                split = l_current_pi->resno;
                 opj_t1_decode_cblks(tcd, split, tilec, l_tcp->tccps, NULL, NULL, OPJ_FALSE);
                 tcd->t1_first_res = split;
-                split = 0;
+                split = split < last ? last : 0;
             }
             if (l_current_pi->precno >= res->pw * res->ph) {
                 opj_event_msg(p_manager, EVT_ERROR, "Invalid precinct\n");

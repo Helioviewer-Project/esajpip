@@ -1433,29 +1433,52 @@ typedef struct {
     opj_t1_cblk_item_t items[];
 } opj_t1_work_t;
 
+typedef struct opj_t1_cell {
+    struct opj_t1_cell *next;
+} opj_t1_cell_t;
+
+#define T1_SLAB_CELLS 16U
+#define T1_SLAB_HEADER 64U
+typedef struct opj_t1_slab {
+    struct opj_t1_slab *next;
+} opj_t1_slab_t;
+
 struct opj_t1_strips {
     opj_dwt97_strips_t dwt;
     volatile OPJ_BOOL *pret;
     opj_thread_pool_t *pool;
     opj_mutex_t *mutex;             /* NULL without threads */
-    void *memory;
+    void *memory;                   /* for the strips */
     OPJ_UINT32 threads;             /* that can run strips */
     OPJ_UINT32 runners;             /* submitted jobs that look for strips */
     OPJ_UINT32 count;               /* of units, and strips */
-    volatile OPJ_UINT32 coarse_blocks;  /* yet to be decoded */
+    /* Blocks yet to be decoded below the finest levels, and of those levels but
+     * the finest one, and one more until all are counted. */
+    volatile OPJ_UINT32 coarse_blocks, middle_blocks;
     volatile OPJ_UINT32 num_ready;  /* read without the lock as a hint */
     OPJ_UINT32 *ready;
     /* Stacks, so that the memory used last is used next. */
-    OPJ_FLOAT32 **scratch;
-    OPJ_INT16 **slots;
-    OPJ_UINT32 num_scratch, num_slots;
+    struct opj_t1_scratch {
+        void *data;
+        OPJ_UINT32 next;            /* the strip after the last one there */
+    } *scratch;
+    OPJ_UINT32 num_scratch;
+    /* Cells hold a block of 8-bit coefficients each. */
+    opj_t1_cell_t *cells;
+    opj_t1_slab_t *slabs;
+    OPJ_SIZE_T cell_size;
     struct opj_t1_unit {
         volatile OPJ_UINT32 blocks; /* yet to be decoded */
         OPJ_UINT32 readers;         /* strips yet to use it */
-        /* Of the strip with its number: units, and the coarse levels. */
+        /* Of the strip with its number: units, the coarse levels and the
+         * blocks of the middle ones. */
         OPJ_UINT32 waits;
     } *units;
 };
+
+/* Who frees the coefficients of a block: the cache or nobody, the strips' cells,
+ * or free. */
+enum { T1_BORROWED, T1_CELL, T1_ALLOCATED };
 
 static void opj_t1_strips_lock(opj_t1_strips_t *s)
 {
@@ -1504,14 +1527,13 @@ void opj_t1_strips_create(opj_tcd_t *tcd)
 {
     opj_tcd_tile_t *tile = tcd->tcd_image->tiles;
     const opj_tccp_t *tccp = tcd->tcp->tccps;
-    const OPJ_UINT32 threads = (OPJ_UINT32)opj_thread_pool_get_thread_count(
-                                   tcd->thread_pool) + 1U;
+    OPJ_UINT32 threads = (OPJ_UINT32)opj_thread_pool_get_thread_count(
+                             tcd->thread_pool) + 1U;
     opj_dwt97_strips_t dwt;
     opj_t1_strips_t *s;
     OPJ_UINT32 i, count;
-    OPJ_SIZE_T slot, flags;
+    OPJ_SIZE_T blocks;
     OPJ_INT32 *data;
-    OPJ_BYTE *p;
 
     tcd->t1_strips = NULL;
     if (tile->numcomps != 1 || tccp->qmfbid != 0 ||
@@ -1520,26 +1542,24 @@ void opj_t1_strips_create(opj_tcd_t *tcd)
         return;
     }
     count = dwt.num_units;
-    slot = OPJ_DWT97_SLOT_SAMPLES(&dwt) * sizeof(OPJ_INT16);
-    flags = 3U * (OPJ_SIZE_T)dwt.blocks_w * dwt.blocks_h;
-    if (slot > SIZE_MAX / 4U / count ||
-            dwt.scratch_samples > SIZE_MAX / 4U / sizeof(OPJ_FLOAT32) / threads) {
+    for (i = 0, blocks = 0; i < dwt.depth; ++i) {
+        blocks += OPJ_DWT97_BLOCKS(&dwt.bands[i]);
+    }
+    if (dwt.scratch_size > SIZE_MAX / 4U / threads) {
         return;
     }
     s = (opj_t1_strips_t *)opj_calloc(1, sizeof(*s) +
-                                      (2U * (OPJ_SIZE_T)count + threads) * sizeof(void *) +
-                                      count * (sizeof(s->units[0]) + sizeof(OPJ_UINT32)) +
-                                      flags);
+                                      opj_uint_min(threads, count) * sizeof(s->scratch[0]) +
+                                      blocks * sizeof(opj_dwt97_block_t) +
+                                      count * (sizeof(s->units[0]) + sizeof(OPJ_UINT32)));
     if (!s) {
         return;
     }
-    /* In practice a few slots serve all strips, so most of this memory stays
-     * untouched. */
-    s->memory = opj_image_data_alloc(count * slot +
-                                     threads * dwt.scratch_samples * sizeof(OPJ_FLOAT32));
     if (threads > 1U) {
         s->mutex = opj_mutex_create();
     }
+    s->threads = opj_uint_min(threads, count);
+    s->memory = opj_image_data_alloc(s->threads * dwt.scratch_size);
     /* The tile's own buffer holds the coarser levels. The caller also takes
      * it as a sign that the component was decoded. */
     if (tcd->whole_tile_decoding) {
@@ -1558,34 +1578,59 @@ void opj_t1_strips_create(opj_tcd_t *tcd)
         opj_free(s);
         return;
     }
-    opj_dwt97_strips_bind(&dwt, (OPJ_FLOAT32 *)data);
     s->dwt = dwt;
     s->pret = &tcd->t1_ok;
     s->pool = tcd->thread_pool;
-    s->threads = threads;
     s->count = count;
-    s->dwt.units = (OPJ_INT16 **)(s + 1);
-    s->slots = s->dwt.units + count;
-    s->scratch = (OPJ_FLOAT32 **)(s->slots + count);
-    s->units = (struct opj_t1_unit *)(s->scratch + threads);
-    s->ready = (OPJ_UINT32 *)(s->units + count);
-    s->dwt.coded = (OPJ_BYTE *)(s->ready + count);
-    p = (OPJ_BYTE *)s->memory;
-    for (i = 0; i < threads; ++i, p += dwt.scratch_samples * sizeof(OPJ_FLOAT32)) {
-        s->scratch[s->num_scratch++] = (OPJ_FLOAT32 *)p;
+    s->coarse_blocks = s->middle_blocks = 1U;
+    s->scratch = (struct opj_t1_scratch *)(s + 1);
+    s->dwt.bands[0].blocks = (opj_dwt97_block_t *)(s->scratch + s->threads);
+    for (i = 1U; i < dwt.depth; ++i) {
+        s->dwt.bands[i].blocks = s->dwt.bands[i - 1U].blocks +
+                                 OPJ_DWT97_BLOCKS(&dwt.bands[i - 1U]);
     }
-    for (i = 0; i < count; ++i, p += slot) {
-        s->slots[s->num_slots++] = (OPJ_INT16 *)p;
-        s->units[i].waits = i ? 3U : 2U;
+    s->units = (struct opj_t1_unit *)(s->dwt.bands[0].blocks + blocks);
+    s->ready = (OPJ_UINT32 *)(s->units + count);
+    s->cell_size = (OPJ_SIZE_T)1 << (dwt.bands[0].block_w + dwt.bands[0].block_h);
+    opj_dwt97_strips_bind(&s->dwt, (OPJ_FLOAT32 *)data);
+    for (i = 0; i < s->threads; ++i) {
+        s->scratch[s->num_scratch++].data = (OPJ_BYTE *)s->memory + i * dwt.scratch_size;
+    }
+    for (i = 0; i < count; ++i) {
+        s->units[i].waits = i ? 4U : 3U;
         s->units[i].readers = i + 1U < count ? 2U : 1U;
     }
     tcd->t1_strips = s;
+}
+
+/* Frees the coefficients of a block. The caller holds the lock. */
+static void opj_t1_strips_release(opj_t1_strips_t *s, opj_dwt97_block_t *block)
+{
+    if (block->owner == T1_CELL) {
+        opj_t1_cell_t *cell = (opj_t1_cell_t *)block->data;
+        cell->next = s->cells;
+        s->cells = cell;
+    } else if (block->owner == T1_ALLOCATED) {
+        opj_free((void *)block->data);
+    }
+    block->data = NULL;
+    block->owner = T1_BORROWED;
 }
 
 void opj_t1_strips_destroy(opj_tcd_t *tcd)
 {
     opj_t1_strips_t *s = tcd->t1_strips;
     if (s) {
+        opj_dwt97_block_t *const end = (opj_dwt97_block_t *)s->units;
+        opj_dwt97_block_t *block;
+        for (block = s->dwt.bands[0].blocks; block < end; ++block) {
+            opj_t1_strips_release(s, block);
+        }
+        while (s->slabs) {
+            opj_t1_slab_t *slab = s->slabs;
+            s->slabs = slab->next;
+            opj_aligned_free(slab);
+        }
         if (s->mutex) {
             opj_mutex_destroy(s->mutex);
         }
@@ -1642,20 +1687,39 @@ static void opj_t1_strips_unit_done(opj_t1_strips_t *s, OPJ_UINT32 unit)
     opj_t1_strips_advance(s, unit, unit + 2U);
 }
 
-/* Stores a decoded block, or zeros if data is NULL. */
-static void opj_t1_strips_store(opj_t1_strips_t *s, OPJ_UINT32 resno,
-                                const opj_tcd_band_t *band,
-                                const opj_tcd_cblk_dec_t *cblk, const OPJ_INT32 *data)
+/* Memory for the coefficients of a block that the cache does not hold. */
+static void *opj_t1_strips_alloc(opj_t1_strips_t *s, OPJ_SIZE_T size, OPJ_BYTE *owner)
 {
-    if (data && resno == s->dwt.top) {
-        OPJ_INT16 **const slot = &s->dwt.units[opj_dwt97_strips_unit(&s->dwt, cblk->y0)];
-        opj_t1_strips_lock(s);
-        if (!*slot) {
-            *slot = s->slots[--s->num_slots];
+    opj_t1_cell_t *cell;
+    if (size > s->cell_size) {
+        void *data = opj_malloc(size);
+        if (data) {
+            *owner = T1_ALLOCATED;
         }
-        opj_t1_strips_unlock(s);
+        return data;
     }
-    opj_dwt97_strips_store(&s->dwt, resno, band, cblk, data);
+    opj_t1_strips_lock(s);
+    if (!s->cells) {
+        opj_t1_slab_t *slab = (opj_t1_slab_t *)opj_aligned_malloc(
+                                  T1_SLAB_HEADER + T1_SLAB_CELLS * s->cell_size);
+        if (slab) {
+            OPJ_UINT32 i;
+            slab->next = s->slabs;
+            s->slabs = slab;
+            for (i = T1_SLAB_CELLS; i-- > 0U;) {
+                cell = (opj_t1_cell_t *)((OPJ_BYTE *)slab + T1_SLAB_HEADER + i * s->cell_size);
+                cell->next = s->cells;
+                s->cells = cell;
+            }
+        }
+    }
+    cell = s->cells;
+    if (cell) {
+        s->cells = cell->next;
+        *owner = T1_CELL;
+    }
+    opj_t1_strips_unlock(s);
+    return cell;
 }
 
 static void opj_t1_strips_coarse_done(opj_t1_strips_t *s)
@@ -1670,12 +1734,27 @@ static void opj_t1_strips_coarse_done(opj_t1_strips_t *s)
     opj_t1_strips_advance(s, 0U, s->count);
 }
 
+/* No strip needs the coefficients of the unit any more. */
+static void opj_t1_strips_unit_free(opj_t1_strips_t *s, OPJ_UINT32 unit)
+{
+    const opj_dwt97_bands_t *const b = &s->dwt.bands[0];
+    OPJ_UINT32 band, first, end, i;
+    opj_dwt97_strips_unit_rows(&s->dwt, unit, &first, &end);
+    for (band = 0; band < 3U; ++band) {
+        opj_dwt97_block_t *const blocks = b->blocks +
+                                          band * (OPJ_SIZE_T)b->blocks_h * b->blocks_w;
+        for (i = first * b->blocks_w; i < end * b->blocks_w; ++i) {
+            opj_t1_strips_release(s, &blocks[i]);
+        }
+    }
+}
+
 /* Decodes the strips that have their coefficients. */
 static void opj_t1_strips_run(opj_t1_strips_t *s)
 {
     while (opj_t1_atomic_load(&s->num_ready) && opj_t1_status_ok(s->pret)) {
         OPJ_UINT32 i, unit;
-        OPJ_FLOAT32 *scratch;
+        struct opj_t1_scratch scratch;
         opj_t1_strips_lock(s);
         if (!s->num_ready) {
             opj_t1_strips_unlock(s);
@@ -1686,25 +1765,36 @@ static void opj_t1_strips_run(opj_t1_strips_t *s)
         scratch = s->scratch[--s->num_scratch];
         opj_t1_strips_unlock(s);
 
-        opj_dwt97_strips_decode(&s->dwt, scratch, i);
+        opj_dwt97_strips_decode(&s->dwt, scratch.data, i, i && scratch.next == i);
+        scratch.next = i + 1U;
 
         opj_t1_strips_lock(s);
         s->scratch[s->num_scratch++] = scratch;
         for (unit = i ? i - 1U : 0U; unit <= i; ++unit) {
-            if (--s->units[unit].readers == 0U && s->dwt.units[unit]) {
-                s->slots[s->num_slots++] = s->dwt.units[unit];
+            if (--s->units[unit].readers == 0U) {
+                opj_t1_strips_unit_free(s, unit);
             }
         }
         opj_t1_strips_unlock(s);
     }
 }
 
+/* n blocks below the finest levels, or of those but the finest, are done. */
+static void opj_t1_strips_blocks_done(opj_t1_strips_t *s, OPJ_BOOL coarse, OPJ_UINT32 n)
+{
+    if (opj_t1_atomic_sub(coarse ? &s->coarse_blocks : &s->middle_blocks, n) == 0U) {
+        if (coarse) {
+            opj_t1_strips_coarse_done(s);
+        } else {
+            opj_t1_strips_advance(s, 0U, s->count);
+        }
+    }
+}
+
 static void opj_t1_strips_block_done(opj_t1_strips_t *s, const opj_t1_cblk_item_t *item)
 {
     if (item->resno < s->dwt.top) {
-        if (opj_t1_atomic_sub(&s->coarse_blocks, 1U) == 0U) {
-            opj_t1_strips_coarse_done(s);
-        }
+        opj_t1_strips_blocks_done(s, item->resno + s->dwt.depth <= s->dwt.top, 1U);
     } else {
         const OPJ_UINT32 unit = opj_dwt97_strips_unit(&s->dwt, item->cblk->y0);
         if (opj_t1_atomic_sub(&s->units[unit].blocks, 1U) == 0U) {
@@ -1720,13 +1810,17 @@ static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
 {
     const OPJ_UINT32 top = s->dwt.top;
     const OPJ_UINT32 count = work ? work->count : 0U;
-    OPJ_UINT32 coarse = 0U, i, at = 0U;
+    OPJ_UINT32 coarse = 0U, middle, i, at = 0U;
 
-    while (coarse < count && work->items[coarse].resno < top) {
+    while (coarse < count && work->items[coarse].resno + s->dwt.depth <= top) {
         ++coarse;
     }
-    if (count > coarse) {
-        const OPJ_UINT32 n = count - coarse;
+    middle = coarse;
+    while (middle < count && work->items[middle].resno < top) {
+        ++middle;
+    }
+    if (count > middle) {
+        const OPJ_UINT32 n = count - middle;
         opj_t1_cblk_item_t *from = (opj_t1_cblk_item_t *)opj_malloc(n * sizeof(*from));
         OPJ_UINT32 *next = (OPJ_UINT32 *)opj_malloc(s->count * sizeof(*next));
         if (!from || !next) {
@@ -1734,12 +1828,12 @@ static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
             opj_free(next);
             return OPJ_FALSE;
         }
-        memcpy(from, work->items + coarse, n * sizeof(*from));
+        memcpy(from, work->items + middle, n * sizeof(*from));
         for (i = 0; i < n; ++i) {
             ++s->units[opj_dwt97_strips_unit(&s->dwt, from[i].cblk->y0)].blocks;
         }
         for (i = 0; i < s->count; ++i) {
-            next[i] = coarse + at;
+            next[i] = middle + at;
             at += s->units[i].blocks;
         }
         for (i = 0; i < n; ++i) {
@@ -1748,10 +1842,16 @@ static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
         opj_free(from);
         opj_free(next);
     }
+    /* The first batch has all blocks below the finest levels. */
     if (first_res == 0U) {
-        s->coarse_blocks = coarse;
-        if (!coarse) {
-            opj_t1_strips_coarse_done(s);
+        s->coarse_blocks = 1U + coarse;
+        opj_t1_strips_blocks_done(s, OPJ_TRUE, 1U);
+    }
+    if (first_res < top) {
+        /* Those of earlier batches may be under way. */
+        opj_t1_atomic_sub(&s->middle_blocks, 0U - (middle - coarse));
+        if (end_res >= top) {
+            opj_t1_strips_blocks_done(s, OPJ_FALSE, 1U);
         }
     }
     if (end_res > top) {
@@ -1791,6 +1891,8 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
     opj_t1_t* t1;
     OPJ_UINT32 resno;
     OPJ_UINT32 tile_w;
+    opj_dwt97_block_t *block = NULL;
+    const void *cached;
 
     job = (opj_t1_cblk_decode_processing_job_t*) user_data;
 
@@ -1805,9 +1907,26 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
     }
 
     if (job->strips) {
+        const OPJ_BOOL packed = resno + job->strips->dwt.depth > job->strips->dwt.top;
         if (opj_t1_cblk_is_empty(cblk, tccp, job->check_pterm)) {
-            opj_t1_strips_store(job->strips, resno, band, cblk, NULL);
+            if (!packed) {
+                opj_dwt97_strips_store(&job->strips->dwt, resno, band, cblk, NULL);
+            }
             return;
+        }
+        if (packed) {
+            block = opj_dwt97_strips_block(&job->strips->dwt, resno, band, cblk);
+            if (!block) {
+                return;
+            }
+            block->stride = (OPJ_UINT16)(cblk->x1 - cblk->x0);
+            block->wide = (OPJ_BYTE)opj_t1_is_wide(cblk);
+            /* The transform reads it in the cache. */
+            block->data = opj_t1_cache_find(job->cache, cblk, band->bandno,
+                                            (OPJ_UINT32)tccp->roishift, tccp->cblksty);
+            if (block->data) {
+                return;
+            }
         }
     } else if (job->whole_tile_decoding) {
         assert(!cblk->decoded_data);
@@ -1881,16 +2000,18 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
     }
     t1->mustuse_cblkdatabuffer = job->mustuse_cblkdatabuffer;
 
-    OPJ_BOOL reused = OPJ_FALSE;
-    if (job->cache && (cblk->decoded_data ? (t1->w = (OPJ_UINT32)(cblk->x1 - cblk->x0),
-            t1->h = (OPJ_UINT32)(cblk->y1 - cblk->y0), OPJ_TRUE) :
-            opj_t1_ensure_data(t1, (OPJ_UINT32)(cblk->x1 - cblk->x0),
-                               (OPJ_UINT32)(cblk->y1 - cblk->y0))))
-        reused = opj_t1_cache_transfer(job->cache, cblk, band->bandno,
-            (OPJ_UINT32)tccp->roishift, tccp->cblksty,
-            cblk->decoded_data ? cblk->decoded_data : t1->data, OPJ_FALSE);
-    if (reused) {
-        /* Raw coefficients still pass through the normal ROI/dequantization. */
+    cached = block ? NULL : opj_t1_cache_find(job->cache, cblk, band->bandno,
+             (OPJ_UINT32)tccp->roishift, tccp->cblksty);
+    if (cached) {
+        /* Raw coefficients still pass through the normal dequantization. */
+        if (!cblk->decoded_data && !opj_t1_ensure_data(t1, (OPJ_UINT32)(cblk->x1 - cblk->x0),
+                (OPJ_UINT32)(cblk->y1 - cblk->y0))) {
+            opj_t1_status_fail(job->pret);
+            return;
+        }
+        t1->w = (OPJ_UINT32)(cblk->x1 - cblk->x0);
+        t1->h = (OPJ_UINT32)(cblk->y1 - cblk->y0);
+        opj_t1_unpack(cblk, cached, cblk->decoded_data ? cblk->decoded_data : t1->data);
     } else if ((tccp->cblksty & J2K_CCP_CBLKSTY_HT) != 0) {
         if (OPJ_FALSE == opj_t1_ht_decode_cblk(
                     t1,
@@ -1919,10 +2040,25 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
         }
     }
 
-    if (job->cache && !reused)
-        opj_t1_cache_transfer(job->cache, cblk, band->bandno,
-            (OPJ_UINT32)tccp->roishift, tccp->cblksty,
-            cblk->decoded_data ? cblk->decoded_data : t1->data, OPJ_TRUE);
+    if (!cached) {
+        cached = opj_t1_cache_store(job->cache, cblk, band->bandno,
+                                    (OPJ_UINT32)tccp->roishift, tccp->cblksty,
+                                    cblk->decoded_data ? cblk->decoded_data : t1->data);
+    }
+    if (block) {
+        if (!cached) {
+            void *data = opj_t1_strips_alloc(job->strips, ((OPJ_SIZE_T)t1->w * t1->h) <<
+                                             block->wide, &block->owner);
+            if (!data) {
+                opj_t1_status_fail(job->pret);
+                return;
+            }
+            opj_t1_pack(cblk, t1->data, data);
+            cached = data;
+        }
+        block->data = cached;
+        return;
+    }
 
     x = cblk->x0 - band->x0;
     y = cblk->y0 - band->y0;
@@ -1962,7 +2098,7 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
     }
 
     if (job->strips) {
-        opj_t1_strips_store(job->strips, resno, band, cblk, datap);
+        opj_dwt97_strips_store(&job->strips->dwt, resno, band, cblk, datap);
         return;
     }
 

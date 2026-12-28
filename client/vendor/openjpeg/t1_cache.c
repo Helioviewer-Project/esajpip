@@ -112,55 +112,91 @@ static OPJ_BOOL transfer_key(OPJ_BYTE *p, const OPJ_UINT32 *header, size_t heade
     return OPJ_TRUE;
 }
 
-OPJ_BOOL opj_t1_cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
-    OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style, OPJ_INT32 *pixels, OPJ_BOOL store) {
-    OPJ_UINT32 header[] = {(OPJ_UINT32)(b->x1-b->x0), (OPJ_UINT32)(b->y1-b->y0),
+static size_t block_samples(const opj_tcd_cblk_dec_t *b) {
+    return (size_t)(b->x1 - b->x0) * (size_t)(b->y1 - b->y0);
+}
+
+/* MQ coefficients carry a sign and one extra midpoint bit. */
+OPJ_BOOL opj_t1_is_wide(const opj_tcd_cblk_dec_t *b) { return b->numbps > 6; }
+
+void opj_t1_pack(const opj_tcd_cblk_dec_t *b, const OPJ_INT32 *pixels, void *packed) {
+    const size_t count = block_samples(b);
+    if (opj_t1_is_wide(b)) {
+        OPJ_INT16 *data = packed;
+        for (size_t i = 0; i < count; ++i) data[i] = (OPJ_INT16)pixels[i];
+    } else {
+        OPJ_INT8 *data = packed;
+        for (size_t i = 0; i < count; ++i) data[i] = (OPJ_INT8)pixels[i];
+    }
+}
+
+void opj_t1_unpack(const opj_tcd_cblk_dec_t *b, const void *packed, OPJ_INT32 *pixels) {
+    const size_t count = block_samples(b);
+    if (opj_t1_is_wide(b)) {
+        const OPJ_INT16 *data = packed;
+        for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
+    } else {
+        const OPJ_INT8 *data = packed;
+        for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
+    }
+}
+
+#define HEADER 9
+/* Fills in the start of the key. Returns the size of the key, and that of the
+ * coefficients, or 0 if the slot cannot hold them. */
+static size_t entry_size(const opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
+    OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style, OPJ_UINT32 header[HEADER],
+    size_t *bytes) {
+    const OPJ_UINT32 fields[HEADER] = {(OPJ_UINT32)(b->x1-b->x0), (OPJ_UINT32)(b->y1-b->y0),
         orient, roishift, style, b->numbps, b->Mb, b->real_num_segs, b->numchunks};
-    /* MQ coefficients carry a sign and one extra midpoint bit. */
     if (!slot || b->corrupted || !b->numchunks || roishift || b->numbps > 14 ||
-            header[0] > 1024 || header[1] > 1024) return OPJ_FALSE;
-    size_t count = (size_t)header[0] * header[1];
-    size_t bytes = count * (b->numbps <= 6 ? 1 : 2);
-    size_t size = sizeof(header);
-    if (!count || count > 4096 || b->real_num_segs > (LARGE_BYTES-size)/8) return OPJ_FALSE;
+            fields[0] > 1024 || fields[1] > 1024) return 0;
+    const size_t count = block_samples(b);
+    size_t size = sizeof(fields);
+    if (!count || count > 4096 || b->real_num_segs > (LARGE_BYTES-size)/8) return 0;
     size += (size_t)b->real_num_segs*8;
-    if (b->numchunks > (LARGE_BYTES-size)/4) return OPJ_FALSE;
+    if (b->numchunks > (LARGE_BYTES-size)/4) return 0;
     size += (size_t)b->numchunks*4;
     for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
-        if (b->chunks[i].len > LARGE_BYTES-size) return OPJ_FALSE;
+        if (b->chunks[i].len > LARGE_BYTES-size) return 0;
         size += b->chunks[i].len;
     }
-    if (bytes + size > slot->limit) return OPJ_FALSE;
-    if (!store) {
-        if (slot->key_size != size || slot->pixel_size != bytes ||
-                !transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_FALSE)) {
-            ++slot->misses;
-            return OPJ_FALSE;
-        }
-        if (b->numbps <= 6) {
-            const int8_t *data = (const int8_t *)slot->data;
-            for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
-        } else {
-            const int16_t *data = (const int16_t *)slot->data;
-            for (size_t i = 0; i < count; ++i) pixels[i] = data[i];
-        }
-        ++slot->hits;
-        return OPJ_TRUE;
+    *bytes = count * (opj_t1_is_wide(b) ? 2 : 1);
+    if (*bytes + size > slot->limit) return 0;
+    memcpy(header, fields, sizeof(fields));
+    return size;
+}
+
+const void *opj_t1_cache_find(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
+    OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style) {
+    OPJ_UINT32 header[HEADER];
+    size_t bytes, size = entry_size(slot, b, orient, roishift, style, header, &bytes);
+    if (!size) return NULL;
+    if (slot->key_size != size || slot->pixel_size != bytes ||
+            !transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_FALSE)) {
+        ++slot->misses;
+        return NULL;
     }
+    ++slot->hits;
+    return slot->data;
+}
+
+const void *opj_t1_cache_store(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
+    OPJ_UINT32 orient, OPJ_UINT32 roishift, OPJ_UINT32 style, const OPJ_INT32 *pixels) {
+    OPJ_UINT32 header[HEADER];
+    size_t bytes, size = entry_size(slot, b, orient, roishift, style, header, &bytes);
+    if (!size) return NULL;
     if (slot->capacity < size + bytes) {
-        OPJ_BYTE *data = opj_realloc(slot->data, size + bytes);
-        if (!data) return OPJ_FALSE;
-        slot->data = data;
+        /* The old contents need no copy. */
+        opj_free(slot->data);
+        slot->capacity = slot->key_size = slot->pixel_size = 0;
+        slot->data = opj_malloc(size + bytes);
+        if (!slot->data) return NULL;
         slot->capacity = (OPJ_UINT32)(size + bytes);
     }
     slot->key_size = (OPJ_UINT32)size;
     slot->pixel_size = (OPJ_UINT32)bytes;
-    if (b->numbps <= 6) {
-        int8_t *data = (int8_t *)slot->data;
-        for (size_t i = 0; i < count; ++i) data[i] = (int8_t)pixels[i];
-    } else {
-        int16_t *data = (int16_t *)slot->data;
-        for (size_t i = 0; i < count; ++i) data[i] = (int16_t)pixels[i];
-    }
-    return transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_TRUE);
+    opj_t1_pack(b, pixels, slot->data);
+    transfer_key(slot->data + bytes, header, sizeof(header), b, OPJ_TRUE);
+    return slot->data;
 }

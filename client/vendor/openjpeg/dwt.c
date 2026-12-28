@@ -4066,11 +4066,11 @@ static INLINE void opj_v8dwt_h_start(const OPJ_FLOAT32 *l, const OPJ_FLOAT32 *h,
     st[3] = x5;
 }
 
-/* The samples of a band: floats, or 16-bit coefficients to multiply by step.
- * Neither means zeros, which only a high band can be. */
+/* The samples of a band: floats, or 8-bit coefficients to multiply by step.
+ * Neither means zeros. */
 typedef struct {
     const OPJ_FLOAT32 *f;
-    const OPJ_INT16 *q;
+    const OPJ_INT8 *q;
     OPJ_FLOAT32 step;
 } opj_v8dwt_span_t;
 
@@ -4079,7 +4079,7 @@ static OPJ_ALWAYS_INLINE opj_simd_f32x4_t opj_v8dwt_span_load(
     const opj_v8dwt_span_t *s, OPJ_UINT32 i)
 {
     return s->f ? opj_simd_f32_load(s->f + i) :
-           s->q ? opj_simd_f32_mul(opj_simd_s16x4_to_f32x4(s->q + i),
+           s->q ? opj_simd_f32_mul(opj_simd_s8x4_to_f32x4(s->q + i),
                                    opj_simd_f32_splat(s->step)) :
            opj_simd_f32_splat(0.0f);
 }
@@ -4130,7 +4130,7 @@ static OPJ_ALWAYS_INLINE void opj_v8dwt_h_lift_spans(opj_v8dwt_span_t l,
     }
 #endif
     for (; i < n; ++i) {
-        OPJ_FLOAT32 x0 = (l.f ? l.f[i] : (OPJ_FLOAT32)l.q[i] * l.step) * opj_K;
+        OPJ_FLOAT32 x0 = (l.f ? l.f[i] : l.q ? (OPJ_FLOAT32)l.q[i] * l.step : 0.0f) * opj_K;
         OPJ_FLOAT32 x1 = (h.f ? h.f[i] : h.q ? (OPJ_FLOAT32)h.q[i] * h.step : 0.0f) *
                          opj_two_invK;
         x0 = x0 + ((st[3] + x1) * c1);
@@ -4568,24 +4568,36 @@ static INLINE void opj_v8dwt_pack_gray8_16(V97_T v0, V97_T v1, V97_T v2, V97_T v
 }
 #endif
 
-/* The penultimate level produces up to eight rows at a time. The
- * next horizontal pass consumes at most four, with no rereads. Align
- * its groups of four so none crosses the end of the sixteen-row ring. */
-typedef struct {
-    OPJ_FLOAT32 *scratch, *data;
-    OPJ_UINT32 width, height, first, next, ready, bias;
-    /* Where the final pass finds its high bands, if not in the tile, and
-     * room for four rows of them. */
-    const opj_dwt97_strips_t *strips;
-    OPJ_FLOAT32 *loaded;
-} opj_dwt97_rows_t;
+/* One level of the inverse transform, from top to bottom. The finest one writes
+ * bytes. The others leave up to eight rows at a time in a ring of sixteen, and
+ * the next finer one reads at most four at a time and none twice. */
+typedef struct opj_dwt97_pass {
+    struct opj_dwt97_pass *lower;   /* its low band, if that is not in a */
+    const opj_dwt97_bands_t *bands; /* the others, if they are not in a */
+    const OPJ_FLOAT32 *a;           /* bands in the tile, or a low band */
+    OPJ_UINT32 w;                   /* distance between rows of a */
+    OPJ_UINT32 width, height;       /* of the output */
+    OPJ_UINT32 first;               /* pair of rows to start with */
+    OPJ_UINT32 next;                /* pair to read next, or 0 before the start */
+    OPJ_UINT32 ready;               /* rows in the ring so far */
+    const opj_dwt_gray8_t *g;       /* the output, or else a ring */
+    OPJ_FLOAT32 *ring;
+    OPJ_SIZE_T stride;              /* of the rows in the following */
+    OPJ_FLOAT32 *state;             /* four rows */
+    /* Eight rows, and one of dequantized coefficients. The levels share them,
+     * as none keeps anything there while a lower one runs. */
+    OPJ_FLOAT32 *temp, *loaded;
+} opj_dwt97_pass_t;
+
+/* The passes of a strip, at the start of its scratch memory. */
+#define HVC_DWT97_PASSES_SIZE ((OPJ_DWT97_LEVELS * sizeof(opj_dwt97_pass_t) + 63U) & ~(OPJ_SIZE_T)63U)
 
 /* Rows of 4096 samples would otherwise compete for the same cache sets. */
 #define HVC_DWT97_ROW_STRIDE(rw) ((OPJ_SIZE_T)(((rw) + 15U) & ~15U) + 48U)
 
-static INLINE OPJ_FLOAT32 *opj_dwt97_row(opj_dwt97_rows_t *rows, OPJ_UINT32 y)
+static INLINE OPJ_FLOAT32 *opj_dwt97_row(const opj_dwt97_pass_t *pass, OPJ_UINT32 y)
 {
-    return rows->data + (OPJ_SIZE_T)((y + rows->bias) & 15U) * rows->width;
+    return pass->ring + (OPJ_SIZE_T)(y & 15U) * pass->stride;
 }
 
 /* Where an output row goes, or NULL for rows outside the window. */
@@ -4595,10 +4607,11 @@ static INLINE OPJ_BYTE *opj_dwt97_gray8_row(const opj_dwt_gray8_t *g, OPJ_UINT32
 }
 
 static INLINE void opj_dwt97_output_row(const OPJ_FLOAT32 *src, OPJ_UINT32 y,
-        const opj_dwt_gray8_t *g, opj_dwt97_rows_t *rows)
+        const opj_dwt97_pass_t *pass)
 {
+    const opj_dwt_gray8_t *const g = pass->g;
     if (!g) {
-        memcpy(opj_dwt97_row(rows, y), src, rows->width * sizeof(*src));
+        memcpy(opj_dwt97_row(pass, y), src, pass->width * sizeof(*src));
         return;
     }
     OPJ_BYTE *dst = opj_dwt97_gray8_row(g, y);
@@ -4626,29 +4639,22 @@ static INLINE void opj_dwt97_output_row(const OPJ_FLOAT32 *src, OPJ_UINT32 y,
  * decoded (l_buf, h_buf) pairs, emitting 2 * batch float or gray8 rows
  * starting at r_base. Processes 16 columns at a time across the batch so the
  * 4-row state s0..s3 is loaded and stored once per batch. */
-static INLINE void opj_dwt97_v_emit_batch(
-    OPJ_FLOAT32* OPJ_RESTRICT s0,
-    OPJ_FLOAT32* OPJ_RESTRICT s1,
-    OPJ_FLOAT32* OPJ_RESTRICT s2,
-    OPJ_FLOAT32* OPJ_RESTRICT s3,
-    const OPJ_FLOAT32* OPJ_RESTRICT l_buf,
-    const OPJ_FLOAT32* OPJ_RESTRICT h_buf,
-    OPJ_SIZE_T row_stride,
-    OPJ_UINT32 r_base,
-    OPJ_UINT32 batch,
-    const opj_dwt_gray8_t* g, opj_dwt97_rows_t *rows)
+static INLINE void opj_dwt97_v_emit_batch(const opj_dwt97_pass_t *pass,
+        const OPJ_FLOAT32* OPJ_RESTRICT l_buf, const OPJ_FLOAT32* OPJ_RESTRICT h_buf,
+        OPJ_UINT32 r_base, OPJ_UINT32 batch)
 {
-    OPJ_UINT32 x = 0;
-    OPJ_UINT32 rw = g ? (OPJ_UINT32)g->stride : rows->width;
+    const opj_dwt_gray8_t *const g = pass->g;
+    const OPJ_SIZE_T row_stride = pass->stride;
     /* Horizontal lifting needs the halo. Vertical columns are independent. */
-    if (g) {
-        s0 += g->x0;
-        s1 += g->x0;
-        s2 += g->x0;
-        s3 += g->x0;
-        l_buf += g->x0;
-        h_buf += g->x0;
-    }
+    const OPJ_UINT32 left = g ? g->x0 : 0U;
+    const OPJ_UINT32 rw = g ? (OPJ_UINT32)g->stride : pass->width;
+    OPJ_FLOAT32 *OPJ_RESTRICT const s0 = pass->state + left;
+    OPJ_FLOAT32 *OPJ_RESTRICT const s1 = s0 + row_stride;
+    OPJ_FLOAT32 *OPJ_RESTRICT const s2 = s1 + row_stride;
+    OPJ_FLOAT32 *OPJ_RESTRICT const s3 = s2 + row_stride;
+    OPJ_UINT32 x = 0;
+    l_buf += left;
+    h_buf += left;
 #ifdef OPJ_DWT_SIMD_I32
     const V97_T vkl = V97_SET1(opj_K);
     const V97_T vkh = V97_SET1(opj_two_invK);
@@ -4686,7 +4692,7 @@ static INLINE void opj_dwt97_v_emit_batch(
         }
         for (b = 0; b < 2U * batch; ++b) {
             if (!g) {
-                OPJ_FLOAT32 *dst = opj_dwt97_row(rows, r_base + b) + x;
+                OPJ_FLOAT32 *dst = opj_dwt97_row(pass, r_base + b) + x;
                 for (q = 0; q < 4U; ++q) {
                     V97_STORE(dst + 4U * q, out_v[b][q]);
                 }
@@ -4721,8 +4727,8 @@ static INLINE void opj_dwt97_v_emit_batch(
                     opj_v8dwt_pack_gray8_scalar(&t1, 1U, odd + x, g);
                 }
             } else {
-                opj_dwt97_row(rows, y)[x] = t0;
-                opj_dwt97_row(rows, y + 1U)[x] = t1;
+                opj_dwt97_row(pass, y)[x] = t0;
+                opj_dwt97_row(pass, y + 1U)[x] = t1;
             }
             t0 = t2;
             t1 = t3;
@@ -4736,77 +4742,65 @@ static INLINE void opj_dwt97_v_emit_batch(
     }
 }
 
-static INLINE void opj_dwt97_pad_rows(OPJ_FLOAT32 *dst, OPJ_SIZE_T dst_stride,
-                                      OPJ_UINT32 nrows, OPJ_UINT32 rw)
+static INLINE void opj_dwt97_pad_row(OPJ_FLOAT32 *dst, OPJ_UINT32 rw)
 {
 #ifdef OPJ_DWT_SIMD_F32
-    if (rw & 3U) {
-        const OPJ_UINT32 rw_pad4 = (rw + 3U) & ~3U;
-        OPJ_UINT32 r, k;
-        for (r = 0; r < nrows; ++r) {
-            for (k = rw; k < rw_pad4; ++k) {
-                dst[(OPJ_SIZE_T)r * dst_stride + k] = 0.0f;
-            }
-        }
+    for (; rw & 3U; ++rw) {
+        dst[rw] = 0.0f;
     }
 #else
     OPJ_ARG_NOT_USED(dst);
-    OPJ_ARG_NOT_USED(dst_stride);
-    OPJ_ARG_NOT_USED(nrows);
     OPJ_ARG_NOT_USED(rw);
 #endif
 }
 
-static void opj_v8dwt_decode_h_rows_padded(const OPJ_FLOAT32* src,
-        OPJ_FLOAT32* dst,
-        OPJ_FLOAT32* OPJ_RESTRICT tmp,
-        OPJ_SIZE_T src_stride,
-        OPJ_SIZE_T dst_stride,
-        OPJ_UINT32 nrows,
-        OPJ_UINT32 rw,
-        OPJ_UINT32 sn,
-        OPJ_UINT32 dn)
+static void opj_dwt97_decode_band(opj_dwt97_pass_t *pass, OPJ_UINT32 p1, OPJ_BOOL is_last);
+
+/* The block of a band sample, both counted from the start of the window. */
+static INLINE const opj_dwt97_block_t *opj_dwt97_block(const opj_dwt97_bands_t *s,
+        OPJ_UINT32 band, OPJ_UINT32 x, OPJ_UINT32 y)
 {
-    opj_v8dwt_decode_h_rows(src, dst, tmp, src_stride, dst_stride,
-                            nrows, rw, sn, dn);
-    opj_dwt97_pad_rows(dst, dst_stride, nrows, rw);
+    return s->blocks + ((band - 1U) * (OPJ_SIZE_T)s->blocks_h +
+                        (((s->above + y) >> s->block_h) - (s->above >> s->block_h))) *
+           s->blocks_w + (((s->left + x) >> s->block_w) - (s->left >> s->block_w));
 }
 
-static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
-        OPJ_UINT32 w, OPJ_UINT32 rw, OPJ_UINT32 rh, OPJ_UINT32 p0, OPJ_UINT32 p1,
-        OPJ_BOOL is_last, const opj_dwt_gray8_t *g, opj_dwt97_rows_t *rows);
-
-/* Dequantizes part of a finest band, counted from the start of the window.
- * Returns OPJ_FALSE if they are all zero. */
-static OPJ_BOOL opj_dwt97_load_rows(const opj_dwt97_strips_t *s, OPJ_UINT32 band,
-                                    OPJ_UINT32 x0, OPJ_UINT32 y, OPJ_UINT32 count,
-                                    OPJ_UINT32 width, OPJ_FLOAT32 *dst, OPJ_SIZE_T stride)
+/* Where a sample of the window is in its block. */
+static INLINE OPJ_SIZE_T opj_dwt97_block_offset(const opj_dwt97_bands_t *s,
+        const opj_dwt97_block_t *block, OPJ_UINT32 x, OPJ_UINT32 y)
 {
-    const opj_dwt97_plane_t *const plane = &s->planes[s->top];
-    const OPJ_UINT32 left = plane->x0 / 2U, above = plane->y0 / 2U;
+    return ((s->above + y) & ((1U << s->block_h) - 1U)) * (OPJ_SIZE_T)block->stride +
+           ((s->left + x) & ((1U << s->block_w) - 1U));
+}
+
+/* Dequantizes part of a row of a band. Returns OPJ_FALSE if it is all zero. */
+static OPJ_BOOL opj_dwt97_load_row(const opj_dwt97_bands_t *s, OPJ_UINT32 band,
+                                   OPJ_UINT32 x, OPJ_UINT32 y, OPJ_UINT32 width,
+                                   OPJ_FLOAT32 *OPJ_RESTRICT dst)
+{
+    const opj_dwt97_block_t *block = opj_dwt97_block(s, band, x, y);
     const OPJ_FLOAT32 step = s->step[band - 1U];
-    const OPJ_UINT32 block = 1U << s->block_w;
+    const OPJ_UINT32 size = 1U << s->block_w;
     OPJ_BOOL any = OPJ_FALSE;
-    OPJ_UINT32 j;
-    for (j = 0, y += above; j < count; ++j, ++y, dst += stride) {
-        const OPJ_BYTE *coded = s->coded + ((band - 1U) * (OPJ_SIZE_T)s->blocks_h +
-                                            (y >> s->block_h) - (above >> s->block_h)) *
-                                s->blocks_w + ((left + x0) >> s->block_w) - (left >> s->block_w);
-        const OPJ_INT16 *unit = s->units[y / OPJ_DWT97_UNIT_ROWS - above / OPJ_DWT97_UNIT_ROWS];
-        OPJ_UINT32 x, i, n;
-        for (x = 0; x < width; x += n, ++coded) {
-            n = opj_uint_min(block - ((left + x0 + x) & (block - 1U)), width - x);
-            if (*coded) {
-                const OPJ_INT16 *src = unit + ((band - 1U) * OPJ_DWT97_UNIT_ROWS +
-                                               y % OPJ_DWT97_UNIT_ROWS) *
-                                       (OPJ_SIZE_T)s->slot_stride + x0 + x;
-                OPJ_FLOAT32 *OPJ_RESTRICT out = dst + x;
-                for (i = 0; i < n; ++i) {
-                    out[i] = (OPJ_FLOAT32)src[i] * step;
-                }
-                any = OPJ_TRUE;
-            } else {
-                memset(dst + x, 0, n * sizeof(*dst));
+    OPJ_UINT32 i, n;
+    for (; width; x += n, width -= n, dst += n, ++block) {
+        n = opj_uint_min(size - ((s->left + x) & (size - 1U)), width);
+        if (!block->data) {
+            memset(dst, 0, n * sizeof(*dst));
+            continue;
+        }
+        any = OPJ_TRUE;
+        if (block->wide) {
+            const OPJ_INT16 *src = (const OPJ_INT16 *)block->data +
+                                   opj_dwt97_block_offset(s, block, x, y);
+            for (i = 0; i < n; ++i) {
+                dst[i] = (OPJ_FLOAT32)src[i] * step;
+            }
+        } else {
+            const OPJ_INT8 *src = (const OPJ_INT8 *)block->data +
+                                  opj_dwt97_block_offset(s, block, x, y);
+            for (i = 0; i < n; ++i) {
+                dst[i] = (OPJ_FLOAT32)src[i] * step;
             }
         }
     }
@@ -4814,67 +4808,57 @@ static OPJ_BOOL opj_dwt97_load_rows(const opj_dwt97_strips_t *s, OPJ_UINT32 band
 }
 
 /* The horizontal pass over rows of the vertical high bands. */
-static INLINE void opj_dwt97_read_high(const opj_dwt97_rows_t *rows,
-        const OPJ_FLOAT32 *a, OPJ_UINT32 y, OPJ_FLOAT32 *dst, OPJ_FLOAT32 *tmp,
-        OPJ_UINT32 w, OPJ_SIZE_T stride, OPJ_UINT32 count,
-        OPJ_UINT32 rh, OPJ_UINT32 rw, OPJ_UINT32 sn, OPJ_UINT32 dn)
+static void opj_dwt97_read_high(const opj_dwt97_pass_t *pass, OPJ_UINT32 y,
+                                OPJ_UINT32 count, OPJ_FLOAT32 *dst)
 {
-    if (rows && rows->strips) {
-        const OPJ_BOOL lh = opj_dwt97_load_rows(rows->strips, 2, 0, y, count, sn,
-                                                rows->loaded, stride);
-        const OPJ_BOOL hh = opj_dwt97_load_rows(rows->strips, 3, 0, y, count, dn,
-                                                rows->loaded + sn, stride);
-        if (!lh && !hh) {
-            OPJ_UINT32 j;
-            for (j = 0; j < count; ++j) {
-                memset(dst + j * stride, 0, ((rw + 3U) & ~3U) * sizeof(*dst));
+    const OPJ_UINT32 rw = pass->width, sn = (rw + 1U) / 2U, dn = rw / 2U;
+    for (; count; --count, ++y, dst += pass->stride) {
+        const OPJ_FLOAT32 *src = pass->loaded;
+        if (!pass->bands) {
+            src = pass->a + (OPJ_SIZE_T)((pass->height + 1U) / 2U + y) * pass->w;
+        } else {
+            const OPJ_BOOL lh = opj_dwt97_load_row(pass->bands, 2, 0, y, sn, pass->loaded);
+            const OPJ_BOOL hh = opj_dwt97_load_row(pass->bands, 3, 0, y, dn, pass->loaded + sn);
+            if (!lh && !hh) {
+                memset(dst, 0, ((rw + 3U) & ~3U) * sizeof(*dst));
+                continue;
             }
-            return;
         }
-        opj_v8dwt_decode_h_rows_padded(rows->loaded, dst, tmp, stride, stride,
-                                       count, rw, sn, dn);
-        return;
+        opj_v8dwt_decode_split(src + sn, 0, src, dst, NULL, 0, 0, 1U, rw, sn, dn);
+        opj_dwt97_pad_row(dst, rw);
     }
-    opj_v8dwt_decode_h_rows_padded(a + (OPJ_SIZE_T)((rh + 1U) / 2U + y) * w, dst, tmp,
-                                   w, stride, count, rw, sn, dn);
 }
 
-/* Advances the coarser lifting pipeline just far enough to have rows y to
- * y + count. Only the grayscale pass has a producer, so depth is two. */
-static INLINE void opj_dwt97_produce_low(opj_dwt97_rows_t *rows, const OPJ_FLOAT32 *a,
-        OPJ_UINT32 y, OPJ_UINT32 count, OPJ_UINT32 w, OPJ_UINT32 sn)
+/* Runs a lower level just far enough to have rows y to y + count. */
+static void opj_dwt97_produce(opj_dwt97_pass_t *pass, OPJ_UINT32 y, OPJ_UINT32 count)
 {
-    if (rows->ready < y + count) {
-        OPJ_UINT32 h = rows->height;
-        OPJ_UINT32 end = opj_uint_min((y + count + 7U) / 8U * 4U, h / 2U);
-        OPJ_BOOL last = end + 2U > h / 2U;
-        opj_dwt97_decode_band(a, rows->scratch, w, sn, h,
-                              rows->first, end, last, NULL, rows);
+    if (pass->ready < y + count) {
+        const OPJ_UINT32 pairs = pass->height / 2U;
+        const OPJ_UINT32 end = opj_uint_min((y + count + 7U) / 8U * 4U, pairs);
+        opj_dwt97_decode_band(pass, end, end + 2U > pairs);
     }
-    assert(rows->ready >= y + count && rows->ready - y <= 16U);
-    assert(((y + rows->bias) & 15U) + count <= 16U);
+    assert(pass->ready >= y + count && pass->ready - y <= 16U);
 }
 
-static INLINE void opj_dwt97_read_low(opj_dwt97_rows_t *rows,
-        const OPJ_FLOAT32 *a, OPJ_UINT32 y,
-        OPJ_FLOAT32 *dst, OPJ_FLOAT32 *tmp, OPJ_UINT32 w, OPJ_SIZE_T stride,
-        OPJ_UINT32 count, OPJ_UINT32 rw, OPJ_UINT32 sn, OPJ_UINT32 dn)
+static void opj_dwt97_read_low(const opj_dwt97_pass_t *pass, OPJ_UINT32 y,
+                               OPJ_UINT32 count, OPJ_FLOAT32 *dst)
 {
-    const OPJ_FLOAT32 *src = a + (OPJ_SIZE_T)y * w;
-    if (!rows) {
-        opj_v8dwt_decode_h_rows_padded(src, dst, tmp, w, stride, count, rw, sn, dn);
-        return;
+    const OPJ_UINT32 rw = pass->width, sn = (rw + 1U) / 2U, dn = rw / 2U;
+    if (pass->lower) {
+        opj_dwt97_produce(pass->lower, y, count);
     }
-    opj_dwt97_produce_low(rows, a, y, count, w, sn);
-    if (rows->strips) {
-        opj_dwt97_load_rows(rows->strips, 1, 0, y, count, dn, rows->loaded, stride);
-        opj_v8dwt_decode_split(rows->loaded, stride, opj_dwt97_row(rows, y), dst, tmp,
-                               sn, stride, count, rw, sn, dn);
-    } else {
-        opj_v8dwt_decode_split(src + sn, w, opj_dwt97_row(rows, y), dst, tmp,
-                               sn, stride, count, rw, sn, dn);
+    for (; count; --count, ++y, dst += pass->stride) {
+        const OPJ_FLOAT32 *const src = pass->lower ? opj_dwt97_row(pass->lower, y) :
+                                       pass->a + (OPJ_SIZE_T)y * pass->w;
+        const OPJ_FLOAT32 *high = pass->loaded;
+        if (pass->bands) {
+            opj_dwt97_load_row(pass->bands, 1, 0, y, dn, pass->loaded);
+        } else {
+            high = pass->a + (OPJ_SIZE_T)y * pass->w + sn;
+        }
+        opj_v8dwt_decode_split(high, 0, src, dst, NULL, 0, 0, 1U, rw, sn, dn);
+        opj_dwt97_pad_row(dst, rw);
     }
-    opj_dwt97_pad_rows(dst, stride, count, rw);
 }
 
 #ifdef OPJ_SIMD_128
@@ -4887,90 +4871,85 @@ static INLINE void opj_dwt97_read_low(opj_dwt97_rows_t *rows,
 #define HVC_DWT97_CARRY 12U
 #define HVC_DWT97_CHUNK (HVC_DWT97_CARRY + 2U * HVC_DWT97_PAIRS + 4U)
 
-/* Points out to a row's coefficients, or to none if they are zeros. Returns
- * OPJ_FALSE if only some of the code-blocks in these columns are coded. */
-static OPJ_BOOL opj_dwt97_span(const opj_dwt97_strips_t *s, OPJ_UINT32 band,
-                               OPJ_UINT32 x, OPJ_UINT32 y, OPJ_UINT32 count,
-                               opj_v8dwt_span_t *out)
-{
-    const opj_dwt97_plane_t *const plane = &s->planes[s->top];
-    const OPJ_UINT32 left = plane->x0 / 2U, above = plane->y0 / 2U;
-    const OPJ_UINT32 first = ((left + x) >> s->block_w) - (left >> s->block_w);
-    const OPJ_UINT32 end = ((left + x + count - 1U) >> s->block_w) -
-                           (left >> s->block_w) + 1U;
-    const OPJ_BYTE *coded;
-    OPJ_UINT32 i;
-    y += above;
-    coded = s->coded + ((band - 1U) * (OPJ_SIZE_T)s->blocks_h +
-                        (y >> s->block_h) - (above >> s->block_h)) * s->blocks_w;
-    for (i = first + 1U; i < end; ++i) {
-        if (!coded[i] != !coded[first]) {
-            return OPJ_FALSE;
-        }
-    }
-    out->f = NULL;
-    out->q = NULL;
-    out->step = s->step[band - 1U];
-    if (coded[first]) {
-        out->q = s->units[y / OPJ_DWT97_UNIT_ROWS - above / OPJ_DWT97_UNIT_ROWS] +
-                 ((band - 1U) * OPJ_DWT97_UNIT_ROWS + y % OPJ_DWT97_UNIT_ROWS) *
-                 (OPJ_SIZE_T)s->slot_stride + x;
-    }
-    return OPJ_TRUE;
-}
-
 /* Feeds n pairs from column k to the horizontal pass over row y of the vertical
  * low bands, or of the high ones if low is NULL. Returns OPJ_FALSE if the
  * samples are all zero. They may not have been written. */
-static OPJ_BOOL opj_dwt97_h_chunk(const opj_dwt97_strips_t *s, const OPJ_FLOAT32 *low,
+static OPJ_BOOL opj_dwt97_h_chunk(const opj_dwt97_bands_t *s, const OPJ_FLOAT32 *low,
                                   OPJ_UINT32 k, OPJ_UINT32 y, OPJ_UINT32 n,
                                   OPJ_FLOAT32 *dst, OPJ_FLOAT32 st[4])
 {
     OPJ_FLOAT32 l_buf[HVC_DWT97_PAIRS], h_buf[HVC_DWT97_PAIRS];
-    const OPJ_UINT32 high_band = low ? 1U : 3U;
-    opj_v8dwt_span_t l = { NULL, NULL, 0.0f }, h;
+    const OPJ_UINT32 size = 1U << s->block_w, high_band = low ? 1U : 3U;
+    const OPJ_BOOL first = k == 0U;
+    const opj_dwt97_block_t *l, *h;
+    OPJ_UINT32 count;
 
-    if (!k) {
+    if (first) {
         if (!low) {
-            opj_dwt97_load_rows(s, 2, 0, y, 1U, 3U, l_buf, 0);
+            opj_dwt97_load_row(s, 2, 0, y, 3U, l_buf);
         }
-        opj_dwt97_load_rows(s, high_band, 0, y, 1U, 3U, h_buf, 0);
+        opj_dwt97_load_row(s, high_band, 0, y, 3U, h_buf);
         opj_v8dwt_h_start(low ? low : l_buf, h_buf, dst, st);
         k = 3U;
         n -= 3U;
         dst += 2;
     }
-    if (opj_dwt97_span(s, high_band, k, y, n, &h) &&
-            (low || opj_dwt97_span(s, 2, k, y, n, &l))) {
-        /* Constant NULLs select the formats at compile time. */
-        const opj_v8dwt_span_t lf = { low ? low + k : NULL, NULL, 0.0f };
-        const opj_v8dwt_span_t lq = { NULL, l.q, l.step };
-        const opj_v8dwt_span_t hq = { NULL, h.q, h.step }, none = { NULL, NULL, 0.0f };
-        if (low && h.q) {
-            opj_v8dwt_h_lift_spans(lf, hq, n, dst, st);
-            return OPJ_TRUE;
+    h = opj_dwt97_block(s, high_band, k, y);
+    l = low ? h : opj_dwt97_block(s, 2, k, y);
+    if (!low && !first && st[0] == 0.0f && st[1] == 0.0f && st[2] == 0.0f &&
+            st[3] == 0.0f) {
+        const OPJ_UINT32 blocks = ((s->left + k + n - 1U) >> s->block_w) -
+                                  ((s->left + k) >> s->block_w) + 1U;
+        OPJ_UINT32 i = 0;
+        while (i < blocks && !l[i].data && !h[i].data) {
+            ++i;
         }
-        if (low) {
-            opj_v8dwt_h_lift_spans(lf, none, n, dst, st);
-            return OPJ_TRUE;
-        }
-        if (l.q && h.q) {
-            opj_v8dwt_h_lift_spans(lq, hq, n, dst, st);
-            return OPJ_TRUE;
-        }
-        if (l.q) {
-            opj_v8dwt_h_lift_spans(lq, none, n, dst, st);
-            return OPJ_TRUE;
-        }
-        if (!h.q && st[0] == 0.0f && st[1] == 0.0f && st[2] == 0.0f && st[3] == 0.0f) {
+        if (i == blocks) {
             return OPJ_FALSE;
         }
     }
-    if (!low) {
-        opj_dwt97_load_rows(s, 2, k, y, 1U, n, l_buf, 0);
+    for (; n; n -= count, k += count, dst += 2U * count, ++l, ++h) {
+        const opj_v8dwt_span_t none = { NULL, NULL, 0.0f };
+        const opj_v8dwt_span_t lf = { low ? low + k : NULL, NULL, 0.0f };
+        opj_v8dwt_span_t hq = none;
+        count = opj_uint_min(size - ((s->left + k) & (size - 1U)), n);
+        if (!h->wide && h->data) {
+            hq.q = (const OPJ_INT8 *)h->data + opj_dwt97_block_offset(s, h, k, y);
+            hq.step = s->step[high_band - 1U];
+        }
+        /* Constant NULLs select the formats at compile time. */
+        if (low) {
+            if (hq.q) {
+                opj_v8dwt_h_lift_spans(lf, hq, count, dst, st);
+                continue;
+            }
+            if (!h->data) {
+                opj_v8dwt_h_lift_spans(lf, none, count, dst, st);
+                continue;
+            }
+        } else if (!l->wide && !h->wide) {
+            opj_v8dwt_span_t lq = none;
+            if (l->data) {
+                lq.q = (const OPJ_INT8 *)l->data + opj_dwt97_block_offset(s, l, k, y);
+                lq.step = s->step[1];
+                if (hq.q) {
+                    opj_v8dwt_h_lift_spans(lq, hq, count, dst, st);
+                } else {
+                    opj_v8dwt_h_lift_spans(lq, none, count, dst, st);
+                }
+                continue;
+            }
+            if (hq.q) {
+                opj_v8dwt_h_lift_spans(none, hq, count, dst, st);
+                continue;
+            }
+        }
+        if (!low) {
+            opj_dwt97_load_row(s, 2, k, y, count, l_buf);
+        }
+        opj_dwt97_load_row(s, high_band, k, y, count, h_buf);
+        opj_v8dwt_h_lift(low ? low + k : l_buf, h_buf, count, dst, st);
     }
-    opj_dwt97_load_rows(s, high_band, k, y, 1U, n, h_buf, 0);
-    opj_v8dwt_h_lift(low ? low + k : l_buf, h_buf, n, dst, st);
     return OPJ_TRUE;
 }
 
@@ -5039,10 +5018,14 @@ static OPJ_ALWAYS_INLINE void opj_dwt97_v_chunk(OPJ_FLOAT32 *const s[4], OPJ_UIN
 }
 
 /* Pairs m to m + 3 of rows of a multiple of 16 samples, more than 128. */
-static OPJ_NOINLINE void opj_dwt97_decode_batch(opj_dwt97_rows_t *lower,
-        const OPJ_FLOAT32 *a, OPJ_UINT32 w, OPJ_FLOAT32 *const s[4], OPJ_UINT32 m,
-        OPJ_UINT32 rw, const opj_dwt_gray8_t *g)
+static OPJ_NOINLINE void opj_dwt97_decode_batch(const opj_dwt97_pass_t *pass,
+        OPJ_UINT32 m)
 {
+    const opj_dwt_gray8_t *const g = pass->g;
+    const OPJ_UINT32 rw = pass->width;
+    OPJ_FLOAT32 *const s[4] = { pass->state, pass->state + pass->stride,
+                                pass->state + 2U * pass->stride,
+                                pass->state + 3U * pass->stride };
     OPJ_FLOAT32 l[4][HVC_DWT97_CHUNK], h[4][HVC_DWT97_CHUNK];
     OPJ_FLOAT32 l_state[4][4], h_state[4][4];
     const OPJ_FLOAT32 *low[4];
@@ -5050,9 +5033,9 @@ static OPJ_NOINLINE void opj_dwt97_decode_batch(opj_dwt97_rows_t *lower,
     OPJ_UINT32 b, k, n, x = 0, carry = 0;
     OPJ_BOOL carry_any = OPJ_FALSE;
 
-    opj_dwt97_produce_low(lower, a, m, 4U, w, rw / 2U);
+    opj_dwt97_produce(pass->lower, m, 4U);
     for (b = 0; b < 4U; ++b) {
-        low[b] = opj_dwt97_row(lower, m + b);
+        low[b] = opj_dwt97_row(pass->lower, m + b);
         rows[2U * b] = opj_dwt97_gray8_row(g, 2U * (m + b) - 4U);
         rows[2U * b + 1U] = opj_dwt97_gray8_row(g, 2U * (m + b) - 3U);
     }
@@ -5065,8 +5048,8 @@ static OPJ_NOINLINE void opj_dwt97_decode_batch(opj_dwt97_rows_t *lower,
         end = last ? rw - x : 2U * (k + n) - 4U - x;
         width = end & ~15U;
         for (b = 0; b < 4U; ++b) {
-            opj_dwt97_h_chunk(lower->strips, low[b], k, m + b, n, l[b] + carry, l_state[b]);
-            coded[b] = opj_dwt97_h_chunk(lower->strips, NULL, k, m + b, n, h[b] + carry,
+            opj_dwt97_h_chunk(pass->bands, low[b], k, m + b, n, l[b] + carry, l_state[b]);
+            coded[b] = opj_dwt97_h_chunk(pass->bands, NULL, k, m + b, n, h[b] + carry,
                                          h_state[b]);
             any |= coded[b];
             if (last) {
@@ -5102,23 +5085,19 @@ static OPJ_NOINLINE void opj_dwt97_decode_batch(opj_dwt97_rows_t *lower,
 }
 #endif
 
-/* With a gray8 destination this is the final pass. Otherwise it resumes
- * the penultimate pass, emitting floats into the requesting band's ring.
- * Both use even phase and reconstruct from the original, read-only bands. */
-static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
-        OPJ_UINT32 w, OPJ_UINT32 rw, OPJ_UINT32 rh, OPJ_UINT32 p0, OPJ_UINT32 p1,
-        OPJ_BOOL is_last, const opj_dwt_gray8_t *g, opj_dwt97_rows_t *rows)
+/* Transforms the pairs of rows from where the pass is up to p1. */
+static void opj_dwt97_decode_band(opj_dwt97_pass_t *pass, OPJ_UINT32 p1, OPJ_BOOL is_last)
 {
-    const OPJ_UINT32 h_sn = (rw + 1U) / 2U, h_dn = rw / 2U;
+    const opj_dwt_gray8_t *const g = pass->g;
+    const OPJ_UINT32 rw = pass->width, rh = pass->height, p0 = pass->first;
     const OPJ_UINT32 v_sn = (rh + 1U) / 2U, v_dn = rh / 2U;
-    const OPJ_SIZE_T row_stride = HVC_DWT97_ROW_STRIDE(rw);
-    OPJ_FLOAT32* s0 = scratch;
-    OPJ_FLOAT32* s1 = scratch + row_stride;
-    OPJ_FLOAT32* s2 = scratch + 2U * row_stride;
-    OPJ_FLOAT32* s3 = scratch + 3U * row_stride;
-    OPJ_FLOAT32* l_buf = scratch + 4U * row_stride;
-    OPJ_FLOAT32* h_buf = scratch + 8U * row_stride;
-    OPJ_FLOAT32* h_tmp = scratch + 12U * row_stride;
+    const OPJ_SIZE_T row_stride = pass->stride;
+    OPJ_FLOAT32* s0 = pass->state;
+    OPJ_FLOAT32* s1 = s0 + row_stride;
+    OPJ_FLOAT32* s2 = s1 + row_stride;
+    OPJ_FLOAT32* s3 = s2 + row_stride;
+    OPJ_FLOAT32* l_buf = pass->temp;
+    OPJ_FLOAT32* h_buf = l_buf + 4U * row_stride;
     const V97_T vkl = V97_SET1(opj_K);
     const V97_T vkh = V97_SET1(opj_two_invK);
     const V97_T vc1 = V97_SET1(-opj_dwt_delta);
@@ -5132,14 +5111,11 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
     assert(p0 == 0U || (p0 >= 2U && p0 <= v_dn - 2U));
     assert(is_last || (p1 > p0 && p1 <= v_dn - 2U));
 
-    opj_dwt97_rows_t *lower = g ? rows : NULL;
-    if (!g && rows->next) {
-        m = rows->next;
+    if (pass->next) {
+        m = pass->next;
     } else if (p0 == 0U) {
-        opj_dwt97_read_low(lower, a, 0, l_buf, h_tmp, w, row_stride,
-                           3U, rw, h_sn, h_dn);
-        opj_dwt97_read_high(lower, a, 0, h_buf, h_tmp, w, row_stride,
-                            3U, rh, rw, h_sn, h_dn);
+        opj_dwt97_read_low(pass, 0, 3U, l_buf);
+        opj_dwt97_read_high(pass, 0, 3U, h_buf);
         for (x = 0; x < rw; x += V97_STEP) {
             V97_T x0 = V97_MUL(V97_LOAD(l_buf + x), vkl);
             V97_T x1 = V97_MUL(V97_LOAD(h_buf + x), vkh);
@@ -5164,16 +5140,14 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
             V97_STORE(s2 + x, x4);
             V97_STORE(s3 + x, x5);
         }
-        opj_dwt97_output_row(l_buf, 0, g, rows);
-        opj_dwt97_output_row(l_buf + row_stride, 1, g, rows);
+        opj_dwt97_output_row(l_buf, 0, pass);
+        opj_dwt97_output_row(l_buf + row_stride, 1, pass);
         m = 3U;
     } else {
         /* Warm up exact steady-state (S2[p0], D1[p0], S1[p0+1], H0[p0+1]) from
          * L[p0-1..p0+1] and H[p0-2..p0+1]. */
-        opj_dwt97_read_low(lower, a, p0 - 1U, l_buf, h_tmp, w, row_stride,
-                           3U, rw, h_sn, h_dn);
-        opj_dwt97_read_high(lower, a, p0 - 2U, h_buf, h_tmp, w, row_stride,
-                            4U, rh, rw, h_sn, h_dn);
+        opj_dwt97_read_low(pass, p0 - 1U, 3U, l_buf);
+        opj_dwt97_read_high(pass, p0 - 2U, 4U, h_buf);
         for (x = 0; x < rw; x += V97_STEP) {
             V97_T t3 = V97_MUL(V97_LOAD(h_buf + x), vkh);
             V97_T x0, x1, t0, t1, t2;
@@ -5205,36 +5179,27 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
     }
 
 #ifdef OPJ_SIMD_128
-    if (lower && lower->strips && g->x0 == 0U && g->stride == rw && g->shr == 0 &&
+    if (g && pass->lower && pass->bands && g->x0 == 0U && g->stride == rw && g->shr == 0 &&
             g->add == 128 && rw > 2U * HVC_DWT97_PAIRS && rw % 16U == 0U) {
-        OPJ_FLOAT32 *const s[4] = { s0, s1, s2, s3 };
         for (; m + 4U <= m_end; m += 4U) {
-            opj_dwt97_decode_batch(lower, a, w, s, m, rw, g);
+            opj_dwt97_decode_batch(pass, m);
         }
     }
 #endif
     for (; m + 4U <= m_end; m += 4U) {
-        opj_dwt97_read_low(lower, a, m, l_buf, h_tmp, w, row_stride,
-                           4U, rw, h_sn, h_dn);
-        opj_dwt97_read_high(lower, a, m, h_buf, h_tmp, w, row_stride,
-                            4U, rh, rw, h_sn, h_dn);
-        opj_dwt97_v_emit_batch(s0, s1, s2, s3, l_buf, h_buf, row_stride,
-                                     2U * m - 4U, 4U, g, rows);
+        opj_dwt97_read_low(pass, m, 4U, l_buf);
+        opj_dwt97_read_high(pass, m, 4U, h_buf);
+        opj_dwt97_v_emit_batch(pass, l_buf, h_buf, 2U * m - 4U, 4U);
     }
     if (m < m_end) {
         OPJ_UINT32 rem = m_end - m;
-        opj_dwt97_read_low(lower, a, m, l_buf, h_tmp, w, row_stride,
-                           rem, rw, h_sn, h_dn);
-        opj_dwt97_read_high(lower, a, m, h_buf, h_tmp, w, row_stride,
-                            rem, rh, rw, h_sn, h_dn);
-        opj_dwt97_v_emit_batch(s0, s1, s2, s3, l_buf, h_buf, row_stride,
-                                     2U * m - 4U, rem, g, rows);
+        opj_dwt97_read_low(pass, m, rem, l_buf);
+        opj_dwt97_read_high(pass, m, rem, h_buf);
+        opj_dwt97_v_emit_batch(pass, l_buf, h_buf, 2U * m - 4U, rem);
     }
 
-    if (!g) {
-        rows->next = m_end;
-        rows->ready = is_last ? rh : 2U * m_end - 4U;
-    }
+    pass->next = m_end;
+    pass->ready = is_last ? rh : 2U * m_end - 4U;
     if (!is_last) {
         return;
     }
@@ -5242,8 +5207,7 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
     if (rh & 1U) {
         const V97_T vc1_2 = V97_ADD(vc1, vc1);
         const V97_T vc3_2 = V97_ADD(vc3, vc3);
-        opj_dwt97_read_low(lower, a, v_sn - 1U, l_buf, h_tmp, w, row_stride,
-                           1U, rw, h_sn, h_dn);
+        opj_dwt97_read_low(pass, v_sn - 1U, 1U, l_buf);
         for (x = 0; x < rw; x += V97_STEP) {
             V97_T t0 = V97_LOAD(s0 + x);
             V97_T t1 = V97_LOAD(s1 + x);
@@ -5264,11 +5228,11 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
             V97_STORE(s3 + x, t3);
             V97_STORE(l_buf + x, x0);
         }
-        opj_dwt97_output_row(s0, rh - 5U, g, rows);
-        opj_dwt97_output_row(s1, rh - 4U, g, rows);
-        opj_dwt97_output_row(s2, rh - 3U, g, rows);
-        opj_dwt97_output_row(s3, rh - 2U, g, rows);
-        opj_dwt97_output_row(l_buf, rh - 1U, g, rows);
+        opj_dwt97_output_row(s0, rh - 5U, pass);
+        opj_dwt97_output_row(s1, rh - 4U, pass);
+        opj_dwt97_output_row(s2, rh - 3U, pass);
+        opj_dwt97_output_row(s3, rh - 2U, pass);
+        opj_dwt97_output_row(l_buf, rh - 1U, pass);
     } else {
         const V97_T vc2_2 = V97_ADD(vc2, vc2);
         const V97_T vc4_2 = V97_ADD(vc4, vc4);
@@ -5288,34 +5252,92 @@ static void opj_dwt97_decode_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
             V97_STORE(s2 + x, t2);
             V97_STORE(s3 + x, t3);
         }
-        opj_dwt97_output_row(s0, rh - 4U, g, rows);
-        opj_dwt97_output_row(s1, rh - 3U, g, rows);
-        opj_dwt97_output_row(s2, rh - 2U, g, rows);
-        opj_dwt97_output_row(s3, rh - 1U, g, rows);
+        opj_dwt97_output_row(s0, rh - 4U, pass);
+        opj_dwt97_output_row(s1, rh - 3U, pass);
+        opj_dwt97_output_row(s2, rh - 2U, pass);
+        opj_dwt97_output_row(s3, rh - 1U, pass);
+    }
+}
+
+/* Floats that the passes need for an output of rw samples per row, or 0 on overflow. */
+static OPJ_SIZE_T opj_dwt97_passes_samples(OPJ_UINT32 depth, OPJ_UINT32 rw)
+{
+    const OPJ_SIZE_T limit = (SIZE_MAX - HVC_DWT97_PASSES_SIZE) / sizeof(OPJ_FLOAT32);
+    OPJ_SIZE_T stride, samples;
+    if (rw > SIZE_MAX - 64U) {
+        return 0U;
+    }
+    stride = HVC_DWT97_ROW_STRIDE((OPJ_SIZE_T)rw);
+    if (stride > limit / 13U) {
+        return 0U;
+    }
+    samples = 13U * stride;
+    while (--depth) {
+        rw = rw / 2U + (rw & 1U);
+        stride = HVC_DWT97_ROW_STRIDE((OPJ_SIZE_T)rw);
+        if (stride > (limit - samples) / 20U) {
+            return 0U;
+        }
+        samples += 20U * stride;
+    }
+    return samples;
+}
+
+/* Prepares the passes over the finest levels, that one first. The bands are all
+ * in a, or its low band is that of the coarsest pass and bands has the others. */
+static void opj_dwt97_passes_init(opj_dwt97_pass_t *passes, OPJ_UINT32 depth,
+                                  const OPJ_FLOAT32 *a, OPJ_UINT32 w, OPJ_UINT32 rw, OPJ_UINT32 rh,
+                                  const opj_dwt97_bands_t *bands, const opj_dwt_gray8_t *g,
+                                  OPJ_FLOAT32 *scratch)
+{
+    OPJ_UINT32 i;
+    memset(passes, 0, depth * sizeof(*passes));
+    for (i = 0; i < depth; ++i) {
+        opj_dwt97_pass_t *const pass = &passes[i];
+        pass->lower = i + 1U < depth ? pass + 1 : NULL;
+        pass->bands = bands ? &bands[i] : NULL;
+        pass->a = a;
+        pass->w = w;
+        pass->width = rw;
+        pass->height = rh;
+        pass->stride = HVC_DWT97_ROW_STRIDE(rw);
+        pass->state = scratch;
+        scratch += 4U * pass->stride;
+        if (i == 0U) {
+            pass->g = g;
+            pass->temp = scratch;
+            pass->loaded = scratch + 8U * pass->stride;
+            scratch += 9U * pass->stride;
+        } else {
+            pass->temp = passes->temp;
+            pass->loaded = passes->loaded;
+            pass->ring = scratch;
+            scratch += 16U * pass->stride;
+        }
+        rw = (rw + 1U) / 2U;
+        rh = (rh + 1U) / 2U;
+    }
+}
+
+/* Starts at a pair of rows, 0 or at least 2, and at least 2 from the end. Then a
+ * pass needs low rows from the preceding one. */
+static void opj_dwt97_passes_start(opj_dwt97_pass_t *pass, OPJ_UINT32 first)
+{
+    for (; pass; pass = pass->lower) {
+        pass->first = opj_uint_min(first, pass->height / 2U - 2U);
+        pass->next = pass->ready = 0U;
+        first = first >= 5U ? (first - 1U) / 2U : 0U;
     }
 }
 
 static void opj_dwt97_decode_2d_gray8_band(const OPJ_FLOAT32 *a, OPJ_FLOAT32 *scratch,
         OPJ_UINT32 w, OPJ_UINT32 rw, OPJ_UINT32 rh, OPJ_UINT32 p0, OPJ_UINT32 p1,
-        OPJ_BOOL is_last, const opj_dwt_gray8_t *g, OPJ_BOOL two_levels,
-        const opj_dwt97_strips_t *strips)
+        OPJ_BOOL is_last, const opj_dwt_gray8_t *g, OPJ_BOOL two_levels)
 {
-    opj_dwt97_rows_t rows = {0};
-    if (two_levels) {
-        rows.width = (rw + 1U) / 2U;
-        rows.height = (rh + 1U) / 2U;
-        rows.scratch = scratch + 16U * HVC_DWT97_ROW_STRIDE(rw);
-        rows.data = rows.scratch + 16U * HVC_DWT97_ROW_STRIDE(rows.width);
-        rows.strips = strips;
-        rows.loaded = rows.data + 16U * HVC_DWT97_ROW_STRIDE(rows.width);
-        /* Interior bands need low rows starting at p0-1. The producer
-         * starts on a pair boundary and needs two preceding high rows.
-         * The first group of four follows the three warm-up rows. */
-        rows.first = p0 >= 5U ? (p0 - 1U) / 2U : 0U;
-        rows.bias = p0 ? 2U - p0 : 1U;
-    }
-    opj_dwt97_decode_band(a, scratch, w, rw, rh, p0, p1, is_last, g,
-                          two_levels ? &rows : NULL);
+    opj_dwt97_pass_t passes[2];
+    opj_dwt97_passes_init(passes, two_levels ? 2U : 1U, a, w, rw, rh, NULL, g, scratch);
+    opj_dwt97_passes_start(passes, p0);
+    opj_dwt97_decode_band(passes, p1, is_last);
 }
 
 typedef struct {
@@ -5338,7 +5360,7 @@ static void opj_dwt97_decode_2d_gray8_func(void* user_data, opj_tls_t* tls)
     (void)tls;
 
     opj_dwt97_decode_2d_gray8_band(job->a, job->scratch, job->w, job->rw, job->rh,
-                                   job->p0, job->p1, job->is_last, &job->gray8, job->two_levels, NULL);
+                                   job->p0, job->p1, job->is_last, &job->gray8, job->two_levels);
     opj_free(job);
 }
 #endif
@@ -5593,7 +5615,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
             if (num_jobs <= 1U) {
                 opj_dwt97_decode_2d_gray8_band(aj, (OPJ_FLOAT32*)h.wavelet,
                                                w, rw, rh, 0U, dn, OPJ_TRUE,
-                                               &g8_level, two_levels, NULL);
+                                               &g8_level, two_levels);
             } else {
                 for (j = 0; j < num_jobs; ++j) {
                     opj_dwt97_decode_2d_gray8_job_t* job =
@@ -6082,25 +6104,60 @@ static OPJ_BOOL opj_dwt_decode_strip_97(opj_tcd_t *p_tcd,
 #ifdef HVC_DWT97_FUSED_2D_GRAY8
 /* One dimension of the area that a resolution needs, given the area of its
  * samples that must be right. A false edge spoils the four samples next to it
- * in each level. The finest plane also covers the false edges of the one below
- * it, whose output is exactly its LL band. */
+ * in each level. The finest plane also covers the false edges of the others
+ * without data, whose output is exactly the LL band of the next one. */
 static void opj_dwt97_plane_range(OPJ_UINT32 *x0, OPJ_UINT32 *x1, OPJ_UINT32 size,
-                                  OPJ_BOOL finest)
+                                  OPJ_UINT32 levels)
 {
-    const OPJ_UINT32 margin = finest ? 16U : 8U, align = finest ? 4U : 2U;
-    *x0 = opj_uint_subs(*x0, margin) & ~(align - 1U);
-    *x1 = opj_uint_min(opj_uint_adds(*x1, margin), size);
+    *x0 = opj_uint_subs(*x0, 4U << levels) & ~((1U << levels) - 1U);
+    *x1 = opj_uint_min(opj_uint_adds(*x1, 4U << levels), size);
 }
 #endif
 
-/* Whether planes[i] is the LL band of the next plane, and shares its memory. */
+/* Whether planes[i] is the LL band of the next plane, and shares its memory.
+ * The last plane with data is planes[top - depth]. */
 static OPJ_BOOL opj_dwt97_plane_nested(const opj_dwt97_strips_t *s, OPJ_UINT32 i)
 {
     const opj_dwt97_plane_t *const p = &s->planes[i];
-    return i + 1U < s->top && p->x0 == p[1].x0 / 2U && p->y0 == p[1].y0 / 2U &&
+    return i + s->depth < s->top && p->x0 == p[1].x0 / 2U && p->y0 == p[1].y0 / 2U &&
            p->x1 == opj_uint_ceildivpow2(p[1].x1, 1U) &&
            p->y1 == opj_uint_ceildivpow2(p[1].y1, 1U);
 }
+
+#ifdef HVC_DWT97_FUSED_2D_GRAY8
+/* Whether the coefficients of a level can stay in the code-blocks. */
+static OPJ_BOOL opj_dwt97_bands_fit(opj_dwt97_bands_t *b, const opj_tccp_t *tccp,
+                                    const opj_tcd_resolution_t *res, OPJ_UINT32 resno)
+{
+    OPJ_UINT32 i;
+    if (!tccp->prcw[resno] || !tccp->prch[resno]) {
+        return OPJ_FALSE;
+    }
+    b->block_w = opj_uint_min(tccp->cblkw, tccp->prcw[resno] - 1U);
+    b->block_h = opj_uint_min(tccp->cblkh, tccp->prch[resno] - 1U);
+    if (b->block_w < 4U || (1U << b->block_h) > OPJ_DWT97_UNIT_ROWS) {
+        return OPJ_FALSE;
+    }
+    for (i = 0; i < 3U; ++i) {
+        /* With its midpoint bit, a coefficient then fits in 16 bits. */
+        if (res->bands[i].numbps > 14) {
+            return OPJ_FALSE;
+        }
+        b->step[i] = 0.5f * res->bands[i].stepsize;
+    }
+    return OPJ_TRUE;
+}
+
+static void opj_dwt97_bands_place(opj_dwt97_bands_t *b, const opj_dwt97_plane_t *plane)
+{
+    const OPJ_UINT32 right = opj_uint_ceildivpow2(plane->x1, 1U);
+    const OPJ_UINT32 below = opj_uint_ceildivpow2(plane->y1, 1U);
+    b->left = plane->x0 / 2U;
+    b->above = plane->y0 / 2U;
+    b->blocks_w = ((right - 1U) >> b->block_w) - (b->left >> b->block_w) + 1U;
+    b->blocks_h = ((below - 1U) >> b->block_h) - (b->above >> b->block_h) + 1U;
+}
+#endif
 
 OPJ_BOOL opj_dwt97_strips_init(const opj_tcd_t *p_tcd,
                                const opj_tcd_tilecomp_t *tilec, opj_dwt97_strips_t *s)
@@ -6109,86 +6166,84 @@ OPJ_BOOL opj_dwt97_strips_init(const opj_tcd_t *p_tcd,
     const OPJ_UINT32 top = tilec->minimum_num_resolutions - 1U;
     const opj_tccp_t *tccp = p_tcd->tcp->tccps;
     const opj_tcd_resolution_t *res;
-    OPJ_UINT32 i, w, h, first;
+    OPJ_UINT32 i, w, h, levels;
 
     memset(s, 0, sizeof(*s));
     if (tilec->minimum_num_resolutions < 3U || tilec->x0 || tilec->y0) {
         return OPJ_FALSE;
     }
     res = &tilec->resolutions[top];
-    if (!tccp->prcw[top] || !tccp->prch[top] || tccp->roishift ||
+    if (tccp->roishift ||
             (tccp->cblksty & J2K_CCP_CBLKSTY_HT) ||
             res->win_x0 >= res->win_x1 || res->win_y0 >= res->win_y1 ||
             !opj_dwt_prepare_gray8(p_tcd, tilec, top + 1U, &s->gray8)) {
         return OPJ_FALSE;
     }
     s->top = top;
-    s->block_w = opj_uint_min(tccp->cblkw, tccp->prcw[top] - 1U);
-    s->block_h = opj_uint_min(tccp->cblkh, tccp->prch[top] - 1U);
-    if (s->block_w < 4U || (1U << s->block_h) > OPJ_DWT97_UNIT_ROWS) {
-        return OPJ_FALSE;
-    }
-    for (i = 0; i < 3U; ++i) {
-        /* With its midpoint bit, a coefficient then fits in 16 bits. */
-        if (res->bands[i].numbps > 14) {
-            return OPJ_FALSE;
-        }
-        s->step[i] = 0.5f * res->bands[i].stepsize;
-    }
-
     s->planes[top].x0 = res->win_x0;
     s->planes[top].y0 = res->win_y0;
     s->planes[top].x1 = res->win_x1;
     s->planes[top].y1 = res->win_y1;
     s->whole = p_tcd->whole_tile_decoding;
-    for (i = top + 1U; i-- > 0U;) {
+    /* More levels widen a window. With threads they also move work from the time
+     * when Tier-1 still runs to the last strips. */
+    levels = !s->whole ? 2U :
+             opj_thread_pool_get_thread_count(p_tcd->thread_pool) > 0 ? 3U : OPJ_DWT97_LEVELS;
+    levels = opj_uint_min(top, levels);
+    while (s->depth < levels &&
+            opj_dwt97_bands_fit(&s->bands[s->depth], tccp, res - s->depth, top - s->depth)) {
+        ++s->depth;
+    }
+    opj_dwt97_plane_range(&s->planes[top].x0, &s->planes[top].x1, (OPJ_UINT32)res->x1, s->depth);
+    opj_dwt97_plane_range(&s->planes[top].y0, &s->planes[top].y1, (OPJ_UINT32)res->y1, s->depth);
+    w = s->planes[top].x1 - s->planes[top].x0;
+    h = s->planes[top].y1 - s->planes[top].y0;
+    while (s->depth && opj_uint_min(w, h) >> (s->depth - 1U) < 16U) {
+        --s->depth;
+    }
+    if (s->depth < 2U) {
+        return OPJ_FALSE;
+    }
+    for (i = top; i-- > 0U;) {
         opj_dwt97_plane_t *p = &s->planes[i];
-        if (i < top) {
-            p->x0 = p[1].x0 / 2U;
-            p->y0 = p[1].y0 / 2U;
-            p->x1 = opj_uint_ceildivpow2(p[1].x1, 1U);
-            p->y1 = opj_uint_ceildivpow2(p[1].y1, 1U);
-        }
-        if (i == top || (i && i + 1U < top)) {
-            opj_dwt97_plane_range(&p->x0, &p->x1, (OPJ_UINT32)tilec->resolutions[i].x1,
-                                  i == top);
-            opj_dwt97_plane_range(&p->y0, &p->y1, (OPJ_UINT32)tilec->resolutions[i].y1,
-                                  i == top);
-        }
-        w = p->x1 - p->x0;
-        h = p->y1 - p->y0;
-        if (i == top) {
-            if (w < 32U || h < 32U) {
-                return OPJ_FALSE;
-            }
+        p->x0 = p[1].x0 / 2U;
+        p->y0 = p[1].y0 / 2U;
+        p->x1 = opj_uint_ceildivpow2(p[1].x1, 1U);
+        p->y1 = opj_uint_ceildivpow2(p[1].y1, 1U);
+        if (i + s->depth > top) {
             continue;
+        }
+        if (i) {
+            opj_dwt97_plane_range(&p->x0, &p->x1, (OPJ_UINT32)tilec->resolutions[i].x1, 1U);
+            opj_dwt97_plane_range(&p->y0, &p->y1, (OPJ_UINT32)tilec->resolutions[i].y1, 1U);
         }
         if (opj_dwt97_plane_nested(s, i)) {
             p->stride = p[1].stride;
         } else {
-            p->stride = (OPJ_UINT32)HVC_DWT97_ROW_STRIDE(w);
-            if (h > SIZE_MAX / 4U / sizeof(OPJ_FLOAT32) / p->stride) {
+            p->stride = (OPJ_UINT32)HVC_DWT97_ROW_STRIDE(p->x1 - p->x0);
+            if (p->y1 - p->y0 > SIZE_MAX / 4U / sizeof(OPJ_FLOAT32) / p->stride) {
                 return OPJ_FALSE;
             }
-            s->plane_samples += (OPJ_SIZE_T)h * p->stride;
+            s->plane_samples += (OPJ_SIZE_T)(p->y1 - p->y0) * p->stride;
         }
     }
+    for (i = 0; i < s->depth; ++i) {
+        opj_dwt97_bands_place(&s->bands[i], &s->planes[top - i]);
+    }
 
-    w = s->planes[top].x1 - s->planes[top].x0;
     s->gray8.x0 = res->win_x0 - s->planes[top].x0;
     s->gray8.y0 = res->win_y0 - s->planes[top].y0;
     s->gray8.y1 = res->win_y1 - s->planes[top].y0;
     s->gray8.stride = res->win_x1 - res->win_x0;
-    /* As in opj_dwt97_decode_2d_gray8_band. */
-    s->scratch_samples = 20U * HVC_DWT97_ROW_STRIDE((OPJ_SIZE_T)w) +
-                         32U * HVC_DWT97_ROW_STRIDE((OPJ_SIZE_T)w / 2U + 1U);
-    s->slot_stride = s->planes[top - 1U].stride;
-    first = s->planes[top].x0 / 2U;
-    s->blocks_w = ((s->planes[top - 1U].x1 - 1U) >> s->block_w) - (first >> s->block_w) + 1U;
-    first = s->planes[top].y0 / 2U;
-    s->blocks_h = ((s->planes[top - 1U].y1 - 1U) >> s->block_h) - (first >> s->block_h) + 1U;
-    s->num_units = (s->planes[top - 1U].y1 - 1U) / OPJ_DWT97_UNIT_ROWS -
-                   first / OPJ_DWT97_UNIT_ROWS + 1U;
+    {
+        const OPJ_SIZE_T samples = opj_dwt97_passes_samples(s->depth, w);
+        if (!samples) {
+            return OPJ_FALSE;
+        }
+        s->scratch_size = HVC_DWT97_PASSES_SIZE + samples * sizeof(OPJ_FLOAT32);
+    }
+    s->num_units = (opj_uint_ceildivpow2(s->planes[top].y1, 1U) - 1U) / OPJ_DWT97_UNIT_ROWS -
+                   s->bands[0].above / OPJ_DWT97_UNIT_ROWS + 1U;
     return OPJ_TRUE;
 #else
     (void)p_tcd;
@@ -6204,7 +6259,7 @@ void opj_dwt97_strips_bind(opj_dwt97_strips_t *s, OPJ_FLOAT32 *data)
     if (!s->whole) {
         memset(data, 0, s->plane_samples * sizeof(*data));
     }
-    for (i = s->top; i-- > 0U;) {
+    for (i = s->top - s->depth + 1U; i-- > 0U;) {
         opj_dwt97_plane_t *p = &s->planes[i];
         if (opj_dwt97_plane_nested(s, i)) {
             p->data = p[1].data;
@@ -6218,8 +6273,31 @@ void opj_dwt97_strips_bind(opj_dwt97_strips_t *s, OPJ_FLOAT32 *data)
 OPJ_UINT32 opj_dwt97_strips_unit(const opj_dwt97_strips_t *s, OPJ_INT32 y)
 {
     const OPJ_UINT32 unit = opj_uint_subs((OPJ_UINT32)y / OPJ_DWT97_UNIT_ROWS,
-                                          s->planes[s->top].y0 / 2U / OPJ_DWT97_UNIT_ROWS);
+                                          s->bands[0].above / OPJ_DWT97_UNIT_ROWS);
     return opj_uint_min(unit, s->num_units - 1U);
+}
+
+void opj_dwt97_strips_unit_rows(const opj_dwt97_strips_t *s, OPJ_UINT32 unit,
+                                OPJ_UINT32 *first, OPJ_UINT32 *end)
+{
+    const opj_dwt97_bands_t *const b = &s->bands[0];
+    const OPJ_UINT32 rows = OPJ_DWT97_UNIT_ROWS >> b->block_h;
+    const OPJ_UINT32 skipped = (b->above >> b->block_h) % rows;
+    *first = unit ? unit * rows - skipped : 0U;
+    *end = opj_uint_min((unit + 1U) * rows - skipped, b->blocks_h);
+}
+
+opj_dwt97_block_t *opj_dwt97_strips_block(const opj_dwt97_strips_t *s, OPJ_UINT32 resno,
+        const opj_tcd_band_t *band, const opj_tcd_cblk_dec_t *cblk)
+{
+    const opj_dwt97_bands_t *const b = &s->bands[s->top - resno];
+    const OPJ_UINT32 x = ((OPJ_UINT32)cblk->x0 >> b->block_w) - (b->left >> b->block_w);
+    const OPJ_UINT32 y = ((OPJ_UINT32)cblk->y0 >> b->block_h) - (b->above >> b->block_h);
+    /* Those left of the window or above it wrap around. */
+    if (x >= b->blocks_w || y >= b->blocks_h) {
+        return NULL;
+    }
+    return b->blocks + ((band->bandno - 1U) * (OPJ_SIZE_T)b->blocks_h + y) * b->blocks_w + x;
 }
 
 /* Where a band of planes[resno] starts, on the band's grid. */
@@ -6244,6 +6322,8 @@ void opj_dwt97_strips_store(const opj_dwt97_strips_t *s, OPJ_UINT32 resno,
     const OPJ_UINT32 x1 = opj_uint_min((OPJ_UINT32)cblk->x1, bx + (high_x ? w - low_w : low_w));
     const OPJ_UINT32 y1 = opj_uint_min((OPJ_UINT32)cblk->y1, by + (high_y ? h - low_h : low_h));
     const OPJ_UINT32 cblk_w = (OPJ_UINT32)(cblk->x1 - cblk->x0);
+    OPJ_FLOAT32 *OPJ_RESTRICT out;
+    OPJ_FLOAT32 step;
     OPJ_UINT32 n, i, y;
 
     if (x0 >= x1 || y0 >= y1) {
@@ -6253,44 +6333,25 @@ void opj_dwt97_strips_store(const opj_dwt97_strips_t *s, OPJ_UINT32 resno,
     if (data) {
         data += (y0 - (OPJ_UINT32)cblk->y0) * cblk_w + (x0 - (OPJ_UINT32)cblk->x0);
     }
-    if (resno == s->top) {
-        OPJ_INT16 *OPJ_RESTRICT out;
+    step = 0.5f * band->stepsize;
+    out = p->data + (OPJ_SIZE_T)(y0 - by + (high_y ? low_h : 0U)) * p->stride +
+          (x0 - bx) + (high_x ? low_w : 0U);
+    for (y = y0; y < y1; ++y, out += p->stride) {
         if (!data) {
-            return;
+            memset(out, 0, n * sizeof(*out));
+            continue;
         }
-        out = s->units[opj_dwt97_strips_unit(s, cblk->y0)] +
-              ((band->bandno - 1U) * OPJ_DWT97_UNIT_ROWS + y0 % OPJ_DWT97_UNIT_ROWS) *
-              (OPJ_SIZE_T)s->slot_stride + (x0 - bx);
-        for (y = y0; y < y1; ++y, out += s->slot_stride, data += cblk_w) {
-            for (i = 0; i < n; ++i) {
-                out[i] = (OPJ_INT16)data[i];
-            }
+        for (i = 0; i < n; ++i) {
+            out[i] = (OPJ_FLOAT32)data[i] * step;
         }
-        s->coded[((band->bandno - 1U) * (OPJ_SIZE_T)s->blocks_h +
-                  (y0 >> s->block_h) - (by >> s->block_h)) * s->blocks_w +
-                 (x0 >> s->block_w) - (bx >> s->block_w)] = 1;
-    } else {
-        const OPJ_FLOAT32 step = 0.5f * band->stepsize;
-        OPJ_FLOAT32 *OPJ_RESTRICT out = p->data +
-                                        (OPJ_SIZE_T)(y0 - by + (high_y ? low_h : 0U)) * p->stride +
-                                        (x0 - bx) + (high_x ? low_w : 0U);
-        for (y = y0; y < y1; ++y, out += p->stride) {
-            if (!data) {
-                memset(out, 0, n * sizeof(*out));
-                continue;
-            }
-            for (i = 0; i < n; ++i) {
-                out[i] = (OPJ_FLOAT32)data[i] * step;
-            }
-            data += cblk_w;
-        }
+        data += cblk_w;
     }
 }
 
 OPJ_BOOL opj_dwt97_strips_coarse(const opj_dwt97_strips_t *s)
 {
     OPJ_UINT32 i, y;
-    for (i = 0; i + 1U < s->top; ++i) {
+    for (i = 0; i + s->depth <= s->top; ++i) {
         const opj_dwt97_plane_t *const p = &s->planes[i];
         const OPJ_UINT32 x0 = p[1].x0 / 2U, y0 = p[1].y0 / 2U;
         const OPJ_UINT32 y1 = opj_uint_ceildivpow2(p[1].y1, 1U);
@@ -6309,7 +6370,7 @@ OPJ_BOOL opj_dwt97_strips_coarse(const opj_dwt97_strips_t *s)
                 return OPJ_FALSE;
             }
         }
-        if (opj_dwt97_plane_nested(s, i)) {
+        if (i + s->depth == s->top || opj_dwt97_plane_nested(s, i)) {
             continue;
         }
         for (y = y0; y < y1; ++y) {
@@ -6338,22 +6399,32 @@ static OPJ_UINT32 opj_dwt97_strip_start(const opj_dwt97_strips_t *s, OPJ_UINT32 
 }
 #endif
 
-void opj_dwt97_strips_decode(const opj_dwt97_strips_t *s, OPJ_FLOAT32 *scratch,
-                             OPJ_UINT32 strip)
+void opj_dwt97_strips_decode(const opj_dwt97_strips_t *s, void *scratch,
+                             OPJ_UINT32 strip, OPJ_BOOL resume)
 {
 #ifdef HVC_DWT97_FUSED_2D_GRAY8
-    const opj_dwt97_plane_t *const p = &s->planes[s->top];
+    const opj_dwt97_plane_t *const p = &s->planes[s->top], *const low = p - s->depth;
+    const opj_dwt97_bands_t *const last = &s->bands[s->depth - 1U];
     const OPJ_UINT32 w = p->x1 - p->x0, h = p->y1 - p->y0;
     const OPJ_UINT32 first = strip ? opj_dwt97_strip_start(s, strip) : 0U;
     const OPJ_UINT32 end = opj_dwt97_strip_start(s, strip + 1U);
-    if (first < end) {
-        opj_dwt97_decode_2d_gray8_band(p[-1].data, scratch, p[-1].stride, w, h, first, end,
-                                       end == h / 2U, &s->gray8, OPJ_TRUE, s);
+    opj_dwt97_pass_t *const passes = (opj_dwt97_pass_t *)scratch;
+    if (first >= end) {
+        return;
     }
+    if (!resume || !first) {
+        opj_dwt97_passes_init(passes, s->depth,
+                              low->data + (OPJ_SIZE_T)(last->above - low->y0) * low->stride +
+                              (last->left - low->x0), low->stride, w, h, s->bands, &s->gray8,
+                              (OPJ_FLOAT32 *)((OPJ_BYTE *)scratch + HVC_DWT97_PASSES_SIZE));
+        opj_dwt97_passes_start(passes, first);
+    }
+    opj_dwt97_decode_band(passes, end, end == h / 2U);
 #else
     (void)s;
     (void)scratch;
     (void)strip;
+    (void)resume;
 #endif
 }
 

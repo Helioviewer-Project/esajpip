@@ -9,6 +9,7 @@
 #define HVC_SIMD_128_H
 
 #include <stdint.h>
+#include <string.h>
 
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -41,9 +42,10 @@ static inline void opj_simd_f32_store_interleaved2(float *dst,
     wasm_v128_store(dst,      wasm_i32x4_shuffle(a, b, 0, 4, 1, 5));
     wasm_v128_store(dst + 4,  wasm_i32x4_shuffle(a, b, 2, 6, 3, 7));
 }
-static inline opj_simd_f32x4_t opj_simd_s16x4_to_f32x4(const int16_t *p)
+static inline opj_simd_f32x4_t opj_simd_s8x4_to_f32x4(const int8_t *p)
 {
-    return wasm_f32x4_convert_i32x4(wasm_i32x4_load16x4(p));
+    return wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(
+                                        wasm_i16x8_extend_low_i8x16(wasm_v128_load32_zero(p))));
 }
 static inline opj_simd_i32x4_t opj_simd_i32_clamp(opj_simd_i32x4_t x,
                                                   opj_simd_i32x4_t lo,
@@ -119,9 +121,11 @@ static inline void opj_simd_f32_store_interleaved2(float *dst,
     vst1q_f32(dst,     vzip1q_f32(a, b));
     vst1q_f32(dst + 4, vzip2q_f32(a, b));
 }
-static inline opj_simd_f32x4_t opj_simd_s16x4_to_f32x4(const int16_t *p)
+static inline opj_simd_f32x4_t opj_simd_s8x4_to_f32x4(const int8_t *p)
 {
-    return vcvtq_f32_s32(vmovl_s16(vld1_s16(p)));
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_s32(vdup_n_s32(v))))));
 }
 static inline opj_simd_i32x4_t opj_simd_i32_clamp(opj_simd_i32x4_t x,
                                                   opj_simd_i32x4_t lo,
@@ -199,10 +203,14 @@ static inline void opj_simd_f32_store_interleaved2(float *dst,
     _mm_storeu_ps(dst,     _mm_unpacklo_ps(a, b));
     _mm_storeu_ps(dst + 4, _mm_unpackhi_ps(a, b));
 }
-static inline opj_simd_f32x4_t opj_simd_s16x4_to_f32x4(const int16_t *p)
+static inline opj_simd_f32x4_t opj_simd_s8x4_to_f32x4(const int8_t *p)
 {
-    const __m128i v = _mm_loadl_epi64((const __m128i *)p);
-    return _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(_mm_setzero_si128(), v), 16));
+    int32_t i;
+    __m128i v;
+    memcpy(&i, p, sizeof(i));
+    v = _mm_cvtsi32_si128(i);
+    v = _mm_unpacklo_epi8(v, v);
+    return _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(v, v), 24));
 }
 static inline opj_simd_i32x4_t opj_simd_i32_clamp(opj_simd_i32x4_t x,
                                                   opj_simd_i32x4_t lo,

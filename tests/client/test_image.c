@@ -765,6 +765,14 @@ static void verify_channels(void) {
           image.pixels == NULL && strstr(error, "does not exist"), "missing selected component accepted");
 }
 
+static int cache_transfer(opj_t1_slot *slot, const opj_tcd_cblk_dec_t *block, OPJ_UINT32 style,
+                          OPJ_INT32 *pixels, OPJ_BOOL store) {
+    if (store) return opj_t1_cache_store(slot, block, 0, 0, style, pixels) != NULL;
+    const void *packed = opj_t1_cache_find(slot, block, 0, 0, style);
+    if (packed) opj_t1_unpack(block, packed, pixels);
+    return packed != NULL;
+}
+
 static void verify_codeblock_cache(void) {
     opj_t1_cache *cache = opj_t1_cache_create();
     check(cache != NULL, "codeblock cache allocation");
@@ -778,23 +786,23 @@ static void verify_codeblock_cache(void) {
     block.chunks = &chunk;
     opj_t1_slot *slot = opj_t1_cache_claim(cache, 0, OPJ_TRUE, &block, 0, 0);
     OPJ_INT32 pixels[] = {11, 22, 33, 44};
-    check(opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_TRUE), "cache insert");
+    check(cache_transfer(slot, &block, J2K_CCP_CBLKSTY_HT, pixels, OPJ_TRUE), "cache insert");
     block.Mb = 31;
     memset(pixels, 0, sizeof pixels);
-    check(!opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) && pixels[0] == 0,
+    check(!cache_transfer(slot, &block, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) && pixels[0] == 0,
           "cache hit bypassed HT bit-plane validation");
     block.Mb = 1;
-    check(opj_t1_cache_transfer(slot, &block, 0, 0, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) &&
+    check(cache_transfer(slot, &block, J2K_CCP_CBLKSTY_HT, pixels, OPJ_FALSE) &&
           pixels[0] == 11 && pixels[3] == 44, "unchanged codeblock was not reused");
     for (unsigned bits = 6; bits <= 14; bits += 8) {
         block.numbps = bits;
         int limit = (1 << (bits + 1)) - 1;
         OPJ_INT32 expected[] = {-limit, -1, 0, limit};
-        check(opj_t1_cache_transfer(slot, &block, 0, 0, 0, expected, OPJ_TRUE), "cache replace");
-        check(opj_t1_cache_transfer(slot, &block, 0, 0, 0, pixels, OPJ_FALSE) &&
+        check(cache_transfer(slot, &block, 0, expected, OPJ_TRUE), "cache replace");
+        check(cache_transfer(slot, &block, 0, pixels, OPJ_FALSE) &&
               !memcmp(expected, pixels, sizeof pixels), "packed coefficient range");
         bytes[0] ^= 1;
-        check(!opj_t1_cache_transfer(slot, &block, 0, 0, 0, pixels, OPJ_FALSE),
+        check(!cache_transfer(slot, &block, 0, pixels, OPJ_FALSE),
               "changed bytes reused a cached block");
     }
     opj_t1_cache_begin(cache);
