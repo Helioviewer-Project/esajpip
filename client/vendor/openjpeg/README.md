@@ -25,7 +25,7 @@ build for WebAssembly.
 
 ## Decoder optimizations
 
-Local changes touch `dwt.c`, `dwt.h`, `ht_dec.c`, `j2k.c`, `j2k.h`, `mct.c`, `mqc.c`, `mqc.h`,
+Local changes touch `cio.h`, `dwt.c`, `dwt.h`, `ht_dec.c`, `j2k.c`, `j2k.h`, `mct.c`, `mqc.c`, `mqc.h`,
 `mqc_inl.h`, `openjpeg.c`, `opj_includes.h`, `sparse_array.c`, `t1.c`, `t1.h`, `t2.c`, `tcd.c`, `tcd.h`,
 `tgt.c`, and `thread.c` and add `wasm-dwt-simd.h`, `neon-dwt-simd.h`,
 `simd_128.h`, `t1_dec_luts.h`, and `decoder_header.h`.
@@ -34,8 +34,9 @@ in `openjpeg.c`, avoiding a diagnostic codestream-info allocation.
 `t1_cache.c` owns the bounded Tier-1 cache. The coordinator assigns a private
 slot to each eligible job before dispatch. All workers drain before slots can
 be reassigned. Raw MQ coefficients with at most 6 or 14 bitplanes fit exactly
-in signed 8 or 16 bits including the midpoint bit. The first quarter of slots
-has more space for the larger coefficients and keys at coarse resolutions.
+in signed 8 or 16 bits including the midpoint bit. A slot is only as large as
+its entry, up to 12 KiB. The finest level of a full-resolution whole image is
+not cached.
 On a crop the coordinator probes up to 16 slots, preferring the previous
 spatial tag and then the least recently claimed slot. A tile generation
 prevents two jobs from claiming the same slot. Matching tags only guide
@@ -103,25 +104,33 @@ intermediate level and waiting for all workers between those two levels.
 
 Gray8 output of a 9/7 tile or of any window in it does not wait for all of
 Tier-1. `opj_t1_strips_t` in `t1.c` and `opj_dwt97_strips_t` in `dwt.c` reconstruct
-the two finest levels in strips of 64 row pairs, on whichever worker
-completes their input. This needs a single component with zero origins, at
+the finest levels in strips of 64 row pairs, on whichever worker
+completes their input: two levels for a window, and for a whole tile up to
+three with threads and up to four without (bounded by the eligible
+resolutions). This needs a single component with zero origins, at
 least three decoded resolutions, a finest window of at least 32 by 32 samples
-with its margins, at most 14 bitplanes in the finest bands, no ROI and no HT.
+with its margins, at most 14 bitplanes in the bands of those levels, no ROI and
+no HT.
 Other requests take the paths below.
 - Each resolution has a plane with the samples the window needs: a margin of 16
   at the finest level and 8 at the others, clipped to the tile. The finest
   plane starts at multiples of 4, so that the plane below is exactly its low
-  band. A plane equal to the low band of the next is stored inside it, as in a
-  whole tile. Others are separate, and their result is copied.
-- Finest blocks are stored as 16-bit coefficients, before dequantization, in the
-  slot of their unit of 64 band rows. Flags mark the coded blocks, and the
-  others cost no memory access. The horizontal pass dequantizes. Workers
-  decode finest blocks unit by unit, so a few slots are reused from strip to
-  strip and stay in the caches. The full-size float plane is never allocated.
-- A strip waits for the levels below the finest two and for the blocks of its
-  unit and the previous one. The worker that delivers the last of these runs
+  band. Only the planes below these levels hold samples. A plane equal to the low
+  band of the next is stored inside it, as in a whole tile. Others are separate,
+  and their result is copied.
+- The coefficients of these levels stay in code-blocks, before dequantization, in
+  the 8 or 16 bits that the cache also uses. The horizontal passes read them
+  there, from the cache if it holds the block, and dequantize. Empty blocks have
+  no data. A finest block is freed after the last strip that reads it, and its
+  memory is used for the next one.
+- A strip waits for the levels below, for all blocks of the streamed levels but
+  the finest, and for the blocks of its unit and the previous one. The
+  transform of the coarser levels starts as soon as their blocks are done. The worker that delivers the last of these runs
   the strip next. If more strips are ready than that and workers have already
   left for lack of blocks, it submits jobs for them.
+- Each level is a pass that produces rows on demand for the next one, and keeps
+  only the rows its filter needs. The scratch memory holds this state. A strip on the
+  scratch of the preceding one continues it. Others first repeat the rows above.
 - Rows of coefficients are spaced by 48 samples more than their width. A
   power-of-two distance would map the rows of a filter to the same cache sets.
 - For whole rows of centered 8-bit output, a multiple of 16 samples wide, the last
@@ -196,17 +205,23 @@ and WebAssembly SIMD128 alongside SSE2. `ht_dec.c` adds a 4-byte fast path in
 workers through an intrusive pool-level list (eliminating the pool's secondary
 job and wait-node allocations; Win32 condition variables still use their own
 internal wait list), and lets the coordinator run queued jobs while waiting or
-under queue backpressure. Tier-1 isolates compressed input whenever any worker
-exists, because the coordinator and that worker can decode adjacent blocks
-together.
+under queue backpressure. Jobs run in the order of submission, so that Tier-1 of a
+coarser resolution is not held up by a finer one. Tier-1 isolates compressed input
+whenever any worker exists, because the coordinator and that worker can decode
+adjacent blocks together, and when tile data is borrowed.
+`cio.h` lets a stream name its whole input in memory. A tile with one tile-part
+is then decoded from there without a copy.
 `t2.c` keeps its packet-header bit reader on the stack and defers tag trees
 until a nonempty packet needs them.
 
 For a threaded whole tile, or window in strips, with one plain MQ component in
-RPCL order and no progression changes, the first packet of the finest requested resolution
-closes every coarser one. The coordinator submits those completed blocks
-while it parses the remaining packets. Workers read private chunk copies
-and write disjoint coefficient ranges. Both batches share one tile status
+RPCL order and no progression changes, the first packet of a resolution
+closes every coarser one. At those of the finest two requested resolutions, the
+coordinator submits the completed blocks while it parses the remaining packets.
+For whole-tile strips, if the finest is the full resolution and a worker is
+idle, it also submits that one in up to four parts of whole precinct rows and
+units. Workers read private chunk copies
+and write disjoint coefficient ranges. All batches share one tile status
 and consecutive cache ordinals. Only the parser invokes callbacks during
 the overlap. Early workers report failure through the shared status, so the
 coordinator reports a generic Tier-1 error for those blocks. A failed parse
@@ -236,7 +251,9 @@ validation, the ordinary packet parser also allocates entries for the headers
 it reads to skip data. Other progressions, reused arrays and the encoder keep
 the full grid. Repeated single-tile area requests reuse the compressed bytes
 and reinitialize tile metadata and strip geometry for each new area.
-Tile initialization clears each active codeblock's decoded samples. Packet
+Tile initialization clears each active codeblock's decoded samples if there are any.
+Codeblocks, their segments and their chunk lists come from an arena, which the
+tile frees as a whole. Arrays that outgrow their place leave it for others. Packet
 and codeblock selection share the clipped resolution windows and include
 two neighbours for 5/3 synthesis or four for 9/7.
 Each selected component must reach the requested grid after packet decoding.

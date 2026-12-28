@@ -520,6 +520,7 @@ For exact continuation progress, use `hvc_response_progress` instead of
 output reports new data-bin ranges or final flags delivered within that window.
 On a limit EOR, zero progress means the server is repeating data and the host
 must stop that continuation. A completed window retires only its own history.
+Only an unfinished window has a history.
 Tracking is optional, stores no payload copies, and does not expand
 `hvc_prepare`'s single-pending-request contract. Full-quality hosts can track
 independent pipelined windows while using status rather than prepare.
@@ -997,8 +998,8 @@ in its own memory, or NULL for default components.
 See [vendored OpenJPEG notes](vendor/openjpeg/README.md) for the private-API
 upgrade boundary.
 
-A Tier-1 cache holds up to 8 MiB including keys. By default the context owns
-one. A coordinator serving interleaved previews can call
+A Tier-1 cache holds up to about 12 MiB including keys. By default the context
+owns one. A coordinator serving interleaved previews can call
 `hvc_decoder_swap_codeblocks` between decodes to alternate between two caches
 without adding worker threads. The first swap creates the second cache.
 `hvc_decoder_retained` includes both, and `hvc_decoder_codeblock_stat` reports
