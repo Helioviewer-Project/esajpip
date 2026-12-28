@@ -800,7 +800,73 @@ void opj_tcd_precinct_bounds(const opj_tcd_resolution_t *res,
     prec->y1 = opj_int_min(y + (1 << res->cbgheightexpn), band->y1);
 }
 
-static INLINE OPJ_BOOL opj_tcd_init_precinct(const opj_tcd_resolution_t *res,
+typedef struct opj_tcd_piece {
+    struct opj_tcd_piece *next;
+    OPJ_UINT64 data[1];
+} opj_tcd_piece_t;
+
+void *opj_tcd_arena_grow(opj_tcd_arena_t *arena, void *old, OPJ_SIZE_T old_size,
+                         OPJ_SIZE_T size)
+{
+    const OPJ_SIZE_T room = offsetof(opj_tcd_piece_t, data), piece_size = 32768U - room;
+    /* The smallest class that only has large enough arrays. */
+    OPJ_UINT32 i = 3;
+    void *data;
+    while (i < 31U && ((OPJ_SIZE_T)1 << i) < size) {
+        ++i;
+    }
+    if (size > SIZE_MAX - room - 7U) {
+        return NULL;
+    }
+    size = (size + 7U) & ~(OPJ_SIZE_T)7U;
+    data = i < 31U ? arena->spare[i] : NULL;
+    if (data) {
+        memcpy(&arena->spare[i], data, sizeof(void *));
+    } else {
+        if (size > arena->left) {
+            const OPJ_SIZE_T n = size > piece_size ? size : piece_size;
+            opj_tcd_piece_t *piece = (opj_tcd_piece_t *)opj_malloc(room + n);
+            if (!piece) {
+                return NULL;
+            }
+            piece->next = arena->pieces;
+            arena->pieces = piece;
+            data = piece->data;
+            /* Keep the larger rest. */
+            if (n - size > arena->left) {
+                arena->at = (OPJ_BYTE *)data + size;
+                arena->left = n - size;
+            }
+        } else {
+            data = arena->at;
+            arena->at += size;
+            arena->left -= size;
+        }
+    }
+    if (old_size) {
+        memcpy(data, old, old_size);
+    }
+    if (old_size >= 8U) {
+        for (i = 3; i < 31U && (old_size >> i) > 1U; ++i) {
+        }
+        memcpy(old, &arena->spare[i], sizeof(void *));
+        arena->spare[i] = old;
+    }
+    return data;
+}
+
+static void opj_tcd_arena_free(opj_tcd_arena_t *arena)
+{
+    while (arena->pieces) {
+        opj_tcd_piece_t *piece = arena->pieces;
+        arena->pieces = piece->next;
+        opj_free(piece);
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+static INLINE OPJ_BOOL opj_tcd_init_precinct(opj_tcd_arena_t *arena,
+        const opj_tcd_resolution_t *res,
         const opj_tcd_band_t *band, OPJ_UINT32 precno, opj_tcd_precinct_t *prec,
         OPJ_BOOL isEncoder, opj_event_mgr_t *manager)
 {
@@ -826,7 +892,9 @@ static INLINE OPJ_BOOL opj_tcd_init_precinct(const opj_tcd_resolution_t *res,
     l_nb_code_blocks = prec->cw * prec->ch;
     l_nb_code_blocks_size = l_nb_code_blocks * (OPJ_UINT32)sizeof_block;
     if (l_nb_code_blocks_size > prec->block_size) {
-        void *blocks = opj_realloc(prec->cblks.blocks, l_nb_code_blocks_size);
+        void *blocks = isEncoder ? opj_realloc(prec->cblks.blocks, l_nb_code_blocks_size) :
+                       opj_tcd_arena_grow(arena, prec->cblks.blocks, prec->block_size,
+                                          l_nb_code_blocks_size);
         if (!blocks) {
             opj_event_msg(manager, EVT_ERROR, "Not enough memory for code blocks\n");
             return OPJ_FALSE;
@@ -917,7 +985,8 @@ static OPJ_BOOL opj_tcd_reserve_precincts(opj_tcd_band_t *band,
 
 /* RPCL visits each precinct once, with consecutive layers. A skipped
  * packet without a usable PLT still needs its header and tag trees. */
-OPJ_BOOL opj_tcd_append_precinct(opj_tcd_resolution_t *res, OPJ_UINT32 precno,
+OPJ_BOOL opj_tcd_append_precinct(opj_tcd_arena_t *arena, opj_tcd_resolution_t *res,
+                                 OPJ_UINT32 precno,
                                  opj_event_mgr_t *manager)
 {
     OPJ_UINT32 i;
@@ -938,7 +1007,7 @@ OPJ_BOOL opj_tcd_append_precinct(opj_tcd_resolution_t *res, OPJ_UINT32 precno,
                                            manager)) {
             return OPJ_FALSE;
         }
-        if (!opj_tcd_init_precinct(res, band, precno, &band->precincts[count],
+        if (!opj_tcd_init_precinct(arena, res, band, precno, &band->precincts[count],
                                    OPJ_FALSE, manager)) {
             return OPJ_FALSE;
         }
@@ -1236,7 +1305,7 @@ static INLINE OPJ_BOOL opj_tcd_init_tile(opj_tcd_t *p_tcd, OPJ_UINT32 p_tile_no,
                         return OPJ_FALSE;
                     }
                     for (precno = 0; precno < l_nb_precincts; ++precno) {
-                        if (!opj_tcd_init_precinct(l_res, l_band, precno,
+                        if (!opj_tcd_init_precinct(&p_tcd->arena, l_res, l_band, precno,
                                 &l_band->precincts[precno], isEncoder, manager)) {
                             return OPJ_FALSE;
                         }
@@ -1905,7 +1974,6 @@ static void opj_tcd_free_tile(opj_tcd_t *p_tcd)
     opj_tcd_band_t *l_band = 00;
     opj_tcd_precinct_t *l_precinct = 00;
     OPJ_UINT32 l_nb_resolutions, l_nb_precincts;
-    void (* l_tcd_code_block_deallocate)(opj_tcd_precinct_t *) = 00;
 
     if (! p_tcd) {
         return;
@@ -1913,12 +1981,6 @@ static void opj_tcd_free_tile(opj_tcd_t *p_tcd)
 
     if (! p_tcd->tcd_image) {
         return;
-    }
-
-    if (p_tcd->m_is_decoder) {
-        l_tcd_code_block_deallocate = opj_tcd_code_block_dec_deallocate;
-    } else {
-        l_tcd_code_block_deallocate = opj_tcd_code_block_enc_deallocate;
     }
 
     l_tile = p_tcd->tcd_image->tiles;
@@ -1947,7 +2009,11 @@ static void opj_tcd_free_tile(opj_tcd_t *p_tcd)
                             l_precinct->incltree = 00;
                             opj_tgt_destroy(l_precinct->imsbtree);
                             l_precinct->imsbtree = 00;
-                            (*l_tcd_code_block_deallocate)(l_precinct);
+                            if (!p_tcd->m_is_decoder) {
+                                opj_tcd_code_block_enc_deallocate(l_precinct);
+                            } else if (p_tcd->has_decoded_data) {
+                                opj_tcd_code_block_dec_deallocate(l_precinct);
+                            }
                             ++l_precinct;
                         }
 
@@ -1980,6 +2046,7 @@ static void opj_tcd_free_tile(opj_tcd_t *p_tcd)
     l_tile->comps = 00;
     opj_free(p_tcd->tcd_image->tiles);
     p_tcd->tcd_image->tiles = 00;
+    opj_tcd_arena_free(&p_tcd->arena);
 }
 
 
@@ -2605,40 +2672,10 @@ static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd)
  */
 static void opj_tcd_code_block_dec_deallocate(opj_tcd_precinct_t * p_precinct)
 {
-    OPJ_UINT32 cblkno, l_nb_code_blocks;
-
-    opj_tcd_cblk_dec_t * l_code_block = p_precinct->cblks.dec;
-    if (l_code_block) {
-        /*fprintf(stderr,"deallocate codeblock:{\n");*/
-        /*fprintf(stderr,"\t x0=%d, y0=%d, x1=%d, y1=%d\n",l_code_block->x0, l_code_block->y0, l_code_block->x1, l_code_block->y1);*/
-        /*fprintf(stderr,"\t numbps=%d, numlenbits=%d, len=%d, numnewpasses=%d, real_num_segs=%d, m_current_max_segs=%d\n ",
-                        l_code_block->numbps, l_code_block->numlenbits, l_code_block->len, l_code_block->numnewpasses, l_code_block->real_num_segs, l_code_block->m_current_max_segs );*/
-
-
-        l_nb_code_blocks = p_precinct->block_size / (OPJ_UINT32)sizeof(
-                               opj_tcd_cblk_dec_t);
-        /*fprintf(stderr,"nb_code_blocks =%d\t}\n", l_nb_code_blocks);*/
-
-        for (cblkno = 0; cblkno < l_nb_code_blocks; ++cblkno) {
-
-            if (l_code_block->segs) {
-                opj_free(l_code_block->segs);
-                l_code_block->segs = 00;
-            }
-
-            if (l_code_block->chunks) {
-                opj_free(l_code_block->chunks);
-                l_code_block->chunks = 00;
-            }
-
-            opj_aligned_free(l_code_block->decoded_data);
-            l_code_block->decoded_data = NULL;
-
-            ++l_code_block;
-        }
-
-        opj_free(p_precinct->cblks.dec);
-        p_precinct->cblks.dec = 00;
+    const OPJ_UINT32 count = p_precinct->block_size / (OPJ_UINT32)sizeof(opj_tcd_cblk_dec_t);
+    OPJ_UINT32 i;
+    for (i = 0; i < count; ++i) {
+        opj_aligned_free(p_precinct->cblks.dec[i].decoded_data);
     }
 }
 

@@ -2178,6 +2178,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                           NULL : opj_active_t1_cache();
     /* Components may run concurrently. Interleave their block ordinals. */
     OPJ_UINT64 ordinal = tcd->t1_first_res ? tcd->t1_next_ordinal : tilec->compno;
+    tcd->has_decoded_data |= !tcd->whole_tile_decoding && !strips;
 
 #ifdef DEBUG_VERBOSE
     OPJ_UINT32 codeblocks_decoded = 0;

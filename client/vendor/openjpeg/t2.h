@@ -57,6 +57,8 @@ typedef struct opj_t2 {
     opj_image_t *image;
     /** pointer to the image coding parameters */
     opj_cp_t *cp;
+    /** Decoding: for the arrays of the code-blocks */
+    struct opj_tcd_arena *arena;
 } opj_t2_t;
 
 /** @name Exported functions */

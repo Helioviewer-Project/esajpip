@@ -144,6 +144,14 @@ typedef struct opj_tcd_cblk_dec {
     OPJ_BOOL corrupted; /* whether the code block data is corrupted */
 } opj_tcd_cblk_dec_t;
 
+/* Memory for the many small arrays of a decoded tile, which all go at once. */
+typedef struct opj_tcd_arena {
+    struct opj_tcd_piece *pieces;
+    OPJ_BYTE *at;                   /* rest of one of the pieces */
+    OPJ_SIZE_T left;
+    void *spare[32];                /* outgrown arrays of at least 2^i bytes */
+} opj_tcd_arena_t;
+
 /** Precinct structure */
 typedef struct opj_tcd_precinct {
     /* dimension of the precinct : left upper corner (x0, y0) right low corner (x1,y1) */
@@ -304,6 +312,8 @@ typedef struct opj_tcd {
     OPJ_UINT32 t1_first_res;
     OPJ_UINT64 t1_next_ordinal;
     volatile OPJ_BOOL t1_ok;
+    opj_tcd_arena_t arena;          /* code-blocks, their segments and chunks */
+    OPJ_BOOL has_decoded_data;      /* some code-blocks may keep their samples */
     /* Set while Tier-1 also runs the last wavelet levels. */
     struct opj_t1_strips *t1_strips;
 } opj_tcd_t;
@@ -493,7 +503,13 @@ void opj_tcd_precinct_bounds(const opj_tcd_resolution_t *res,
                              const opj_tcd_band_t *band, OPJ_UINT32 precno,
                              opj_tcd_precinct_t *prec);
 
-OPJ_BOOL opj_tcd_append_precinct(opj_tcd_resolution_t *res, OPJ_UINT32 precno,
+/* Moves an array of old_size bytes, or none if that is 0, to one of size bytes.
+ * Returns NULL, and leaves the old one alone, if there is no memory. */
+void *opj_tcd_arena_grow(opj_tcd_arena_t *arena, void *old, OPJ_SIZE_T old_size,
+                         OPJ_SIZE_T size);
+
+OPJ_BOOL opj_tcd_append_precinct(opj_tcd_arena_t *arena, opj_tcd_resolution_t *res,
+                                 OPJ_UINT32 precno,
                              opj_event_mgr_t *manager);
 
 /** Returns whether a sub-band is empty (i.e. whether it has a null area)

@@ -152,7 +152,8 @@ static OPJ_BOOL opj_t2_skip_packet_data(opj_t2_t* p_t2,
 @param cblksty
 @param first
 */
-static OPJ_BOOL opj_t2_init_seg(opj_tcd_cblk_dec_t* cblk,
+static OPJ_BOOL opj_t2_init_seg(opj_tcd_arena_t *arena,
+                                opj_tcd_cblk_dec_t* cblk,
                                 OPJ_UINT32 index,
                                 OPJ_UINT32 cblksty,
                                 OPJ_UINT32 first);
@@ -518,6 +519,7 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
     }
 #endif
 
+    p_t2->arena = &tcd->arena;
     /* create a packet iterator */
     l_pi = opj_pi_create_decode(l_image, l_cp, p_tile_no, p_manager);
     if (!l_pi) {
@@ -1226,7 +1228,7 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
     OPJ_UINT32 l_present;
 
     if (l_res->compact) {
-        if (!opj_tcd_append_precinct(l_res, p_pi->precno, p_manager)) {
+        if (!opj_tcd_append_precinct(p_t2->arena, l_res, p_pi->precno, p_manager)) {
             return OPJ_FALSE;
         }
         index = l_res->numprecincts - 1;
@@ -1435,14 +1437,14 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
             l_segno = 0;
 
             if (!l_cblk->numsegs) {
-                if (! opj_t2_init_seg(l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 1)) {
+                if (! opj_t2_init_seg(p_t2->arena, l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 1)) {
                     return OPJ_FALSE;
                 }
             } else {
                 l_segno = l_cblk->numsegs - 1;
                 if (l_cblk->segs[l_segno].numpasses == l_cblk->segs[l_segno].maxpasses) {
                     ++l_segno;
-                    if (! opj_t2_init_seg(l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
+                    if (! opj_t2_init_seg(p_t2->arena, l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
                         return OPJ_FALSE;
                     }
                 }
@@ -1470,7 +1472,7 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
                     if (n > 0) {
                         ++l_segno;
 
-                        if (! opj_t2_init_seg(l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
+                        if (! opj_t2_init_seg(p_t2->arena, l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
                             return OPJ_FALSE;
                         }
                     }
@@ -1497,7 +1499,7 @@ static OPJ_BOOL opj_t2_read_packet_header(opj_t2_t* p_t2,
                     if (n > 0) {
                         ++l_segno;
 
-                        if (! opj_t2_init_seg(l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
+                        if (! opj_t2_init_seg(p_t2->arena, l_cblk, l_segno, p_tcp->tccps[p_pi->compno].cblksty, 0)) {
                             return OPJ_FALSE;
                         }
                     }
@@ -1665,9 +1667,12 @@ static OPJ_BOOL opj_t2_read_packet_data(opj_t2_t* p_t2,
 #endif /* USE_JPWL */
 
                 if (l_cblk->numchunks == l_cblk->numchunksalloc) {
-                    OPJ_UINT32 l_numchunksalloc = l_cblk->numchunksalloc * 2 + 1;
+                    /* Powers of two let blocks use arrays that others outgrew. */
+                    OPJ_UINT32 l_numchunksalloc = l_cblk->numchunksalloc ?
+                                                  l_cblk->numchunksalloc * 2U : 1U;
                     opj_tcd_seg_data_chunk_t* l_chunks =
-                        (opj_tcd_seg_data_chunk_t*)opj_realloc(l_cblk->chunks,
+                        (opj_tcd_seg_data_chunk_t*)opj_tcd_arena_grow(p_t2->arena, l_cblk->chunks,
+                                l_cblk->numchunksalloc * sizeof(opj_tcd_seg_data_chunk_t),
                                 l_numchunksalloc * sizeof(opj_tcd_seg_data_chunk_t));
                     if (l_chunks == NULL) {
                         opj_event_msg(p_manager, EVT_ERROR,
@@ -1829,7 +1834,8 @@ static OPJ_BOOL opj_t2_skip_packet_data(opj_t2_t* p_t2,
 }
 
 
-static OPJ_BOOL opj_t2_init_seg(opj_tcd_cblk_dec_t* cblk,
+static OPJ_BOOL opj_t2_init_seg(opj_tcd_arena_t *arena,
+                                opj_tcd_cblk_dec_t* cblk,
                                 OPJ_UINT32 index,
                                 OPJ_UINT32 cblksty,
                                 OPJ_UINT32 first)
@@ -1839,18 +1845,23 @@ static OPJ_BOOL opj_t2_init_seg(opj_tcd_cblk_dec_t* cblk,
 
     if (l_nb_segs > cblk->m_current_max_segs) {
         opj_tcd_seg_t* new_segs;
-        OPJ_UINT32 l_m_current_max_segs = cblk->m_current_max_segs +
-                                          OPJ_J2K_DEFAULT_NB_SEGS;
+        /* Without early terminations one segment holds all passes. */
+        const OPJ_UINT32 l_more = cblk->m_current_max_segs ? cblk->m_current_max_segs :
+                                  cblksty & (J2K_CCP_CBLKSTY_TERMALL |
+                                             J2K_CCP_CBLKSTY_LAZY | J2K_CCP_CBLKSTY_HT) ?
+                                  OPJ_J2K_DEFAULT_NB_SEGS : 1U;
+        OPJ_UINT32 l_m_current_max_segs = cblk->m_current_max_segs + l_more;
 
-        new_segs = (opj_tcd_seg_t*) opj_realloc(cblk->segs,
-                                                l_m_current_max_segs * sizeof(opj_tcd_seg_t));
+        new_segs = (opj_tcd_seg_t*) opj_tcd_arena_grow(arena, cblk->segs,
+                   cblk->m_current_max_segs * sizeof(opj_tcd_seg_t),
+                   l_m_current_max_segs * sizeof(opj_tcd_seg_t));
         if (! new_segs) {
             /* opj_event_msg(p_manager, EVT_ERROR, "Not enough memory to initialize segment %d\n", l_nb_segs); */
             return OPJ_FALSE;
         }
         cblk->segs = new_segs;
         memset(new_segs + cblk->m_current_max_segs,
-               0, OPJ_J2K_DEFAULT_NB_SEGS * sizeof(opj_tcd_seg_t));
+               0, l_more * sizeof(opj_tcd_seg_t));
         cblk->m_current_max_segs = l_m_current_max_segs;
     }
 
