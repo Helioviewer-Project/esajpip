@@ -1452,6 +1452,7 @@ struct opj_t1_strips {
     OPJ_UINT32 threads;             /* that can run strips */
     OPJ_UINT32 runners;             /* submitted jobs that look for strips */
     OPJ_UINT32 count;               /* of units, and strips */
+    OPJ_UINT32 planned;             /* units whose blocks are known */
     /* Blocks yet to be decoded below the finest levels, and of those levels but
      * the finest one, and one more until all are counted. */
     volatile OPJ_UINT32 coarse_blocks, middle_blocks;
@@ -1640,6 +1641,15 @@ void opj_t1_strips_destroy(opj_tcd_t *tcd)
     }
 }
 
+OPJ_BOOL opj_t1_strips_idle(opj_t1_strips_t *s)
+{
+    OPJ_BOOL idle;
+    opj_t1_strips_lock(s);
+    idle = s->runners < s->threads;
+    opj_t1_strips_unlock(s);
+    return idle;
+}
+
 static void opj_t1_strips_run(opj_t1_strips_t *s);
 
 static void opj_t1_strips_job(void *user, opj_tls_t *tls)
@@ -1806,7 +1816,8 @@ static void opj_t1_strips_block_done(opj_t1_strips_t *s, const opj_t1_cblk_item_
 /* Counts the blocks of a batch before it is submitted, and sorts those of the
  * finest bands by units. */
 static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
-                                   OPJ_UINT32 end_res, opj_t1_work_t *work)
+                                   OPJ_UINT32 end_res, OPJ_UINT32 end_unit,
+                                   opj_t1_work_t *work)
 {
     const OPJ_UINT32 top = s->dwt.top;
     const OPJ_UINT32 count = work ? work->count : 0U;
@@ -1832,7 +1843,7 @@ static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
         for (i = 0; i < n; ++i) {
             ++s->units[opj_dwt97_strips_unit(&s->dwt, from[i].cblk->y0)].blocks;
         }
-        for (i = 0; i < s->count; ++i) {
+        for (i = s->planned; i < s->count; ++i) {
             next[i] = middle + at;
             at += s->units[i].blocks;
         }
@@ -1855,9 +1866,9 @@ static OPJ_BOOL opj_t1_strips_plan(opj_t1_strips_t *s, OPJ_UINT32 first_res,
         }
     }
     if (end_res > top) {
-        for (i = 0; i < s->count; ++i) {
-            if (!s->units[i].blocks) {
-                opj_t1_strips_unit_done(s, i);
+        for (; s->planned < end_unit; ++s->planned) {
+            if (!s->units[s->planned].blocks) {
+                opj_t1_strips_unit_done(s, s->planned);
             }
         }
     }
@@ -2295,6 +2306,7 @@ static void opj_t1_work_worker(void *data, opj_tls_t *tls)
 
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          OPJ_UINT32 end_res,
+                         OPJ_UINT32 end_prec,
                          opj_tcd_tilecomp_t* tilec,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,
@@ -2309,7 +2321,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
     const OPJ_BOOL threaded = num_workers > 0;
     opj_t1_strips_t *const strips = tcd->t1_strips;
     opj_t1_work_t *work = NULL;
-    OPJ_UINT32 work_capacity = 0U;
+    OPJ_UINT32 work_capacity = 0U, end_unit = 0U;
     opj_t1_cache *cache = check_pterm || (tccp->cblksty & J2K_CCP_CBLKSTY_HT) ?
                           NULL : opj_active_t1_cache();
     /* Components may run concurrently. Interleave their block ordinals. */
@@ -2324,10 +2336,14 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
     for (resno = tcd->t1_first_res; resno < end_res; ++resno) {
         opj_tcd_resolution_t* res = &tilec->resolutions[resno];
 
+        const OPJ_UINT32 first = resno == tcd->t1_first_res ? tcd->t1_first_prec : 0U;
+        const OPJ_UINT32 end = resno + 1U == end_res ?
+                               opj_uint_min(end_prec, res->numprecincts) : res->numprecincts;
+
         for (bandno = 0; bandno < res->numbands; ++bandno) {
             opj_tcd_band_t* OPJ_RESTRICT band = &res->bands[bandno];
 
-            for (precno = 0; precno < res->numprecincts; ++precno) {
+            for (precno = first; precno < end; ++precno) {
                 opj_tcd_precinct_t* precinct = &band->precincts[precno];
 
                 if (!opj_tcd_is_subband_area_of_interest(tcd,
@@ -2456,8 +2472,13 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
         } /* bandno */
     } /* resno */
     tcd->t1_next_ordinal = ordinal;
+    if (strips) {
+        const opj_tcd_resolution_t *res = &tilec->resolutions[end_res - 1U];
+        end_unit = end_prec == UINT32_MAX ? strips->count :
+                   ((end_prec / res->pw) << res->cbgheightexpn) / OPJ_DWT97_UNIT_ROWS;
+    }
 
-    if (strips && !opj_t1_strips_plan(strips, tcd->t1_first_res, end_res, work)) {
+    if (strips && !opj_t1_strips_plan(strips, tcd->t1_first_res, end_res, end_unit, work)) {
         opj_free(work);
         opj_t1_status_fail(pret);
         return;

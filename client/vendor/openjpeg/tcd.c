@@ -1742,7 +1742,7 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
     /*--------------TIER2------------------*/
     /* FIXME _ProfStart(PGROUP_T2); */
     l_data_read = 0;
-    p_tcd->t1_first_res = 0;
+    p_tcd->t1_first_res = p_tcd->t1_first_prec = 0;
     p_tcd->t1_next_ordinal = 0;
     p_tcd->t1_ok = OPJ_TRUE;
     opj_t1_cache_begin(opj_active_t1_cache());
@@ -2130,7 +2130,7 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
         if (!opj_t1_status_ok(&p_tcd->t1_ok)) {
             break;
         }
-        opj_t1_decode_cblks(p_tcd, l_tile_comp->minimum_num_resolutions,
+        opj_t1_decode_cblks(p_tcd, l_tile_comp->minimum_num_resolutions, UINT32_MAX,
                             l_tile_comp, l_tccp,
                             p_manager, p_manager_mutex, check_pterm);
     }

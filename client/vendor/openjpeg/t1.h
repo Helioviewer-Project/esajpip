@@ -275,6 +275,8 @@ static INLINE void opj_t1_status_fail(volatile OPJ_BOOL* pret)
  * the first opj_t1_decode_cblks of the tile. It sets tcd->t1_strips if the tile
  * qualifies. */
 void opj_t1_strips_create(opj_tcd_t *tcd);
+/* Whether a worker has nothing to do. */
+OPJ_BOOL opj_t1_strips_idle(struct opj_t1_strips *s);
 /* Call it once all jobs have drained. */
 void opj_t1_strips_destroy(opj_tcd_t *tcd);
 
@@ -282,6 +284,8 @@ void opj_t1_strips_destroy(opj_tcd_t *tcd);
 Decode the code-blocks of a tile
 @param tcd TCD handle
 @param end_res Exclusive upper bound on the resolutions to queue
+@param end_prec The same for the precincts of the last one. It must start a row of
+       precincts, and a unit of tcd->t1_strips.
 @param tilec The tile to decode
 @param tccp Tile coding parameters
 @param p_manager the event manager
@@ -290,6 +294,7 @@ Decode the code-blocks of a tile
 */
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          OPJ_UINT32 end_res,
+                         OPJ_UINT32 end_prec,
                          opj_tcd_tilecomp_t* tilec,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,

@@ -495,7 +495,7 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
     /* Only plain MQ, single-component RPCL without progression changes.
      * Every layer of every coarser resolution precedes the final one.
      * Threaded MQ reads private chunk copies, leaving packet bytes intact. */
-    OPJ_UINT32 split = 0, last = 0;
+    OPJ_UINT32 split = 0, last = 0, part = 0;
     if ((tcd->whole_tile_decoding || tcd->t1_strips) && p_tile->numcomps == 1 &&
             (!tcd->used_component || tcd->used_component[0]) &&
             l_tcp->prg == OPJ_RPCL && !l_tcp->POC && !l_tcp->numpocs &&
@@ -563,9 +563,26 @@ OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd,
                 /* Leave callbacks to the packet parser. The coordinator
                  * reports a worker failure once all batches have drained. */
                 split = l_current_pi->resno;
-                opj_t1_decode_cblks(tcd, split, tilec, l_tcp->tccps, NULL, NULL, OPJ_FALSE);
+                opj_t1_decode_cblks(tcd, split, UINT32_MAX, tilec, l_tcp->tccps, NULL, NULL,
+                                    OPJ_FALSE);
                 tcd->t1_first_res = split;
                 split = split < last ? last : 0;
+                if (tcd->t1_strips && tcd->whole_tile_decoding &&
+                        l_current_pi->resno + 1U == tilec->numresolutions) {
+                    /* Idle workers get the finest resolution in up to four parts, and
+                     * need not wait for all of its packets. At other sizes the
+                     * ordinals for the cache would depend on the parts. */
+                    const OPJ_UINT32 rows = opj_uint_max(OPJ_DWT97_UNIT_ROWS >>
+                                                         opj_uint_min(res->cbgheightexpn, 31U), 1U);
+                    part = opj_uint_ceildiv(opj_uint_ceildiv(res->ph, 4U), rows) * rows * res->pw;
+                }
+            } else if (part && l_current_pi->resno == last && l_current_pi->precno &&
+                       l_current_pi->precno % part == 0 &&
+                       l_current_pi->precno != tcd->t1_first_prec &&
+                       opj_t1_strips_idle(tcd->t1_strips)) {
+                opj_t1_decode_cblks(tcd, last + 1U, l_current_pi->precno, tilec, l_tcp->tccps,
+                                    NULL, NULL, OPJ_FALSE);
+                tcd->t1_first_prec = l_current_pi->precno;
             }
             if (l_current_pi->precno >= res->pw * res->ph) {
                 opj_event_msg(p_manager, EVT_ERROR, "Invalid precinct\n");

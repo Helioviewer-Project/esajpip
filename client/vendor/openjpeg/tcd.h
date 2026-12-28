@@ -308,8 +308,8 @@ typedef struct opj_tcd {
     OPJ_BYTE *gray8;
     OPJ_UINT32 gray8_compno;
     OPJ_BOOL gray8_done;
-    /* Whole-tile RPCL may queue the coarse resolutions during Tier-2. */
-    OPJ_UINT32 t1_first_res;
+    /* Whole-tile RPCL may queue blocks during Tier-2. These come next. */
+    OPJ_UINT32 t1_first_res, t1_first_prec;
     OPJ_UINT64 t1_next_ordinal;
     volatile OPJ_BOOL t1_ok;
     opj_tcd_arena_t arena;          /* code-blocks, their segments and chunks */
