@@ -24,7 +24,7 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "wasm32")
         target_link_options(esajpip_client_wasm PRIVATE -msimd128)
     endif()
     target_link_options(esajpip_client_wasm PRIVATE
-        -mexec-model=reactor -s -Wl,-z,stack-size=1048576)
+        -mexec-model=reactor -s -Wl,-z,stack-size=131072)
     set(esajpip_web ${CMAKE_CURRENT_BINARY_DIR}/web)
     set_target_properties(esajpip_client_wasm PROPERTIES
         OUTPUT_NAME esajpip_client SUFFIX .wasm RUNTIME_OUTPUT_DIRECTORY ${esajpip_web})
