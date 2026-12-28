@@ -4,7 +4,8 @@
 typedef struct opj_t1_cache opj_t1_cache;
 typedef struct opj_t1_slot opj_t1_slot;
 /* Bytes of entries, coefficients and keys, that a cache holds at most. */
-#define OPJ_T1_CACHE_BUDGET (8u * 1024u * 1024u)
+#define OPJ_T1_CACHE_SLOTS 1024u
+#define OPJ_T1_CACHE_BUDGET (OPJ_T1_CACHE_SLOTS * (12288u + 64u))
 opj_t1_cache *opj_t1_cache_create(void);
 void opj_t1_cache_destroy(opj_t1_cache *cache);
 /* Coordinator-only lookup; jobs capture the pointer before queue submission. */

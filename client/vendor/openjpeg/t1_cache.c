@@ -4,16 +4,16 @@
 #include "opj_includes.h"
 #include "t1_cache.h"
 
-/* A 2048-square level has 1024 64x64 blocks. Reserve more bytes for its
- * 1024-square prefix, where coefficients and compressed keys are larger. */
-#define SLOTS 1024
-#define LARGE_SLOTS (SLOTS / 4)
-#define LARGE_BYTES 12288
+/* A 2048-square image has 1024 64x64 blocks. A slot is only as large as its
+ * entry: usually 4096 coefficients of 8 bits and the compressed bytes. The limit
+ * leaves room for 16 bits. */
+#define SLOTS OPJ_T1_CACHE_SLOTS
+#define SLOT_BYTES 12288
 
 struct opj_t1_slot {
     OPJ_BYTE *data;
     size_t hits, misses;
-    OPJ_UINT32 capacity, key_size, pixel_size, limit, tag, epoch;
+    OPJ_UINT32 capacity, key_size, pixel_size, tag, epoch;
 };
 
 struct opj_t1_cache {
@@ -21,17 +21,7 @@ struct opj_t1_cache {
     OPJ_UINT32 epoch;
 };
 
-#define SMALL_BYTES ((OPJ_T1_CACHE_BUDGET - sizeof(opj_t1_cache) - \
-                      LARGE_SLOTS * LARGE_BYTES) / (SLOTS - LARGE_SLOTS))
-
-opj_t1_cache *opj_t1_cache_create(void) {
-    opj_t1_cache *c = opj_calloc(1, sizeof(*c));
-    if (c) {
-        for (unsigned i = 0; i < SLOTS; ++i)
-            c->slots[i].limit = i < LARGE_SLOTS ? LARGE_BYTES : SMALL_BYTES;
-    }
-    return c;
-}
+opj_t1_cache *opj_t1_cache_create(void) { return opj_calloc(1, sizeof(opj_t1_cache)); }
 
 void opj_t1_cache_destroy(opj_t1_cache *c) {
     if (!c) return;
@@ -67,15 +57,13 @@ opj_t1_slot *opj_t1_cache_claim(opj_t1_cache *c, OPJ_UINT64 ordinal, OPJ_BOOL wh
 
     OPJ_UINT32 hash = (OPJ_UINT32)b->x0 * 0x9e3779b9U + (OPJ_UINT32)b->y0 * 0x85ebca6bU +
                       (resno * 4U + orient) * 0xc2b2ae35U;
-    unsigned first = b->numbps > 6 ? 0 : LARGE_SLOTS;
-    unsigned count = b->numbps > 6 ? LARGE_SLOTS : SLOTS - LARGE_SLOTS;
-    unsigned start = (hash ^ (hash >> 16)) % count;
+    unsigned start = (hash ^ (hash >> 16)) % SLOTS;
     /* The probe order changes as a window moves. Prefer the previous
      * position, then evict the oldest entry. The tag is only a hint.
      * Workers still verify the entire key, including compressed bytes. */
     unsigned selected = SLOTS;
     for (unsigned i = 0; i < 16; ++i) {
-        unsigned index = first + (start + i) % count;
+        unsigned index = (start + i) % SLOTS;
         if (c->slots[index].epoch == c->epoch) continue;
         if (c->slots[index].tag == hash) {
             selected = index;
@@ -153,16 +141,16 @@ static size_t entry_size(const opj_t1_slot *slot, const opj_tcd_cblk_dec_t *b,
             fields[0] > 1024 || fields[1] > 1024) return 0;
     const size_t count = block_samples(b);
     size_t size = sizeof(fields);
-    if (!count || count > 4096 || b->real_num_segs > (LARGE_BYTES-size)/8) return 0;
+    if (!count || count > 4096 || b->real_num_segs > (SLOT_BYTES-size)/8) return 0;
     size += (size_t)b->real_num_segs*8;
-    if (b->numchunks > (LARGE_BYTES-size)/4) return 0;
+    if (b->numchunks > (SLOT_BYTES-size)/4) return 0;
     size += (size_t)b->numchunks*4;
     for (OPJ_UINT32 i=0; i<b->numchunks; ++i) {
-        if (b->chunks[i].len > LARGE_BYTES-size) return 0;
+        if (b->chunks[i].len > SLOT_BYTES-size) return 0;
         size += b->chunks[i].len;
     }
     *bytes = count * (opj_t1_is_wide(b) ? 2 : 1);
-    if (*bytes + size > slot->limit) return 0;
+    if (*bytes + size > SLOT_BYTES) return 0;
     memcpy(header, fields, sizeof(fields));
     return size;
 }

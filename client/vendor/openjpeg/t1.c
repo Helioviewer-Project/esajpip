@@ -2387,8 +2387,11 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 #endif
                     }
 
-                    opj_t1_slot *slot = opj_t1_cache_claim(cache, ordinal,
-                                        tcd->whole_tile_decoding, cblk, band->bandno, resno);
+                    /* No other size of a whole image shares its finest level. */
+                    opj_t1_slot *slot = tcd->whole_tile_decoding &&
+                                        resno + 1U == tilec->numresolutions ? NULL :
+                                        opj_t1_cache_claim(cache, ordinal,
+                                                tcd->whole_tile_decoding, cblk, band->bandno, resno);
                     ordinal += tcd->image->numcomps;
                     if (threaded || strips) {
                         if (work == NULL || work->count == work_capacity) {
