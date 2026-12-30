@@ -1,0 +1,128 @@
+/// Boxes and markers read back.
+namespace j2k
+
+/// Writes with `f` and returns the bytes.
+priv fn written(f: (mut j2k_wire.BitWriter) -> () fails E) -> Vec<u8> fails E {
+    let w = j2k_wire.BitWriter.new()
+    f(mut w)?
+    w.into_bytes()
+}
+
+test "a box has XLBox when LBox cannot hold its length" {
+    assert written({ mut w => write_box_header(mut w, BOX_XML, 0xFFFF_FFF7)? })? == b"\xFF\xFF\xFF\xFFxml "
+    assert written({ mut w => write_box_header(mut w, BOX_XML, 0xFFFF_FFF8)? })?
+        == b"\x00\x00\x00\x01xml \x00\x00\x00\x01\x00\x00\x00\x08"
+}
+
+test "a box is no longer than XLBox can say" {
+    let most = std.u64.MAX - 16
+    assert written({ mut w => write_box_header(mut w, BOX_XML, most)? })?
+        == b"\x00\x00\x00\x01xml \xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+    for size in [most + 1, std.u64.MAX - 8, std.u64.MAX - 1, std.u64.MAX] {
+        let r = try written({ mut w => write_box_header(mut w, BOX_XML, size)? })
+        assert r == .Err(.InvalidLength)
+    }
+}
+
+test "boxes get their lengths at the end" {
+    let bytes = written({ mut w =>
+        let start = begin_box(mut w, BOX_FTBL)?
+        write_flst(mut w, j2k_wire.Fragment { off: 300, len: 6, dr: 7 })?
+        end_box(mut w, start)?
+        write_url(mut w, b"a%20b")?
+        write_nlst(mut w, [j2k_wire.NlstEntry { entity: 1, number: 2 }])?
+    })?
+    let boxes = Siblings.top_level(bytes.len())
+    let found: Vec<(u64, u64)> = []
+    while boxes.next(bytes)? is .Some(b) { found.push((b.kind, b.end - b.start)) }
+    assert found == [(BOX_FTBL, 32), (BOX_URL, 18), (BOX_NLST, 12)]
+    assert bytes[16..32] == b"\x00\x01\x00\x00\x00\x00\x00\x00\x01\x2C\x00\x00\x00\x06\x00\x07"
+    assert bytes[44..50] == b"a%20b\x00"
+}
+
+test "packet lengths fill PLT marker segments" {
+    // Two bytes each: 32,766 fit in a marker segment with Lplt and Zplt.
+    let lengths: Vec<u64> = Vec.filled(32_767, 128)
+    let bytes = written({ mut w => write_plt(mut w, lengths)? })?
+    assert bytes.len() == 2 * 5 + 2 * 32_767
+    assert bytes[..7] == b"\xFF\x58\xFF\xFF\x00\x81\x00"
+    assert bytes[2 + 65_535..] == b"\xFF\x58\x00\x05\x01\x81\x00"
+    let one = written({ mut w => write_plt(mut w, [1, 127, 16_384, 0x7FFF_FFFF])? })?
+    assert one == b"\xFF\x58\x00\x0D\x00\x01\x7F\x81\x80\x00\x87\xFF\xFF\xFF\x7F"
+}
+
+test "a packet has a length from 1 to 2^64 - 1" {
+    let top: u64 = 1 << 63
+    assert written({ mut w => write_plt(mut w, [top - 1])? })?
+        == b"\xFF\x58\x00\x0C\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"
+    assert written({ mut w => write_plt(mut w, [top])? })?
+        == b"\xFF\x58\x00\x0D\x00\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00"
+    assert written({ mut w => write_plt(mut w, [std.u64.MAX])? })?
+        == b"\xFF\x58\x00\x0D\x00\x81\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"
+    for lengths in [[0u64, 1], [1, 0], [0, 0]] {
+        let r = try written({ mut w => write_plt(mut w, lengths)? })
+        assert r == .Err(.InvalidValue)
+    }
+    // Ten bytes each: 6,553 fit in a marker segment.
+    let long: Vec<u64> = Vec.filled(6_554, top)
+    let bytes = written({ mut w => write_plt(mut w, long)? })?
+    assert bytes.len() == 2 * 5 + 10 * 6_554 && bytes[2..5] == b"\xFF\xFD\x00"
+    assert bytes[5 + 65_530..5 + 65_535] == b"\xFF\x58\x00\x0D\x01"
+}
+
+test "end_tile_part and end_box reject out-of-range starts and short spans" {
+    let past_tile = try written({ mut w =>
+        let _ = begin_tile_part(mut w)?
+        end_tile_part(mut w, 100)?
+    })
+    assert past_tile == .Err(.InvalidLength)
+    let short_tile = try written({ mut w =>
+        let start = begin_tile_part(mut w)?
+        end_tile_part(mut w, start)?
+    })
+    assert short_tile == .Err(.InvalidLength)
+    let ok_tile = written({ mut w =>
+        let start = begin_tile_part(mut w)?
+        write_marker(mut w, MARKER_SOD)?
+        end_tile_part(mut w, start)?
+    })?
+    assert ok_tile.len() == 14 && ok_tile[6..10] == b"\x00\x00\x00\x0E"
+
+    let past_box = try written({ mut w =>
+        let _ = begin_box(mut w, BOX_XML)?
+        end_box(mut w, 100)?
+    })
+    assert past_box == .Err(.InvalidLength)
+    let short_box = try written({ mut w =>
+        w.write_bytes(b"abcd")
+        end_box(mut w, 0)?
+    })
+    assert short_box == .Err(.InvalidLength)
+}
+
+test "write_ftyp, write_nlst and write_rreq reject invalid lists and mask lengths" {
+    let ftyp = j2k_wire.FtypHeader { brand: BRAND_JP2, minor: 0 }
+    let empty_ftyp = try written({ mut w => write_ftyp(mut w, ftyp, [])? })
+    assert empty_ftyp == .Err(.InvalidLength)
+
+    let empty_nlst = try written({ mut w => write_nlst(mut w, [])? })
+    assert empty_nlst == .Err(.InvalidLength)
+
+    let bad_count = try written({ mut w =>
+        let hdr = j2k_wire.RreqHeader { fuam: [0x80], dcm: [0x80], nsf: 2 }
+        write_rreq(mut w, hdr, [j2k_wire.RreqStandardFeature { sf: 5, sm: [0x80] }])?
+    })
+    assert bad_count == .Err(.InvalidLength)
+
+    let bad_dcm = try written({ mut w =>
+        let hdr = j2k_wire.RreqHeader { fuam: [0x80], dcm: [0x80, 0x00], nsf: 1 }
+        write_rreq(mut w, hdr, [j2k_wire.RreqStandardFeature { sf: 5, sm: [0x80] }])?
+    })
+    assert bad_dcm == .Err(.InvalidLength)
+
+    let bad_sm = try written({ mut w =>
+        let hdr = j2k_wire.RreqHeader { fuam: [0x80], dcm: [0x80], nsf: 1 }
+        write_rreq(mut w, hdr, [j2k_wire.RreqStandardFeature { sf: 5, sm: [0x80, 0x00] }])?
+    })
+    assert bad_sm == .Err(.InvalidLength)
+}

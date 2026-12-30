@@ -1,0 +1,59 @@
+/// JP2 files (T.800 Annex I).
+namespace j2k
+
+/// The signature box, whole (T.800 I.5.1).
+priv const SIGNATURE_BOX: [u8; 12] = b"\x00\x00\x00\x0CjP\x20\x20\x0D\x0A\x87\x0A"
+
+priv fn check_ftyp(data: [u8], b: BoxSpan, profile: Profile) fails { Rejected } {
+    let at = b.start
+    if b.kind != BOX_FTYP { fail Rejected { reason: "file.ftyp-second", at } }
+    let (brand, listed) = try {
+        let r = reader(data, b.payload, b.end)?
+        let brand = j2k_wire.FtypHeader_decode(mut r)?.brand
+        if r.byte_pos() == b.end { fail j2k_wire.CodecError.InvalidLength }
+        let listed = false
+        while r.byte_pos() < b.end {
+            if j2k_wire.Brand_decode(mut r)? == BRAND_JP2 { listed = true }
+        }
+        (brand, listed)
+    } catch {
+        _ => fail Rejected {
+            reason: "ftyp: not BR, MinV and one or more compatibility entries",
+            at,
+        }
+    }
+    if profile == .Jpip && brand != BRAND_JP2 { fail Rejected { reason: "file.ftyp-brand", at } }
+    if !listed { fail Rejected { reason: "file.ftyp-compatibility", at } }
+}
+
+/// The codestream box of the JP2 file `data`, the only one at its top level.
+pub fn read_jp2(data: [u8], profile: Profile) -> BoxSpan fails { Rejected } {
+    let size = data.len()
+    if profile == .Jpip && size > FILE_LIMIT { fail Rejected { reason: "file.size-limit", at: 0 } }
+    if !data.starts_with(SIGNATURE_BOX) { fail Rejected { reason: "file.signature", at: 0 } }
+    let codestream: Option<BoxSpan> = .None
+    let codestreams: u64 = 0
+    let count: u64 = 0
+    let boxes = Siblings.top_level(size)
+    while boxes.next(data)? is .Some(b) {
+        if count == 1 { check_ftyp(data, b, profile)? }
+        count += 1
+        if b.kind == BOX_JP2C {
+            codestream = .Some(b)
+            codestreams += 1
+        }
+    }
+    if count < 2 { fail Rejected { reason: "file.two-boxes", at: size } }
+    let .Some(jp2c) = codestream else { fail Rejected { reason: "jp2.one-codestream", at: size } }
+    if codestreams != 1 { fail Rejected { reason: "jp2.one-codestream", at: size } }
+    jp2c
+}
+
+/// Checks the header and the box tree of the JP2 file `data`, whose
+/// codestream box is `jp2c`.
+pub fn check_jp2_header(data: [u8], jp2c: BoxSpan) fails { Rejected } {
+    if data.len() > FILE_LIMIT { fail Rejected { reason: "file.size-limit", at: 0 } }
+    let (jp2h, has_ipr) = check_jp2_tree(data, jp2c)?
+    let (header, _) = Header.read(data, jp2h, jp2c)?
+    if (header.image.ipr == 1) != has_ipr { fail Rejected { reason: "ihdr.ipr", at: jp2h.start } }
+}

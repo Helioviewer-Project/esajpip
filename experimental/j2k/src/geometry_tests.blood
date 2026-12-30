@@ -1,0 +1,113 @@
+/// The layout of small images, counted by hand.
+namespace j2k
+
+priv fn siz_of(width: u64, height: u64, origin: u64, samplings: [u64]) -> Siz {
+    Siz {
+        fixed: j2k_wire.SizFixed {
+            rsiz: 0,
+            xsiz: origin + width,
+            ysiz: origin + height,
+            xosiz: origin,
+            yosiz: origin,
+            xtsiz: origin + width,
+            ytsiz: origin + height,
+            xtosiz: 0,
+            ytosiz: 0,
+            csiz: samplings.len(),
+        },
+        components: [
+            j2k_wire.Component { isSigned: false, depthMinus1: 7, xrsiz: s, yrsiz: s } for s in samplings
+        ],
+    }
+}
+
+/// A COD with precincts of `2^exponent` samples and code-blocks of 64.
+priv fn cod_of(levels: u64, layers: u64, progression: u64, exponent: u64) -> j2k_wire.Cod {
+    let cod = j2k_wire.Cod_default()
+    cod.scod.customPrecincts = true
+    cod.sgcod.progression = progression
+    cod.sgcod.layers = layers
+    cod.spcod.levels = levels
+    cod.spcod.cbWidthExp = 4
+    cod.spcod.cbHeightExp = 4
+    cod.spcod.precincts = Vec.filled(levels + 1, j2k_wire.PrecinctSize { ppx: exponent, ppy: exponent })
+    cod
+}
+
+/// The packets as digits: component, level, precinct, layer.
+priv fn order(g: Geometry, levels: u64) -> str {
+    let digits = ""
+    for p in g.packets() {
+        let r = p.resolution.to_u64()
+        digits.push("${r / (levels + 1)}${r % (levels + 1)}${p.precinct}${p.layer} ")
+    }
+    digits.trim()
+}
+
+test "packets follow each progression order" {
+    // Levels of 64 and 128 samples, with 1 and 4 precincts of 64.
+    let siz = siz_of(128, 128, 0, [1, 1])
+    let expected = [
+        "0000 1000 0100 0110 0120 0130 1100 1110 1120 1130 0001 1001 0101 0111 0121 0131 1101 1111 1121 1131",
+        "0000 1000 0001 1001 0100 0110 0120 0130 1100 1110 1120 1130 0101 0111 0121 0131 1101 1111 1121 1131",
+        "0000 0001 1000 1001 0100 0101 1100 1101 0110 0111 1110 1111 0120 0121 1120 1121 0130 0131 1130 1131",
+        "0000 0001 0100 0101 1000 1001 1100 1101 0110 0111 1110 1111 0120 0121 1120 1121 0130 0131 1130 1131",
+        "0000 0001 0100 0101 0110 0111 0120 0121 0130 0131 1000 1001 1100 1101 1110 1111 1120 1121 1130 1131",
+    ]
+    for i in 0..expected.len() {
+        let g = Geometry.lay_out(siz, cod_of(1, 2, i, 6), 20, "the test")?
+        assert g.precincts == 10
+        assert order(g, 1) == expected[i]
+    }
+}
+
+test "precincts limit code-blocks and leave their numbers alone" {
+    let siz = siz_of(200, 100, 0, [1])
+    let coarse = Geometry.lay_out(siz, cod_of(1, 1, RPCL, 15), 1000, "the test")?
+    let fine = Geometry.lay_out(siz, cod_of(1, 1, RPCL, 7), 1000, "the test")?
+    let small = Geometry.lay_out(siz, cod_of(1, 1, RPCL, 5), 1000, "the test")?
+    // 100 by 50 samples in each of the four bands.
+    assert coarse.blocks == 8 && fine.blocks == 8 && small.blocks == 8 + 3 * 28
+    assert coarse.precincts == 2 && fine.precincts == 3 && small.precincts == 8 + 28
+    assert coarse.has_same_blocks(fine) && !coarse.has_same_blocks(small)
+    for g in [coarse, fine] {
+        let seen: Vec<u64> = []
+        for r in g.resolutions {
+            for band in r.bands {
+                for i in 0..r.precincts.count() {
+                    let cells = r.precinct_blocks(band, i)
+                    for y in cells.y..cells.y + cells.down {
+                        for x in cells.x..cells.x + cells.across { seen.push(band.block_number(x, y)) }
+                    }
+                }
+            }
+        }
+        seen.sort()
+        assert seen == [0, 1, 2, 3, 4, 5, 6, 7]
+    }
+}
+
+test "subsampled components can have empty resolutions" {
+    // One sample of the grid at 129: none on a grid of 128 samples.
+    let g = Geometry.lay_out(siz_of(1, 1, 129, [1, 128]), cod_of(2, 1, RPCL, 7), 100, "the test")?
+    let counts = [r.precincts.count() for r in g.resolutions]
+    assert counts == [0, 0, 1, 0, 0, 0]
+    assert g.packets().len() == g.precincts
+}
+
+/// Why SIZ and COD cannot be laid out.
+priv fn refusal(siz: Siz, cod: j2k_wire.Cod, most: u64) -> str {
+    try {
+        let g = Geometry.lay_out(siz, cod, most, "the test")?
+        "${g.blocks} code-blocks"
+    } catch {
+        Failed { message } => message
+    }
+}
+
+test "layouts stay within limits" {
+    let huge = siz_of(0xFFFF_FFFF, 0xFFFF_FFFF, 0, [1])
+    assert refusal(huge, cod_of(0, 65_535, RPCL, 0), 100) == "packet count exceeds the test"
+    assert refusal(siz_of(8, 8, 0, Vec<u64>.filled(1986, 1)), cod_of(32, 1, RPCL, 7), 1_000_000)
+        == "component and resolution count exceeds supported limit (65,536)"
+}

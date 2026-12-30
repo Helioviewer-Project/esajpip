@@ -1,0 +1,285 @@
+/// The resolutions, precincts and code-blocks of a tile, and its packets in
+/// order (T.800 B.2 to B.7 and B.12).
+namespace j2k
+
+/// The most resolutions of all components that are laid out: a header can
+/// declare many more than it has data for.
+priv const RESOLUTION_LIMIT: u64 = 65_536
+
+/// The progression orders of T.800 Table A.16.
+priv const LRCP: u64 = 0
+priv const RLCP: u64 = 1
+pub const RPCL: u64 = 2
+priv const PCRL: u64 = 3
+
+/// The part of a resolution that a grid of cells of `2^width` by `2^height`
+/// samples cuts up: the first cell, and the number of cells.
+@derive(Copy, Eq)
+pub struct Grid {
+    pub x: u64
+    pub y: u64
+    pub across: u64
+    pub down: u64
+}
+
+pub fn Grid.count(g: Grid) -> u64 { g.across * g.down }
+
+/// A rectangle of samples.
+@derive(Copy)
+priv struct Area { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// The cells that `area` touches, none if it is empty.
+priv fn Area.grid(a: Area, width: u64, height: u64) -> Grid {
+    if a.x1 <= a.x0 || a.y1 <= a.y0 { return Grid { x: 0, y: 0, across: 0, down: 0 } }
+    let x = a.x0 >> width
+    let y = a.y0 >> height
+    Grid { x, y, across: ceil_shift(a.x1, width) - x, down: ceil_shift(a.y1, height) - y }
+}
+
+pub struct Band {
+    priv area: Area
+    /// The code-block exponents, which the precinct size limits (B-17).
+    priv width: u64
+    priv height: u64
+    priv blocks: Grid
+    /// The number of the first code-block in the tile. Numbers run along the
+    /// rows of a band, band after band, so they do not depend on the precincts.
+    priv first_block: u64
+}
+
+pub struct Resolution {
+    priv component: u64
+    priv level: u64
+    /// The precinct exponents.
+    priv ppx: u64
+    priv ppy: u64
+    /// The reference grid samples of one of its samples.
+    priv xstep: u64
+    priv ystep: u64
+    pub precincts: Grid
+    /// The number of the first precinct in the tile.
+    pub first_precinct: u64
+    /// LL at the lowest resolution, or else HL, LH and HH.
+    pub bands: Vec<Band>
+}
+
+/// The first tile of an image.
+pub struct Geometry {
+    priv area: Area
+    priv components: u64
+    priv levels: u64
+    pub layers: u64
+    priv progression: u64
+    pub resolutions: Vec<Resolution>
+    pub precincts: u64
+    pub blocks: u64
+}
+
+/// A layer of a precinct.
+@derive(Copy, Eq)
+pub struct Packet {
+    pub resolution: u32
+    /// The precinct in its resolution.
+    pub precinct: u32
+    pub layer: u32
+}
+
+/// `v` in a band that starts at `offset`, `level` decompositions down (B-15).
+priv fn band_coordinate(v: u64, offset: u64, level: u64) -> u64 {
+    if v > offset { ceil_shift(v - offset, level) } else { 0 }
+}
+
+/// `area` in the coordinates of a band, `xo` and `yo` being 1 where it is high-pass.
+priv fn Area.band(a: Area, level: u64, xo: u64, yo: u64) -> Area {
+    let half: u64 = (1 << level) >> 1
+    Area {
+        x0: band_coordinate(a.x0, half * xo, level),
+        y0: band_coordinate(a.y0, half * yo, level),
+        x1: band_coordinate(a.x1, half * xo, level),
+        y1: band_coordinate(a.y1, half * yo, level),
+    }
+}
+
+/// Lays out the first tile, with at most `most` packets. `bound` is what they
+/// exceed otherwise, in words. SIZ and COD must have passed their checks.
+pub fn Geometry.lay_out(siz: Siz, cod: j2k_wire.Cod, most: u64, bound: str) -> Geometry fails { Failed } {
+    let s = siz.fixed
+    let levels = cod.spcod.levels
+    if s.csiz * (levels + 1) > RESOLUTION_LIMIT {
+        fail Failed { message: "component and resolution count exceeds supported limit (65,536)" }
+    }
+    // B-7 to B-10.
+    let tile = Area {
+        x0: std.num.max(s.xtosiz, s.xosiz),
+        y0: std.num.max(s.ytosiz, s.yosiz),
+        x1: std.num.min(s.xtosiz + s.xtsiz, s.xsiz),
+        y1: std.num.min(s.ytosiz + s.ytsiz, s.ysiz),
+    }
+    let g = Geometry {
+        area: tile,
+        components: s.csiz,
+        levels,
+        layers: cod.sgcod.layers,
+        progression: cod.sgcod.progression,
+        resolutions: Vec.with_capacity(s.csiz * (levels + 1)),
+        precincts: 0,
+        blocks: 0,
+    }
+    for component in 0..s.csiz {
+        let c = siz.components[component]
+        // B-12.
+        let area = Area {
+            x0: div_ceil(tile.x0, c.xrsiz),
+            y0: div_ceil(tile.y0, c.yrsiz),
+            x1: div_ceil(tile.x1, c.xrsiz),
+            y1: div_ceil(tile.y1, c.yrsiz),
+        }
+        for level in 0..=levels { g.add_resolution(cod, area, component, c, level) }
+    }
+    if g.precincts > most / g.layers { fail Failed { message: "packet count exceeds $bound" } }
+    g
+}
+
+priv fn Geometry.add_resolution(
+    mut g: Geometry, cod: j2k_wire.Cod, area: Area, component: u64, c: j2k_wire.Component, level: u64,
+) {
+    let (ppx, ppy) = precinct_exponents(cod, level)
+    let down = g.levels - level
+    // The precinct in the coordinates of a band (B.7).
+    let shrink = if level == 0 { 0 } else { 1 }
+    let width = std.num.min(cod.spcod.cbWidthExp + 2, ppx - shrink)
+    let height = std.num.min(cod.spcod.cbHeightExp + 2, ppy - shrink)
+    let bands: Vec<Band> = []
+    for orientation in shrink..=3 * shrink {
+        let part = area.band(down + shrink, orientation & 1, orientation >> 1)
+        let blocks = part.grid(width, height)
+        bands.push(Band { area: part, width, height, blocks, first_block: g.blocks })
+        g.blocks = g.blocks.saturating_add(blocks.count())
+    }
+    // B-14 and B-16.
+    let precincts = area.band(down, 0, 0).grid(ppx, ppy)
+    g.resolutions.push(Resolution {
+        component,
+        level,
+        ppx,
+        ppy,
+        xstep: c.xrsiz << down,
+        ystep: c.yrsiz << down,
+        precincts,
+        first_precinct: g.precincts,
+        bands,
+    })
+    g.precincts = g.precincts.saturating_add(precincts.count())
+}
+
+/// The code-blocks of a precinct in one of its bands (B.7).
+pub fn Resolution.precinct_blocks(r: Resolution, band: Band, precinct: u64) -> Grid {
+    let shrink = if r.level == 0 { 0 } else { 1 }
+    let width = r.ppx - shrink
+    let height = r.ppy - shrink
+    let x = r.precincts.x + precinct % r.precincts.across
+    let y = r.precincts.y + precinct / r.precincts.across
+    Area {
+        x0: std.num.max(band.area.x0, x << width),
+        y0: std.num.max(band.area.y0, y << height),
+        x1: std.num.min(band.area.x1, (x + 1) << width),
+        y1: std.num.min(band.area.y1, (y + 1) << height),
+    }.grid(band.width, band.height)
+}
+
+/// The number in the tile of the code-block in column `x` and row `y` of the band's grid.
+pub fn Band.block_number(b: Band, x: u64, y: u64) -> u64 {
+    b.first_block + (y - b.blocks.y) * b.blocks.across + (x - b.blocks.x)
+}
+
+/// The packets in the progression order of the COD (B.12.1).
+pub fn Geometry.packets(g: Geometry) -> Vec<Packet> {
+    let packets: Vec<Packet> = Vec.with_capacity(g.precincts * g.layers)
+    match g.progression {
+        LRCP => {
+            for layer in 0..g.layers {
+                for level in 0..=g.levels { g.add_layer(level, layer, mut packets) }
+            }
+        }
+        RLCP => {
+            for level in 0..=g.levels {
+                for layer in 0..g.layers { g.add_layer(level, layer, mut packets) }
+            }
+        }
+        _ => {
+            for a in g.anchors() {
+                for layer in 0..g.layers {
+                    packets.push(Packet {
+                        resolution: a.resolution,
+                        precinct: a.precinct,
+                        layer: layer.to_u32(),
+                    })
+                }
+            }
+        }
+    }
+    packets
+}
+
+/// A layer of all precincts of a resolution level, component after component.
+priv fn Geometry.add_layer(g: Geometry, level: u64, layer: u64, mut packets: Vec<Packet>) {
+    for component in 0..g.components {
+        let resolution = component * (g.levels + 1) + level
+        for precinct in 0..g.resolutions[resolution].precincts.count() {
+            packets.push(Packet {
+                resolution: resolution.to_u32(),
+                precinct: precinct.to_u32(),
+                layer: layer.to_u32(),
+            })
+        }
+    }
+}
+
+/// Where a progression that goes by position visits a precinct.
+@derive(Copy, Eq, Ord)
+priv struct Anchor {
+    key: (u64, u64, u64, u64)
+    resolution: u32
+    precinct: u32
+}
+
+/// The precincts in the order of RPCL, PCRL or CPRL. Each is visited at its
+/// first sample inside the tile, on the reference grid.
+priv fn Geometry.anchors(g: Geometry) -> Vec<Anchor> {
+    let anchors: Vec<Anchor> = Vec.with_capacity(g.precincts)
+    for resolution in 0..g.resolutions.len() {
+        let r = g.resolutions[resolution]
+        for precinct in 0..r.precincts.count() {
+            let px = r.precincts.x + precinct % r.precincts.across
+            let py = r.precincts.y + precinct / r.precincts.across
+            let x = std.num.max((px << r.ppx) * r.xstep, g.area.x0)
+            let y = std.num.max((py << r.ppy) * r.ystep, g.area.y0)
+            let key = match g.progression {
+                RPCL => (r.level, y, x, r.component),
+                PCRL => (y, x, r.component, r.level),
+                _ => (r.component, y, x, r.level),
+            }
+            anchors.push(Anchor {
+                key,
+                resolution: resolution.to_u32(),
+                precinct: precinct.to_u32(),
+            })
+        }
+    }
+    anchors.sort()
+    anchors
+}
+
+/// Whether the code-blocks of `other`, for the same image, are those of `g`.
+pub fn Geometry.has_same_blocks(g: Geometry, other: Geometry) -> bool {
+    for i in 0..g.resolutions.len() {
+        let bands = g.resolutions[i].bands
+        for k in 0..bands.len() {
+            let b = other.resolutions[i].bands[k]
+            if b.blocks.count() != 0 && (b.width != bands[k].width || b.height != bands[k].height) {
+                return false
+            }
+        }
+    }
+    true
+}

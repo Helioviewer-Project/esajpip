@@ -1,0 +1,82 @@
+/// Boxes in places they may and may not have.
+namespace j2k
+
+/// A box of type `kind` around `contents`.
+priv fn boxed(kind: str, contents: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be((contents.len() + 8).to_u32())
+    bytes.push_str(kind)
+    bytes.push_bytes(contents)
+    bytes
+}
+
+/// A box of type `kind` around the boxes `children`.
+priv fn superbox(kind: str, children: [Vec<u8>]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for c in children { bytes.push_bytes(c) }
+    boxed(kind, bytes)
+}
+
+/// What `check_placed` says of a `jp2h` box with these children.
+priv fn placed(children: [Vec<u8>]) -> str fails { Rejected } {
+    let data = superbox("jp2h", children)
+    let boxes = Siblings.top_level(data.len())
+    let .Some(b) = boxes.next(data)? else { return "no box" }
+    try {
+        if check_placed(data, b, 0)? { "with IPR" } else { "placed" }
+    } catch {
+        Rejected { reason, at } => "$reason at $at"
+    }
+}
+
+test "boxes copied into a JPX file keep to its places" {
+    let xml = boxed("xml ", b"<a/>")
+    let ipr = boxed("jp2i", b"")
+    let list = boxed("nlst", b"\x01\x00\x00\x00")
+    let fragments = boxed("flst", b"")
+    let to_ipr = superbox("cref", [b"jp2i".to_vec(), fragments.clone()])
+    // cref: Rtyp, then a Fragment List box.
+    let cases: Vec<(Vec<Vec<u8>>, str)> = [
+        ([xml.clone()], "placed"),
+        ([ipr.clone()], "with IPR"),
+        ([superbox("asoc", [list.clone(), xml.clone()])], "placed"),
+        ([superbox("asoc", [list.clone(), ipr])], "with IPR"),
+        ([superbox("asoc", [list.clone(), to_ipr.clone()])], "with IPR"),
+        ([superbox("asoc", [list.clone(), boxed("cref", b"xml ")])], "cref.contents at 28"),
+        ([superbox("asoc", [list.clone(), superbox("cref", [b"cref".to_vec(), fragments])])], "cref.nested at 28"),
+        ([to_ipr], "cref.placement at 8"),
+        ([superbox("asoc", [xml.clone()])], "asoc.children at 8"),
+        ([superbox("asoc", [superbox("grp ", []), xml.clone()])], "grp.placement at 16"),
+        // A `grp` is refused for its place before what is wrong in it.
+        ([superbox("asoc", [boxed("grp ", b"\x00\x00\x00"), xml.clone()])], "grp.placement at 16"),
+        ([superbox("asoc", [list.clone(), boxed("grp ", b"\x00\x00\x00")])], "box.framing at 36"),
+        ([superbox("asoc", [list, boxed("colr", b"")])], "colr.placement at 28"),
+        ([boxed("nlst", b"\x01\x00\x00")], "nlst.length at 8"),
+        ([boxed("nlst", b"\x00\x00\x00\x01")], "nlst.entry at 8"),
+        ([boxed("lbl ", b"a b")], "placed"),
+        ([boxed("lbl ", b"a/b")], "lbl.characters at 8"),
+        ([boxed("lbl ", b"\xC2\x85")], "lbl.characters at 8"),
+        ([boxed("lbl ", b"\xC2")], "lbl.characters at 8"),
+        ([superbox("drep", [superbox("gtso", [])])], "placed"),
+        ([superbox("gtso", [])], "gtso.placement at 8"),
+        ([superbox("drep", []), superbox("drep", [])], "drep.once at 16"),
+        ([boxed("pxfm", b""), boxed("pxfm", b"")], "pxfm.once at 16"),
+        ([boxed("jp2c", b"")], "box.nested-jp2c at 8"),
+        ([boxed("jpch", b"")], "box.nested-top-level at 8"),
+        ([boxed("uinf", b"")], "box.nested-top-level at 8"),
+        ([boxed("url ", b"")], "box.url-placement at 8"),
+        ([boxed("opct", b"\x00")], "opct.placement at 8"),
+        ([boxed("uuid", b"short")], "uuid.id at 8"),
+        ([superbox("asoc", [b"\x00\x00\x00\x09xml ".to_vec()])], "box.framing at 16"),
+    ]
+    for (children, expected) in cases { assert placed(children)? == expected }
+}
+
+test "superboxes nest 32 deep" {
+    let inner = boxed("free", b"")
+    for depth in 1..=32 {
+        inner = superbox("grp ", [inner])
+        let expected = if depth < 32 { "placed" } else { "box.depth-limit at 256" }
+        assert placed([inner.clone()])? == expected
+    }
+}

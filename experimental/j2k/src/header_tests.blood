@@ -1,0 +1,54 @@
+/// JP2 Header boxes with long contents.
+namespace j2k
+
+priv const RGB: str = "../tests/transcode/fixtures/kakadu/synthetic_rgb_129x129_CPRL_SOP_EPH.jp2"
+
+/// What `Header.read` says of the codestream of RGB with these boxes after an
+/// `ihdr` with this BPC, and the bytes it takes from the heap.
+priv fn outcome(bpc: u8, boxes: [Vec<u8>]) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let file = std.sys.Fs.read(RGB)?
+    let old = read_jp2(file, .Jpip)?
+    let children = Siblings.inside(check_jp2_tree(file, old)?.0, 0)
+    let .Some(first) = children.next(file)? else { return ("no ihdr", 0) }
+    let ihdr = first.whole().of(file).to_vec()
+    ihdr[18] = bpc
+    let all: Vec<Vec<u8>> = [ihdr]
+    for b in boxes { all.push(b.clone()) }
+    let data = superbox("jp2h", all)
+    data.push_bytes(old.whole().of(file))
+    let siblings = Siblings.top_level(data.len())
+    let .Some(jp2h) = siblings.next(data)? else { return ("no jp2h", 0) }
+    let .Some(jp2c) = siblings.next(data)? else { return ("no jp2c", 0) }
+    let before = std.perf.heap_bytes()
+    let reason = try {
+        let (header, _) = Header.read(data, jp2h, jp2c)?
+        if header.image.nc == 3 { "read" } else { "other" }
+    } catch {
+        Rejected { reason, .. } => reason
+    }
+    (reason, std.perf.heap_bytes() - before)
+}
+
+test "the size of a box does not set the memory it takes" {
+    provide { std.sys.SystemFs } {
+        let colr = boxed("colr", b"\x01\x00\x00\x00\x00\x00\x10")
+        let direct = b"\x00\x00\x00\x00"
+        let size: u64 = 1 << 20
+        let zeros: Vec<u8> = Vec.filled(size, 0)
+        let sevens: Vec<u8> = Vec.filled(size, 7)
+        let many: Vec<u8> = []
+        for _ in 0..size / 8 { many.push_bytes(b"\x00\x00\x00\x08free") }
+        let cases: Vec<(u8, Vec<Vec<u8>>, str)> = [
+            (255, [boxed("bpcc", sevens), colr.clone()], "bpcc.count"),
+            (7, [colr.clone(), boxed("cmap", zeros), boxed("pclr", b"\x00\x01\x01\x07\x00")], "cdef.missing"),
+            (7, [colr.clone(), boxed("cmap", direct)], "header.pclr-cmap"),
+            (7, [colr.clone(), boxed("free", zeros)], "read"),
+            (7, [colr, many], "read"),
+        ]
+        for (bpc, boxes, expected) in cases {
+            let (reason, taken) = outcome(bpc, boxes)?
+            assert reason == expected
+            assert taken < 64 << 10
+        }
+    }
+}

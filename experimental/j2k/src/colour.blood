@@ -1,0 +1,128 @@
+/// Colour Specification boxes (T.800 I.5.3.3, T.801 M.11.7.2).
+namespace j2k
+
+/// The first colour specification of a JP2 file, as far as the channels need it.
+@derive(Copy, Eq)
+priv struct Colourspace {
+    /// Its colours, or 0 when unknown.
+    colours: u64
+    rgb: bool
+    /// Whether it is given by EnumCS.
+    enumerated: bool
+}
+
+priv const ICC_HEADER_BYTES: u64 = 128
+priv const ICC_TAG_BYTES: u64 = 12
+priv const GRAY_TAGS: [str; 4] = ["desc", "kTRC", "wtpt", "cprt"]
+priv const RGB_TAGS: [str; 9] = [
+    "desc", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "wtpt", "cprt",
+]
+
+priv fn be32(data: [u8], at: u64) -> u64 { data.load_u32_be(at).to_u64() }
+
+/// The colours of a restricted ICC profile (T.800 Table I.9): Input or Display
+/// class, monochrome or matrix-based, with the tags ICC.1:1998-09 requires.
+priv fn check_icc(p: [u8], at: u64) -> u64 fails { Rejected } {
+    let n = p.len()
+    if n < ICC_HEADER_BYTES + 4 || be32(p, 0) != n || !p[36..40].eq("acsp") {
+        fail Rejected { reason: "colr.icc-header", at }
+    }
+    let gray = p[16..20].eq("GRAY")
+    if !(p[12..16].eq("scnr") || p[12..16].eq("mntr")) || !(gray || p[16..20].eq("RGB ")) {
+        fail Rejected { reason: "colr.icc-class", at }
+    }
+    if !p[20..24].eq("XYZ ") { fail Rejected { reason: "colr.icc-pcs", at } }
+    let count = be32(p, ICC_HEADER_BYTES)
+    let table = p[ICC_HEADER_BYTES + 4..]
+    if count > table.len() / ICC_TAG_BYTES { fail Rejected { reason: "colr.icc-tags", at } }
+    for i in 0..count {
+        let offset = be32(table, i * ICC_TAG_BYTES + 4)
+        let size = be32(table, i * ICC_TAG_BYTES + 8)
+        if offset > n || size > n - offset { fail Rejected { reason: "colr.icc-tags", at } }
+    }
+    let required: [str] = if gray { GRAY_TAGS } else { RGB_TAGS }
+    for tag in required {
+        let found = false
+        for i in 0..count {
+            let entry = i * ICC_TAG_BYTES
+            if table[entry..entry + 4].eq(tag) { found = true }
+        }
+        if !found { fail Rejected { reason: "colr.icc-tags", at } }
+    }
+    if gray { 1 } else { 3 }
+}
+
+/// A Colour Specification box: its fields, and the bytes after them.
+priv fn read_colr(data: [u8], b: BoxSpan) -> (j2k_wire.ColrHeader, [u8]) from { data } fails { j2k_wire.CodecError } {
+    let r = reader(data, b.payload, b.end)?
+    let header = j2k_wire.ColrHeader_decode(mut r)?
+    (header, data[r.byte_pos()..b.end])
+}
+
+/// Checks a `colr` box of a JP2 file. PREC and APPROX are ignored (I.5.3.3).
+/// Only the `first` one must be of a method T.800 defines.
+priv fn check_jp2_colr(data: [u8], b: BoxSpan, first: bool) -> Colourspace fails { Rejected } {
+    let at = b.start
+    let (header, rest) = read_colr(data, b) catch {
+        _ => fail Rejected { reason: "colr: shorter than its fields", at }
+    }
+    let enumcs = header.enumcs ?? 0
+    if header.meth == 1 && !rest.is_empty() { fail Rejected { reason: "colr.enumcs-length", at } }
+    if first {
+        if header.meth != 1 && header.meth != 2 { fail Rejected { reason: "colr.method", at } }
+        if header.meth == 1 && (enumcs < 16 || enumcs > 18) {
+            fail Rejected { reason: "colr.enumcs", at }
+        }
+    }
+    if header.meth == 2 {
+        let colours = check_icc(rest, at)?
+        return Colourspace { colours, rgb: colours == 3, enumerated: false }
+    }
+    if header.meth != 1 { return Colourspace { colours: 0, rgb: false, enumerated: false } }
+    // sRGB, greyscale and sYCC (Table I.10).
+    let colours = match enumcs {
+        16 | 18 => 3,
+        17 => 1,
+        _ => 0,
+    }
+    Colourspace { colours, rgb: enumcs == 16, enumerated: colours != 0 }
+}
+
+/// The EnumCS values of T.800 Table I.10 and T.801 Table M.25.
+priv fn is_jpx_enumcs(enumcs: u64) -> bool {
+    enumcs <= 1 || enumcs == 3 || enumcs == 4 || enumcs == 9 || (enumcs >= 11 && enumcs <= 26)
+}
+
+/// Checks the `colr` boxes of a JP2 file as the `jp2h` or a `cgrp` of a JPX
+/// file will hold them, with APPROX 1: at most one with METH 1 and one with
+/// METH 2 (T.801 M.11.7.1).
+pub fn check_jpx_colrs(data: [u8], boxes: [BoxSpan]) fails { Rejected } {
+    let enumerated = false
+    let profiled = false
+    for b in boxes {
+        let at = b.start
+        let (header, rest) = read_colr(data, b) catch {
+            _ => fail Rejected { reason: "colr: shorter than its fields", at }
+        }
+        let n = rest.len()
+        if header.meth == 1 {
+            let enumcs = header.enumcs ?? 0
+            // The parameters of CIELab and CIEJab (M.11.7.4), or none.
+            if n != 0 && !(enumcs == 14 && n == 28) && !(enumcs == 19 && n == 24) {
+                fail Rejected { reason: "colr.enumcs-length", at }
+            }
+            if !is_jpx_enumcs(enumcs) { fail Rejected { reason: "colr.enumcs", at } }
+            if enumerated { fail Rejected { reason: "colr.one-method", at } }
+            enumerated = true
+            continue
+        }
+        if n == 0 || (header.meth == 4 && n < 16) || (header.meth == 5 && n != 7) {
+            fail Rejected { reason: "colr.methdat-length", at }
+        }
+        if header.meth == 2 {
+            let _ = check_icc(rest, at)?
+            if profiled { fail Rejected { reason: "colr.one-method", at } }
+            profiled = true
+        }
+    }
+}

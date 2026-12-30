@@ -1,0 +1,83 @@
+/// The packet lengths in PLT marker segments (T.800 A.7.3), as the served
+/// profile requires them.
+namespace j2k
+
+/// The entries read so far.
+@derive(Copy)
+pub struct PacketLengths {
+    priv packets: u64
+    /// Whether the zero entries that may only follow the last packet began.
+    priv padded: bool
+    /// The marker segments and the bytes of the packets in the current tile-part.
+    priv segments: u64
+    priv sum: u64
+}
+
+pub fn PacketLengths.new() -> PacketLengths {
+    PacketLengths { packets: 0, padded: false, segments: 0, sum: 0 }
+}
+
+pub fn PacketLengths.start_part(mut p: PacketLengths) {
+    p.segments = 0
+    p.sum = 0
+}
+
+/// The value of an entry, or `.None` above 64 bits.
+priv fn value_of(entry: j2k_wire.Iplt) -> Option<u64> {
+    let value = entry.b0.bits
+    let groups = [
+        entry.b1, entry.b2, entry.b3, entry.b4, entry.b5, entry.b6, entry.b7, entry.b8,
+    ]
+    for g in groups {
+        let .Some(g) = g else { return .Some(value) }
+        value = value << 7 | g.bits
+    }
+    let .Some(last) = entry.b9 else { return .Some(value) }
+    if value > std.u64.MAX >> 7 { return .None }
+    .Some(value << 7 | last.bits)
+}
+
+/// The rule an entry of this value breaks, if any.
+priv fn PacketLengths.add(mut p: PacketLengths, entry: Option<u64>) -> Option<str> {
+    let .Some(value) = entry else { return .Some("plt.value-overflow") }
+    if value == 0 {
+        p.padded = true
+        return .None
+    }
+    if p.padded { return .Some("plt.padding-position") }
+    p.packets += 1
+    p.sum = p.sum.saturating_add(value)
+    .None
+}
+
+/// Reads a PLT marker segment. An entry that cannot be decoded is reported
+/// before any rule an earlier one breaks.
+pub fn PacketLengths.read_segment(mut p: PacketLengths, data: [u8], m: Marker) fails { Rejected } {
+    let broken: Option<str> = .None
+    try {
+        let r = reader(data, m.body, m.end)?
+        if j2k_wire.Zplt_decode(mut r)? != p.segments { broken = .Some("plt.zplt-sequence") }
+        if r.byte_pos() == m.end { fail j2k_wire.CodecError.InvalidLength }
+        while r.byte_pos() < m.end {
+            let value = value_of(j2k_wire.Iplt_decode(mut r)?)
+            if broken.is_none() { broken = p.add(value) }
+        }
+    } catch {
+        _ => fail Rejected { reason: "invalid PLT", at: m.start }
+    }
+    p.segments += 1
+    if broken is .Some(reason) { fail Rejected { reason: reason.clone(), at: m.start } }
+}
+
+/// The end of the header of the tile-part at `at`, with `size` bytes of packets.
+pub fn PacketLengths.finish_part(p: PacketLengths, size: u64, at: u64) fails { Rejected } {
+    if p.segments == 0 { fail Rejected { reason: "codestream.no-plt", at } }
+    if p.sum != size { fail Rejected { reason: "plt.coverage", at } }
+}
+
+/// The end of a codestream of `packets` packets, if they can be counted.
+pub fn PacketLengths.finish(p: PacketLengths, expected: Option<u64>, at: u64) fails { Rejected } {
+    let .Some(packets) = expected else { fail Rejected { reason: "codestream.packet-count", at } }
+    if p.padded && p.packets < packets { fail Rejected { reason: "plt.zero-length", at } }
+    if p.packets != packets { fail Rejected { reason: "plt.packet-count", at } }
+}

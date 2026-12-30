@@ -1,0 +1,392 @@
+/// The markers of a JPEG 2000 codestream (T.800 Annex A), read one at a time.
+namespace j2k
+
+pub const MARKER_SOC: u64 = 0xFF4F
+pub const MARKER_SIZ: u64 = 0xFF51
+pub const MARKER_COD: u64 = 0xFF52
+pub const MARKER_TLM: u64 = 0xFF55
+pub const MARKER_PLM: u64 = 0xFF57
+pub const MARKER_PLT: u64 = 0xFF58
+pub const MARKER_QCD: u64 = 0xFF5C
+pub const MARKER_QCC: u64 = 0xFF5D
+pub const MARKER_RGN: u64 = 0xFF5E
+priv const MARKER_PPM: u64 = 0xFF60
+priv const MARKER_PPT: u64 = 0xFF61
+pub const MARKER_CRG: u64 = 0xFF63
+pub const MARKER_COM: u64 = 0xFF64
+pub const MARKER_SOT: u64 = 0xFF90
+pub const MARKER_SOP: u64 = 0xFF91
+pub const MARKER_EPH: u64 = 0xFF92
+pub const MARKER_SOD: u64 = 0xFF93
+pub const MARKER_EOC: u64 = 0xFFD9
+
+pub const MARKER_BYTES: u64 = 2
+priv const SOT_BYTES: u64 = MARKER_BYTES + j2k_wire.SotSegment_MAX_BYTES
+priv const TILE_PART_LIMIT: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Marker {
+    pub code: u64
+    pub start: u64
+    /// The contents after the segment length, empty for a marker alone.
+    pub body: u64
+    pub end: u64
+}
+
+pub fn Marker.whole(m: Marker) -> Extent { Extent { start: m.start, end: m.end } }
+
+priv fn code_at(data: [u8], start: u64, limit: u64) -> u64 fails { Rejected } {
+    try {
+        let r = reader(data, start, limit)?
+        j2k_wire.MarkerCode_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "expected a marker", at: start }
+    }
+}
+
+priv fn is_marker(data: [u8], start: u64, limit: u64, code: u64) -> bool {
+    let found = try code_at(data, start, limit)
+    found is .Ok(c) && c == code
+}
+
+/// T.800 Table A.1: the markers no segment length follows.
+priv fn stands_alone(code: u64) -> bool {
+    (code >= 0xFF30 && code <= 0xFF3F)
+        || code == MARKER_SOC || code == MARKER_SOD || code == MARKER_EOC || code == MARKER_EPH
+}
+
+/// The marker at `start`, with its segment if it has one, within `limit`.
+priv fn marker_at(data: [u8], start: u64, limit: u64) -> Marker fails { Rejected } {
+    let code = code_at(data, start, limit)?
+    let after = start + MARKER_BYTES
+    if stands_alone(code) { return Marker { code, start, body: after, end: after } }
+    try {
+        let r = reader(data, after, limit)?
+        let length = j2k_wire.SegmentLength_decode(mut r)?
+        if length > limit - after { fail j2k_wire.CodecError.InvalidLength }
+        Marker { code, start, body: r.byte_pos(), end: after + length }
+    } catch {
+        _ => fail Rejected { reason: "marker segment overruns its header", at: start }
+    }
+}
+
+/// Table A.2: the codes with no place in the main header.
+priv fn is_misplaced_in_main(code: u64) -> bool {
+    code == MARKER_SOC || code == MARKER_SIZ || code == MARKER_SOD || code == MARKER_SOP
+        || code == MARKER_EPH || code == MARKER_PPT || code == MARKER_PLT
+}
+
+/// Table A.2: the codes with no place in a tile-part header.
+priv fn is_misplaced_in_tile(code: u64) -> bool {
+    code == MARKER_SOC || code == MARKER_SIZ || code == MARKER_SOP || code == MARKER_EPH
+        || code == MARKER_TLM || code == MARKER_PLM || code == MARKER_PPM || code == MARKER_CRG
+}
+
+priv fn decode_siz(data: [u8], m: Marker) -> Siz fails { j2k_wire.CodecError } {
+    let r = reader(data, m.body, m.end)?
+    let fixed = j2k_wire.SizFixed_decode(mut r)?
+    let components: Vec<j2k_wire.Component> = []
+    while r.byte_pos() < m.end { components.push(j2k_wire.Component_decode(mut r)?) }
+    if components.is_empty() || components.len() > 16_384 { fail .InvalidLength }
+    Siz { fixed, components }
+}
+
+/// The SIZ marker segment after the SOC at `start`.
+priv fn read_siz(data: [u8], span: Extent) -> (Siz, Marker) fails { Rejected } {
+    if !is_marker(data, span.start, span.end, MARKER_SOC) {
+        fail Rejected { reason: "codestream does not start with SOC", at: span.start }
+    }
+    let at = span.start + MARKER_BYTES
+    if !is_marker(data, at, span.end, MARKER_SIZ) {
+        fail Rejected { reason: "SOC is not followed by SIZ", at }
+    }
+    let m = marker_at(data, at, span.end) catch { _ => fail Rejected { reason: "truncated SIZ", at } }
+    let siz = decode_siz(data, m) catch { _ => fail Rejected { reason: "invalid SIZ", at } }
+    (siz, m)
+}
+
+/// The SOT marker segment at `at`.
+priv fn read_sot(data: [u8], at: u64, limit: u64) -> j2k_wire.SotSegment fails { Rejected } {
+    try {
+        let r = reader(data, at + MARKER_BYTES, limit)?
+        j2k_wire.SotSegment_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "invalid SOT", at }
+    }
+}
+
+/// How much of a codestream a `Codestream` checks.
+@derive(Copy, Eq)
+pub enum Reading {
+    /// What decoding the packets of any image takes. PLT stays opaque.
+    Packets
+    /// The same, with the image geometry and main header of the served profile.
+    PacketsJpip
+    /// The whole served profile, with its PLT marker segments.
+    Jpip
+}
+
+priv fn Reading.profile(reading: Reading) -> Profile { if reading == .Packets { .Jpeg2000 } else { .Jpip } }
+
+/// The next piece of a codestream.
+@derive(Copy)
+pub enum Item {
+    /// A marker segment of the main header, SIZ first.
+    Segment { marker: Marker }
+    /// A tile-part. `open_ended` is Psot = 0.
+    TilePart { open_ended: bool }
+    TileSegment { marker: Marker }
+    /// The packets of the tile-part.
+    TileData { data: Extent }
+    End
+}
+
+@derive(Copy, Eq)
+priv enum State { Start, MainHeader, TileHeader, BetweenParts, Done }
+
+/// A reader of the codestream in a span of a file. It goes past the first
+/// tile-part only in single-tile codestreams.
+pub struct Codestream {
+    priv reading: Reading
+    priv end: u64
+    priv state: State
+    priv at: u64
+    priv siz_marker: Marker
+    pub siz: Siz
+    pub cod: Option<j2k_wire.CodSegment>
+    priv has_qcd: bool
+    /// The tile-parts so far, and their number if TNsot gave it.
+    priv parts: u64
+    priv declared: u64
+    priv part_start: u64
+    priv part_end: u64
+    priv lengths: PacketLengths
+}
+
+pub fn Codestream.open(data: [u8], span: Extent, reading: Reading) -> Codestream fails { Rejected } {
+    let (siz, m) = read_siz(data, span)?
+    let profile = reading.profile()
+    siz.check(profile, false, m.start)?
+    if profile == .Jpip && !j2k_wire.SizFixed_Profile_is_valid(siz.fixed) {
+        fail Rejected { reason: "SIZ: Xsiz or Ysiz above 2,147,483,647 (Siz-Profile)", at: m.start }
+    }
+    Codestream {
+        reading,
+        end: span.end,
+        state: .Start,
+        at: m.start,
+        siz_marker: m,
+        siz,
+        cod: .None,
+        has_qcd: false,
+        parts: 0,
+        declared: 0,
+        part_start: 0,
+        part_end: 0,
+        lengths: PacketLengths.new(),
+    }
+}
+
+/// Reads `data`, the file `open` was given.
+pub fn Codestream.next(mut c: Codestream, data: [u8]) -> Item fails { Rejected } {
+    match c.state {
+        .Start => {
+            c.at = c.siz_marker.end
+            c.state = .MainHeader
+            .Segment(c.siz_marker)
+        }
+        .MainHeader | .BetweenParts => c.next_part_or_segment(data)?,
+        .TileHeader => c.next_in_tile_header(data)?,
+        .Done => .End,
+    }
+}
+
+pub fn Codestream.into_headers(move c: Codestream) -> (Siz, Option<j2k_wire.CodSegment>) {
+    let Codestream { siz, cod, .. } = c
+    (siz, cod)
+}
+
+priv fn Codestream.next_part_or_segment(mut c: Codestream, data: [u8]) -> Item fails { Rejected } {
+    let at = c.at
+    // SOT is read whole by start_part, and SOP has no place here.
+    let code = code_at(data, at, c.end)?
+    if code == MARKER_SOT { return c.start_part(data)? }
+    let m = if code == MARKER_SOP {
+        Marker { code, start: at, body: at + MARKER_BYTES, end: at + MARKER_BYTES }
+    } else { marker_at(data, at, c.end)? }
+    if code == MARKER_EOC {
+        c.finish(m)?
+        return .End
+    }
+    if c.state == .BetweenParts { fail Rejected { reason: "codestream.segment-after-sot", at } }
+    if is_misplaced_in_main(code) || c.reading != .Packets && !j2k_wire.MainMarkerCode_Profile_is_valid(code) {
+        fail Rejected { reason: "main.marker-code", at }
+    }
+    if code == MARKER_COD {
+        if c.cod.is_some() { fail Rejected { reason: "codestream.one-cod-before-sot", at } }
+        c.cod = .Some(c.read_cod(data, m)?)
+    } else if code == MARKER_QCD {
+        if c.has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at } }
+        c.has_qcd = true
+    }
+    c.at = m.end
+    .Segment(m)
+}
+
+priv fn Codestream.read_cod(c: Codestream, data: [u8], m: Marker) -> j2k_wire.CodSegment fails { Rejected } {
+    // The decoder starts at Lcod, which it checks against the parameters.
+    let cod = try {
+        let r = reader(data, m.start + MARKER_BYTES, m.end)?
+        j2k_wire.CodSegment_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "invalid COD", at: m.start }
+    }
+    check_cod(cod.body, c.reading != .Jpip, m.start)?
+    c.siz.check(c.reading.profile(), cod.body.sgcod.mct != 0, m.start)?
+    cod
+}
+
+priv fn Codestream.start_part(mut c: Codestream, data: [u8]) -> Item fails { Rejected } {
+    let at = c.at
+    if c.cod.is_none() { fail Rejected { reason: "codestream.one-cod-before-sot", at } }
+    if !c.has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at } }
+    let sot = read_sot(data, at, c.end)?
+    if c.reading == .Jpip && c.parts == TILE_PART_LIMIT {
+        fail Rejected { reason: "codestream.tile-part-limit", at }
+    }
+    let tiles = c.siz.tiles()
+    if sot.isot >= tiles { fail Rejected { reason: "sot.isot-range", at } }
+    if tiles != 1 && c.parts != 0 {
+        fail Rejected { reason: "only single-tile codestreams are supported", at }
+    }
+    if sot.tpsot != c.parts { fail Rejected { reason: "sot.tpsot-sequence", at } }
+    if sot.tnsot != 0 {
+        if sot.tpsot >= sot.tnsot { fail Rejected { reason: "sot.tpsot-below-tnsot", at } }
+        if c.declared != 0 && c.declared != sot.tnsot {
+            fail Rejected { reason: "sot.tnsot-inconsistent", at }
+        }
+        c.declared = sot.tnsot
+    }
+    let last = c.end - MARKER_BYTES
+    if sot.psot == 0 {
+        // A.4.2: the last tile-part, up to the EOC.
+        if c.end - at < SOT_BYTES + 2 * MARKER_BYTES || !is_marker(data, last, c.end, MARKER_EOC) {
+            fail Rejected { reason: "Psot = 0 but the codestream does not end with EOC", at }
+        }
+        c.part_end = last
+    } else {
+        if sot.psot > last - at { fail Rejected { reason: "tile-part overruns the codestream", at } }
+        c.part_end = at + sot.psot
+    }
+    c.parts += 1
+    c.part_start = at
+    c.lengths.start_part()
+    c.at = at + SOT_BYTES
+    c.state = .TileHeader
+    .TilePart(sot.psot == 0)
+}
+
+priv fn Codestream.next_in_tile_header(mut c: Codestream, data: [u8]) -> Item fails { Rejected } {
+    let at = c.at
+    let code = code_at(data, at, c.part_end)?
+    if code == MARKER_SOT || code == MARKER_EOC {
+        fail Rejected { reason: "tile-part header without SOD", at }
+    }
+    if code == MARKER_SOD {
+        let found = Extent { start: at + MARKER_BYTES, end: c.part_end }
+        if c.reading == .Jpip { c.lengths.finish_part(found.len(), c.part_start)? }
+        c.at = found.end
+        c.state = .BetweenParts
+        return .TileData(found)
+    }
+    if code == MARKER_SOP { fail Rejected { reason: "tile.marker-code", at } }
+    let m = marker_at(data, at, c.part_end)?
+    if is_misplaced_in_tile(code) || c.reading == .Jpip && !j2k_wire.TileMarkerCode_Profile_is_valid(code) {
+        fail Rejected { reason: "tile.marker-code", at }
+    }
+    if c.reading == .Jpip { c.lengths.read_segment(data, m)? }
+    c.at = m.end
+    .TileSegment(m)
+}
+
+/// The rules at the EOC.
+priv fn Codestream.finish(mut c: Codestream, eoc: Marker) fails { Rejected } {
+    let at = eoc.start
+    if c.parts == 0 { fail Rejected { reason: "codestream.no-tile-part", at } }
+    if eoc.end != c.end { fail Rejected { reason: "codestream.extent", at: eoc.end } }
+    if c.declared != 0 && c.declared != c.parts { fail Rejected { reason: "sot.tnsot-count", at } }
+    if c.reading == .Jpip && c.cod is .Some(cod) {
+        c.lengths.finish(packet_count(c.siz, cod.body), at)?
+    }
+    c.at = eoc.end
+    c.state = .Done
+}
+
+/// Checks the codestream in `span` against the served profile.
+pub fn check_served_codestream(data: [u8], span: Extent) fails { Rejected } {
+    let c = Codestream.open(data, span, .Jpip)?
+    while !(c.next(data)? is .End) {}
+}
+
+/// The multiple component transform of a COD: its fifth byte, after Scod, the
+/// progression order and the layers (T.800 Tables A.12 to A.14).
+priv fn mct_of(data: [u8], m: Marker) -> Option<bool> {
+    if m.end - m.body <= 4 || data[m.body + 4] > 1 { return .None }
+    .Some(data[m.body + 4] == 1)
+}
+
+/// Whether the main COD's transform holds in some tile, with the first SOT at
+/// `at`: the COD of a tile overrides it (T.800 A.6.1). It does where the
+/// tile-parts cannot be read.
+priv fn mct_in_tiles(data: [u8], first: u64, end: u64) -> bool {
+    let at = first
+    loop {
+        let m = marker_at(data, at, end) catch { Rejected { .. } => return true }
+        if m.code != MARKER_SOT { return m.code != MARKER_EOC }
+        let sot = read_sot(data, at, end) catch { Rejected { .. } => return true }
+        if sot.tpsot == 0 {
+            let mct: Option<bool> = .Some(true)
+            while m.code != MARKER_SOD {
+                m = marker_at(data, m.end, end) catch { Rejected { .. } => return true }
+                if m.code == MARKER_COD { mct = mct_of(data, m) }
+            }
+            if mct ?? true { return true }
+        }
+        if sot.psot == 0 { return false }
+        if sot.psot > end - at || m.end - at > sot.psot { return true }
+        at += sot.psot
+    }
+}
+
+/// What header boxes describe of a codestream: SIZ, and whether a component
+/// transform is used. The other marker segments stay opaque.
+priv fn read_main_header(data: [u8], span: Extent) -> (Siz, bool) fails { Rejected } {
+    let (siz, m) = read_siz(data, span)?
+    siz.check_header(false, m.start)?
+    let cod: Option<u64> = .None
+    let has_qcd = false
+    let mct = false
+    loop {
+        m = marker_at(data, m.end, span.end)?
+        let at = m.start
+        if m.code == MARKER_SOT { break }
+        if m.code == MARKER_EOC { fail Rejected { reason: "codestream.no-tile-part", at } }
+        if is_misplaced_in_main(m.code) { fail Rejected { reason: "main.marker-code", at } }
+        if m.code == MARKER_COD {
+            if cod.is_some() { fail Rejected { reason: "codestream.one-cod-before-sot", at } }
+            let .Some(used) = mct_of(data, m) else { fail Rejected { reason: "invalid COD", at } }
+            mct = used
+            cod = .Some(at)
+        } else if m.code == MARKER_QCD {
+            if has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at } }
+            has_qcd = true
+        }
+    }
+    let .Some(cod) = cod else {
+        fail Rejected { reason: "codestream.one-cod-before-sot", at: m.start }
+    }
+    if !has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at: m.start } }
+    mct = mct && mct_in_tiles(data, m.start, span.end)
+    siz.check_header(mct, cod)?
+    (siz, mct)
+}

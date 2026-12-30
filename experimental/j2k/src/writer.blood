@@ -1,0 +1,166 @@
+/// Markers and boxes on a `BitWriter`. A call fails only on a value its
+/// field cannot hold.
+namespace j2k
+
+/// The longest marker segment, from its length on.
+priv const SEGMENT_LIMIT: u64 = 65_535
+/// The bytes of a box header without and with XLBox (T.800 I.4).
+priv const BOX_HEADER_BYTES: u64 = 8
+priv const LONG_HEADER_BYTES: u64 = 16
+
+pub fn write_marker(mut w: j2k_wire.BitWriter, code: u64) fails { j2k_wire.CodecError } {
+    j2k_wire.MarkerCode_encode(code, mut w, .Check)?
+}
+
+pub fn write_cod(mut w: j2k_wire.BitWriter, cod: j2k_wire.CodSegment) fails { j2k_wire.CodecError } {
+    write_marker(mut w, MARKER_COD)?
+    j2k_wire.CodSegment_encode(cod, mut w, .Check)?
+}
+
+/// Starts the only tile-part of the only tile. `end_tile_part` takes the returned position.
+pub fn begin_tile_part(mut w: j2k_wire.BitWriter) -> u64 fails { j2k_wire.CodecError } {
+    let start = w.byte_pos()
+    write_marker(mut w, MARKER_SOT)?
+    let sot = j2k_wire.SotSegment {
+        lsot: j2k_wire.SotSegment_MAX_BYTES,
+        isot: 0,
+        psot: 0,
+        tpsot: 0,
+        tnsot: 1,
+    }
+    j2k_wire.SotSegment_encode(sot, mut w, .Check)?
+    start
+}
+
+/// Sets Psot, the 4 bytes after the marker, Lsot and Isot (T.800 A.4.2).
+pub fn end_tile_part(mut w: j2k_wire.BitWriter, start: u64) fails { j2k_wire.CodecError } {
+    let pos = w.byte_pos()
+    if start > pos || pos - start < SOT_BYTES + MARKER_BYTES { fail .InvalidLength }
+    w.patch_uint_be(start + 6, pos - start, 4)?
+}
+
+/// The bytes of a packet length in a PLT marker segment, 7 bits each.
+priv fn length_bytes(length: u64) -> u64 { (64 - (length | 1).leading_zeros() + 6) / 7 }
+
+/// Byte `i` of a packet length in a PLT marker segment, if it has that many.
+priv fn length_byte(length: u64, i: u64) -> Option<j2k_wire.IpltByte> {
+    let bytes = length_bytes(length)
+    if i >= bytes { return .None }
+    .Some(j2k_wire.IpltByte { bits: (length >> (7 * (bytes - 1 - i))) & 0x7F })
+}
+
+/// The PLT entry of a packet of `length` bytes.
+priv fn length_entry(length: u64) -> j2k_wire.Iplt {
+    j2k_wire.Iplt {
+        b0: length_byte(length, 0) ?? j2k_wire.IpltByte { bits: 0 },
+        b1: length_byte(length, 1),
+        b2: length_byte(length, 2),
+        b3: length_byte(length, 3),
+        b4: length_byte(length, 4),
+        b5: length_byte(length, 5),
+        b6: length_byte(length, 6),
+        b7: length_byte(length, 7),
+        b8: length_byte(length, 8),
+        // Only a length of 2^63 or more has a tenth byte.
+        b9: if length_byte(length, 9) is .Some(last) { .Some(j2k_wire.IpltByteLast { bits: last.bits }) } else { .None },
+    }
+}
+
+/// Writes the lengths of all packets of the tile-part, in as few PLT marker
+/// segments as they take (T.800 A.7.3). A packet has at least one byte.
+pub fn write_plt(mut w: j2k_wire.BitWriter, lengths: [u64]) fails { j2k_wire.CodecError } {
+    if lengths.any({ n => n == 0 }) { fail .InvalidValue }
+    let first: u64 = 0
+    let zplt: u64 = 0
+    while first < lengths.len() {
+        // Lplt counts itself, Zplt and the entries.
+        let size: u64 = 3
+        let end = first
+        while end < lengths.len() && size + length_bytes(lengths[end]) <= SEGMENT_LIMIT {
+            size += length_bytes(lengths[end])
+            end += 1
+        }
+        write_marker(mut w, MARKER_PLT)?
+        j2k_wire.SegmentLength_encode(size, mut w, .Check)?
+        j2k_wire.Zplt_encode(zplt, mut w, .Check)?
+        for length in lengths[first..end] {
+            j2k_wire.Iplt_encode(length_entry(length), mut w, .Check)?
+        }
+        first = end
+        zplt += 1
+    }
+}
+
+/// Starts a box. `end_box` takes the returned position.
+pub fn begin_box(mut w: j2k_wire.BitWriter, kind: u64) -> u64 fails { j2k_wire.CodecError } {
+    let start = w.byte_pos()
+    write_box_header(mut w, kind, 0)?
+    start
+}
+
+/// Sets LBox, the first 4 bytes. The box must fit in it.
+pub fn end_box(mut w: j2k_wire.BitWriter, start: u64) fails { j2k_wire.CodecError } {
+    let pos = w.byte_pos()
+    if start > pos || pos - start < BOX_HEADER_BYTES { fail .InvalidLength }
+    w.patch_uint_be(start, pos - start, 4)?
+}
+
+/// Writes the header of a box with `size` bytes of contents.
+pub fn write_box_header(mut w: j2k_wire.BitWriter, kind: u64, size: u64) fails { j2k_wire.CodecError } {
+    if size > std.u64.MAX - LONG_HEADER_BYTES { fail .InvalidLength }
+    let header = if size > std.u32.MAX.to_u64() - BOX_HEADER_BYTES {
+        j2k_wire.BoxHeader { lbox: 1, tbox: kind, xlbox: .Some(size + LONG_HEADER_BYTES) }
+    } else { j2k_wire.BoxHeader { lbox: size + BOX_HEADER_BYTES, tbox: kind, xlbox: .None } }
+    j2k_wire.BoxHeader_encode(header, mut w, .Check)?
+}
+
+pub fn write_signature(mut w: j2k_wire.BitWriter) { w.write_bytes(SIGNATURE_BOX) }
+
+/// A File Type box (T.800 I.5.2, T.801 M.8).
+pub fn write_ftyp(mut w: j2k_wire.BitWriter, header: j2k_wire.FtypHeader, compatible: [u64]) fails { j2k_wire.CodecError } {
+    if compatible.is_empty() { fail .InvalidLength }
+    let start = begin_box(mut w, BOX_FTYP)?
+    j2k_wire.FtypHeader_encode(header, mut w, .Check)?
+    for brand in compatible { j2k_wire.Brand_encode(brand, mut w, .Check)? }
+    end_box(mut w, start)?
+}
+
+/// A Fragment List box of one fragment (T.801 M.11.3.1).
+pub fn write_flst(mut w: j2k_wire.BitWriter, fragment: j2k_wire.Fragment) fails { j2k_wire.CodecError } {
+    let start = begin_box(mut w, BOX_FLST)?
+    j2k_wire.FragmentCount_encode(1, mut w, .Check)?
+    j2k_wire.Fragment_encode(fragment, mut w, .Check)?
+    end_box(mut w, start)?
+}
+
+/// A Number List box (T.801 M.11.12).
+pub fn write_nlst(mut w: j2k_wire.BitWriter, entries: [j2k_wire.NlstEntry]) fails { j2k_wire.CodecError } {
+    if entries.is_empty() { fail .InvalidLength }
+    let start = begin_box(mut w, BOX_NLST)?
+    for entry in entries { j2k_wire.NlstEntry_encode(entry, mut w, .Check)? }
+    end_box(mut w, start)?
+}
+
+/// A URL box for `location` (T.800 I.7.3.2).
+pub fn write_url(mut w: j2k_wire.BitWriter, location: [u8]) fails { j2k_wire.CodecError } {
+    let start = begin_box(mut w, BOX_URL)?
+    j2k_wire.UrlHeader_encode(j2k_wire.UrlHeader { vers: 0, flag: 0 }, mut w, .Check)?
+    w.write_bytes(location)
+    w.write_byte(0)
+    end_box(mut w, start)?
+}
+
+/// A Reader Requirements box without vendor features (T.801 M.11.1).
+pub fn write_rreq(
+    mut w: j2k_wire.BitWriter, header: j2k_wire.RreqHeader, features: [j2k_wire.RreqStandardFeature],
+) fails { j2k_wire.CodecError } {
+    let ml = header.fuam.len()
+    if header.nsf != features.len() || header.dcm.len() != ml || features.any({ f => f.sm.len() != ml }) {
+        fail .InvalidLength
+    }
+    let start = begin_box(mut w, BOX_RREQ)?
+    j2k_wire.RreqHeader_encode(header, mut w, .Check)?
+    for feature in features { j2k_wire.RreqStandardFeature_encode(feature, mut w, .Check)? }
+    j2k_wire.FeatureCount_encode(0, mut w, .Check)?
+    end_box(mut w, start)?
+}

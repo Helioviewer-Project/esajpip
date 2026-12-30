@@ -1,0 +1,279 @@
+/// Where boxes may be, and the contents of those the tools copy as read.
+namespace j2k
+
+/// The most boxes the tools follow inside one another.
+priv const DEPTH_LIMIT: u64 = 32
+
+/// The rules that hold in JP2 and JPX files, for a box in a superbox if `nested`.
+priv fn check_common(data: [u8], b: BoxSpan, nested: bool) fails { Rejected } {
+    let at = b.start
+    if nested {
+        match b.kind {
+            BOX_SIGNATURE => fail Rejected { reason: "file.one-signature", at },
+            BOX_FTYP => fail Rejected { reason: "file.one-ftyp", at },
+            BOX_JP2H | BOX_UINF => fail Rejected { reason: "box.nested-top-level", at },
+            _ => {}
+        }
+    }
+    if b.kind == BOX_UUID && b.end - b.payload < j2k_wire.UuidId_MAX_BYTES {
+        fail Rejected { reason: "uuid.id", at }
+    }
+    if b.kind == BOX_ULST { check_uuid_list(data, b)? }
+}
+
+/// T.800 I.7.3.1: NU, then as many UUIDs.
+priv fn check_uuid_list(data: [u8], b: BoxSpan) fails { Rejected } {
+    let reason = "ulst.nu-count"
+    let (count, first) = try {
+        let r = reader(data, b.payload, b.end)?
+        let count = j2k_wire.UuidCount_decode(mut r)?
+        (count, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason, at: b.start }
+    }
+    if b.end - first != count * j2k_wire.UuidId_MAX_BYTES { fail Rejected { reason, at: b.start } }
+}
+
+/// The `url` box of a `uinf` box (T.800 I.7.3.2).
+priv fn check_url(data: [u8], b: BoxSpan) fails { Rejected } {
+    let at = b.start
+    let text = try {
+        let r = reader(data, b.payload, b.end)?
+        let _ = j2k_wire.UrlHeader_decode(mut r)?
+        r.byte_pos()
+    } catch {
+        _ => fail Rejected {
+            reason: if b.end - b.payload < j2k_wire.UrlHeader_MAX_BYTES { "url.terminator" }
+                else { "url.version-flags" },
+            at,
+        }
+    }
+    let nul = data.find_byte(text, b.end, 0)
+    if nul == b.end { fail Rejected { reason: "url.terminator", at } }
+    if nul + 1 != b.end { fail Rejected { reason: "box.extent", at } }
+    if !std.bytes.is_valid_utf8(data[text..nul]) { fail Rejected { reason: "url.utf8", at } }
+}
+
+/// The next box in a superbox.
+priv fn next_child(mut children: Siblings, data: [u8]) -> Option<BoxSpan> fails { Rejected } {
+    children.next(data) catch { Rejected { at, .. } => fail Rejected { reason: "box.framing", at } }
+}
+
+/// T.800 I.7.3: a `ulst` box, then a `url` box.
+priv fn check_uinf(data: [u8], uinf: BoxSpan) fails { Rejected } {
+    let reason = "uinf.contents"
+    let has_list = false
+    let has_url = false
+    let children = Siblings.inside(uinf, 0)
+    while next_child(mut children, data)? is .Some(b) {
+        if b.kind == BOX_ULST {
+            if has_list || has_url { fail Rejected { reason, at: b.start } }
+            has_list = true
+        } else if b.kind == BOX_URL {
+            if has_url { fail Rejected { reason, at: b.start } }
+            has_url = true
+        }
+    }
+    if !has_list || !has_url { fail Rejected { reason, at: uinf.start } }
+}
+
+/// Checks a box of a JP2 file whose superbox is a `parent`, 0 at the top level
+/// (T.800 Figure I.1). Returns whether there is an IPR box in it.
+priv fn check_jp2_box(data: [u8], b: BoxSpan, parent: u64) -> bool fails { Rejected } {
+    let at = b.start
+    check_common(data, b, parent != 0)?
+    if b.kind == BOX_URL && parent == BOX_UINF { check_url(data, b)? }
+    if b.kind == BOX_UINF { check_uinf(data, b)? }
+    let home = match b.kind {
+        BOX_BPCC | BOX_COLR | BOX_PCLR | BOX_CMAP | BOX_CDEF | BOX_RES => BOX_JP2H,
+        BOX_RESC | BOX_RESD => BOX_RES,
+        BOX_ULST | BOX_URL => BOX_UINF,
+        _ => parent,
+    }
+    if home != parent {
+        let reason = if home == BOX_JP2H && parent == 0 { "box.top-level" }
+            else if b.kind == BOX_URL { "box.url-placement" }
+            else { "box.containment" }
+        fail Rejected { reason, at }
+    }
+    if b.kind == BOX_JP2C && parent != 0 { fail Rejected { reason: "box.nested-jp2c", at } }
+    if b.kind == BOX_JP2I { return true }
+    let has_ipr = false
+    if b.kind == BOX_JP2H || b.kind == BOX_RES || b.kind == BOX_UINF {
+        let children = Siblings.inside(b, 0)
+        while next_child(mut children, data)? is .Some(child) {
+            if check_jp2_box(data, child, b.kind)? { has_ipr = true }
+        }
+    }
+    has_ipr
+}
+
+/// Checks where the boxes of a JP2 file are, whose codestream box is `jp2c`.
+/// Returns its `jp2h` box, and whether the file has an IPR box.
+priv fn check_jp2_tree(data: [u8], jp2c: BoxSpan) -> (BoxSpan, bool) fails { Rejected } {
+    let header: Option<BoxSpan> = .None
+    let headers: u64 = 0
+    let has_signature = false
+    let has_ftyp = false
+    let has_ipr = false
+    let boxes = Siblings.top_level(data.len())
+    while boxes.next(data)? is .Some(b) {
+        match b.kind {
+            BOX_SIGNATURE => {
+                if has_signature { fail Rejected { reason: "file.one-signature", at: b.start } }
+                has_signature = true
+            }
+            BOX_FTYP => {
+                if has_ftyp { fail Rejected { reason: "file.one-ftyp", at: b.start } }
+                has_ftyp = true
+            }
+            BOX_JP2H => {
+                if header.is_none() { header = .Some(b) }
+                headers += 1
+            }
+            _ => {}
+        }
+        if check_jp2_box(data, b, 0)? { has_ipr = true }
+    }
+    (one_header(header, headers, jp2c, data.len())?, has_ipr)
+}
+
+/// The only `jp2h` box, the first of `count`, before the codestream (T.800 I.5.3).
+pub fn one_header(header: Option<BoxSpan>, count: u64, jp2c: BoxSpan, at: u64) -> BoxSpan fails { Rejected } {
+    let .Some(jp2h) = header else { fail Rejected { reason: "jp2.one-jp2h", at } }
+    if count != 1 { fail Rejected { reason: "jp2.one-jp2h", at } }
+    if jp2h.start > jp2c.start { fail Rejected { reason: "jp2h.position", at } }
+    jp2h
+}
+
+/// The boxes that one box copied into a JPX file holds.
+@derive(Copy)
+priv struct Placement {
+    has_ipr: bool
+    has_drep: bool
+    has_gtso: bool
+}
+
+/// Checks a box of a JP2 file as a child of a `parent` box in a JPX file, 0 at
+/// the top level (T.801 M.11). `parent` is 0 or `jplh`, and the box a `jp2h` or
+/// a `res` box. Returns whether there is an IPR box in it.
+pub fn check_placed(data: [u8], b: BoxSpan, parent: u64) -> bool fails { Rejected } {
+    let seen = Placement { has_ipr: false, has_drep: false, has_gtso: false }
+    check_jpx_box(data, b, parent, if parent == 0 { 0 } else { 1 }, mut seen)?
+    seen.has_ipr
+}
+
+/// The rule that keeps a box of this kind out of a `parent` box. Only the
+/// superboxes that can hold others here matter as a parent.
+priv fn misplaced(kind: u64, parent: u64) -> Option<str> {
+    let allowed = match kind {
+        BOX_JP2C => return .Some("box.nested-jp2c"),
+        BOX_DTBL | BOX_RREQ | BOX_COMP | BOX_JCLX | BOX_JPCH | BOX_JPLH | BOX_FTBL | BOX_J2CX =>
+            return .Some("box.nested-top-level"),
+        BOX_FLST => return .Some("box.flst-placement"),
+        BOX_URL => return .Some("box.url-placement"),
+        BOX_CGRP => return .Some("cgrp.placement"),
+        BOX_OPCT => return .Some("opct.placement"),
+        BOX_CREG => return .Some("creg.placement"),
+        BOX_COPT => return .Some("copt.placement"),
+        BOX_INST => return .Some("inst.placement"),
+        BOX_J2CI => return .Some("j2ci.placement"),
+        BOX_JLXI => return .Some("jlxi.placement"),
+        BOX_COLR => (BOX_JP2H, "colr.placement"),
+        BOX_CREF => (BOX_ASOC, "cref.placement"),
+        BOX_GTSO => (BOX_DREP, "gtso.placement"),
+        _ => return .None,
+    }
+    if parent == allowed.0 { .None } else { .Some(allowed.1) }
+}
+
+priv fn check_jpx_box(data: [u8], b: BoxSpan, parent: u64, depth: u64, mut seen: Placement) fails { Rejected } {
+    let at = b.start
+    check_common(data, b, depth > 0)?
+    if misplaced(b.kind, parent) is .Some(reason) { fail Rejected { reason: reason.clone(), at } }
+    match b.kind {
+        BOX_JP2I => seen.has_ipr = true,
+        BOX_DREP => {
+            if seen.has_drep { fail Rejected { reason: "drep.once", at } }
+            seen.has_drep = true
+        }
+        BOX_GTSO => {
+            if seen.has_gtso { fail Rejected { reason: "gtso.once", at } }
+            seen.has_gtso = true
+        }
+        BOX_NLST => check_number_list(data, b)?,
+        BOX_LBL => {
+            if !is_label(data[b.payload..b.end]) { fail Rejected { reason: "lbl.characters", at } }
+        }
+        BOX_CREF => {
+            if referenced_type(data, b)? == BOX_JP2I { seen.has_ipr = true }
+        }
+        _ => {}
+    }
+    if b.kind != BOX_JP2H && b.kind != BOX_RES && b.kind != BOX_ASOC && b.kind != BOX_DREP && b.kind != BOX_GRP {
+        return
+    }
+    if depth >= DEPTH_LIMIT { fail Rejected { reason: "box.depth-limit", at } }
+    let count: u64 = 0
+    let has_pxfm = false
+    let children = Siblings.inside(b, 0)
+    while next_child(mut children, data)? is .Some(child) {
+        // T.801 M.11.25.
+        if child.kind == BOX_GRP && b.kind == BOX_ASOC && count == 0 {
+            fail Rejected { reason: "grp.placement", at: child.start }
+        }
+        if child.kind == BOX_PXFM && b.kind == BOX_JP2H {
+            if has_pxfm { fail Rejected { reason: "pxfm.once", at: child.start } }
+            has_pxfm = true
+        }
+        check_jpx_box(data, child, b.kind, depth + 1, mut seen)?
+        count += 1
+    }
+    if b.kind == BOX_ASOC && count < 2 { fail Rejected { reason: "asoc.children", at } }
+}
+
+/// T.801 M.11.12: the rendered result, codestreams and compositing layers.
+priv fn check_number_list(data: [u8], b: BoxSpan) fails { Rejected } {
+    let n = b.end - b.payload
+    if n == 0 || n % j2k_wire.NlstEntry_MAX_BYTES != 0 {
+        fail Rejected { reason: "nlst.length", at: b.start }
+    }
+    try {
+        let r = reader(data, b.payload, b.end)?
+        while r.byte_pos() < b.end { let _ = j2k_wire.NlstEntry_decode(mut r)? }
+    } catch {
+        _ => fail Rejected { reason: "nlst.entry", at: b.start }
+    }
+}
+
+priv const NOT_IN_LABELS: [u8; 5] = b"/;?:#"
+
+/// Whether `text` is UTF-8 without the characters T.801 M.11.13 excludes.
+priv fn is_label(text: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(text) { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        if c <= 0x1F || c == 0x7F || NOT_IN_LABELS.any({ x => x == c }) { return false }
+        // U+0080 to U+009F.
+        if c == 0xC2 && text[i + 1] <= 0x9F { return false }
+    }
+    true
+}
+
+/// The box type a `cref` box refers to, with one `flst` box after it (T.801 M.11.4).
+priv fn referenced_type(data: [u8], b: BoxSpan) -> u64 fails { Rejected } {
+    let at = b.start
+    let kind = try {
+        let r = reader(data, b.payload, b.end)?
+        j2k_wire.CrefType_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "cref.contents", at }
+    }
+    let children = Siblings.inside(b, j2k_wire.CrefType_MAX_BYTES)
+    let found = children.next(data) catch { Rejected { .. } => .None }
+    if !(found is .Some(list) && list.kind == BOX_FLST && list.end == b.end) {
+        fail Rejected { reason: "cref.contents", at }
+    }
+    if kind == BOX_CREF { fail Rejected { reason: "cref.nested", at } }
+    kind
+}

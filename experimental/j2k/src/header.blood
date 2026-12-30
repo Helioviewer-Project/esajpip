@@ -1,0 +1,395 @@
+/// The JP2 Header box (T.800 I.5.3), alone and against its codestream.
+namespace j2k
+
+priv const RESERVED: u64 = 65_535
+
+/// What the header says about the channels, and the fields the tools copy.
+pub struct Header {
+    pub image: j2k_wire.Ihdr
+    /// The bit depth of each component: the contents of `bpcc`.
+    priv depths: Option<[u8]>
+    priv colour: Option<Colourspace>
+    /// The bit depth of each palette column.
+    priv palette: Option<Vec<u64>>
+    priv mapping: Option<Mapping>
+    priv channels: Option<Vec<j2k_wire.CdefEntry>>
+}
+
+/// Whether the codestream has an opacity or a premultiplied opacity channel,
+/// `typ` 1 or 2 (T.800 Table I.16).
+pub fn Header.has_channel_type(h: Header, typ: u64) -> bool {
+    let .Some(channels) = h.channels else { return false }
+    channels.any { c => c.typ == typ }
+}
+
+/// The first bytes of a box, enough for a type that ends in unknown bytes.
+priv fn capped(b: BoxSpan, bytes: u64) -> u64 { std.num.min(b.end, b.payload + bytes) }
+
+priv fn read_ihdr(data: [u8], b: BoxSpan) -> j2k_wire.Ihdr fails { Rejected } {
+    let at = b.start
+    let image = try {
+        let r = reader(data, b.payload, capped(b, j2k_wire.Ihdr_MAX_BYTES))?
+        j2k_wire.Ihdr_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "ihdr: shorter than its fields, or a field out of range", at }
+    }
+    if image.c != 7 { fail Rejected { reason: "ihdr.c", at } }
+    if !image.extra.is_empty() { fail Rejected { reason: "ihdr.extent", at } }
+    image
+}
+
+/// The bit depths in a `bpcc` box, a byte each.
+priv fn read_bpcc(data: [u8], b: BoxSpan) -> [u8] from { data } fails { Rejected } {
+    if b.payload == b.end { fail Rejected { reason: "bpcc: empty", at: b.start } }
+    for at in b.payload..b.end {
+        let _ = depth_at(data, at, b.end) catch { _ => fail Rejected { reason: "bpcc: reserved bit depth", at } }
+    }
+    b.contents().of(data)
+}
+
+priv fn depth_at(data: [u8], at: u64, end: u64) -> u64 fails { j2k_wire.CodecError } {
+    let r = reader(data, at, end)?
+    j2k_wire.BitDepth_decode(mut r)?
+}
+
+/// The bit depths of the palette columns. Each value is padded with zero bits
+/// to whole bytes (I.5.3.4).
+priv fn read_pclr(data: [u8], b: BoxSpan) -> Vec<u64> fails { Rejected } {
+    let at = b.start
+    let (counts, first) = try {
+        let r = reader(data, b.payload, b.end)?
+        let counts = j2k_wire.PclrCounts_decode(mut r)?
+        (counts, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "pclr: no NE and NPC, or one out of range", at }
+    }
+    let depths: Vec<u64> = []
+    for i in 0..counts.npc {
+        if first + i == b.end { fail Rejected { reason: "pclr: shorter than its NPC bit depths", at } }
+        depths.push(depth_at(data, first + i, b.end) catch {
+            _ => fail Rejected { reason: "pclr: reserved bit depth", at }
+        })
+    }
+    let entries = data[first + counts.npc..b.end]
+    let entry: u64 = 0
+    for d in depths { entry += value_bytes(d) }
+    if entries.len() != entry * counts.ne { fail Rejected { reason: "pclr.entries-length", at } }
+    let next: u64 = 0
+    for _ in 0..counts.ne {
+        for d in depths {
+            let used = (d & 0x7F) + 1 - 8 * (value_bytes(d) - 1)
+            if entries[next].to_u64() >> used != 0 { fail Rejected { reason: "pclr.padding", at } }
+            next += value_bytes(d)
+        }
+    }
+    depths
+}
+
+/// The bytes of a palette value of this bit depth.
+priv fn value_bytes(depth: u64) -> u64 { (depth & 0x7F) / 8 + 1 }
+
+/// The entries of a `cmap` box, whose number is not limited by the box itself.
+@derive(Copy)
+priv struct Mapping { data: [u8], at: BoxSpan }
+
+priv fn Mapping.len(m: Mapping) -> u64 { (m.at.end - m.at.payload) / j2k_wire.CmapEntry_MAX_BYTES }
+
+priv fn Mapping.entry(m: Mapping, i: u64) -> j2k_wire.CmapEntry fails { Rejected } {
+    let at = m.at.payload + i * j2k_wire.CmapEntry_MAX_BYTES
+    try {
+        let r = reader(m.data, at, m.at.end)?
+        j2k_wire.CmapEntry_decode(mut r)?
+    } catch {
+        _ => fail Rejected { reason: "cmap: invalid entry", at }
+    }
+}
+
+priv fn read_cmap(data: [u8], b: BoxSpan) -> Mapping from { data } fails { Rejected } {
+    let n = b.end - b.payload
+    if n == 0 || n % j2k_wire.CmapEntry_MAX_BYTES != 0 {
+        fail Rejected { reason: "cmap: not a whole number of entries", at: b.start }
+    }
+    let mapping = Mapping { data, at: b }
+    for i in 0..mapping.len() {
+        let entry = mapping.entry(i)?
+        if entry.mtyp == 0 && entry.pcol != 0 {
+            fail Rejected { reason: "cmap.pcol-zero", at: b.payload + i * j2k_wire.CmapEntry_MAX_BYTES }
+        }
+    }
+    mapping
+}
+
+priv fn read_cdef(data: [u8], b: BoxSpan) -> Vec<j2k_wire.CdefEntry> fails { Rejected } {
+    let (count, first) = try {
+        let r = reader(data, b.payload, b.end)?
+        let count = j2k_wire.CdefCount_decode(mut r)?
+        (count, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "cdef: no N, or N is 0", at: b.start }
+    }
+    if (b.end - first) / j2k_wire.CdefEntry_MAX_BYTES < count {
+        fail Rejected { reason: "cdef: shorter than its N entries", at: b.start }
+    }
+    let entries: Vec<j2k_wire.CdefEntry> = []
+    let at = first
+    for _ in 0..count {
+        entries.push(try {
+            let r = reader(data, at, b.end)?
+            j2k_wire.CdefEntry_decode(mut r)?
+        } catch {
+            _ => fail Rejected { reason: "cdef: invalid entry", at }
+        })
+        at += j2k_wire.CdefEntry_MAX_BYTES
+    }
+    check_pairs(entries, b.start)?
+    check_opacity(entries, b.start)?
+    if at != b.end { fail Rejected { reason: "cdef.extent", at: b.start } }
+    entries
+}
+
+/// Whether two neighbours of the sorted `keys` name different channels, the
+/// low 16 bits, for the same thing.
+priv fn has_conflict(mut keys: Vec<u64>) -> bool {
+    keys.sort_u64()
+    for i in 1..std.num.max(keys.len(), 1) {
+        if keys[i] != keys[i - 1] && keys[i] >> 16 == keys[i - 1] >> 16 { return true }
+    }
+    false
+}
+
+/// No two channels with the same type and association (T.800 I.5.3.6).
+priv fn check_pairs(entries: [j2k_wire.CdefEntry], at: u64) fails { Rejected } {
+    let keys = [
+        e.typ << 32 | e.asoc << 16 | e.cn for e in entries if e.typ != RESERVED && e.asoc != RESERVED
+    ]
+    if has_conflict(mut keys) { fail Rejected { reason: "cdef.pairs", at } }
+}
+
+/// At most one opacity channel for each colour. One for the whole image,
+/// association 0, stands for every colour.
+priv fn check_opacity(entries: [j2k_wire.CdefEntry], at: u64) fails { Rejected } {
+    let keys: Vec<u64> = []
+    let whole: Option<u64> = .None
+    for e in entries {
+        if (e.typ != 1 && e.typ != 2) || e.asoc == RESERVED { continue }
+        if e.asoc == 0 { whole = .Some(e.cn) }
+        keys.push(e.asoc << 16 | e.cn)
+    }
+    let broken = if whole is .Some(cn) {
+        keys.any { k => k & 0xFFFF != cn }
+    } else { has_conflict(mut keys) }
+    if broken { fail Rejected { reason: "cdef.opacity", at } }
+}
+
+priv fn check_res(data: [u8], b: BoxSpan) fails { Rejected } {
+    let found = false
+    let children = Siblings.inside(b, 0)
+    while children.next(data)? is .Some(child) {
+        if child.kind != BOX_RESC && child.kind != BOX_RESD { continue }
+        let at = child.start
+        found = true
+        let resolution = try {
+            let r = reader(data, child.payload, capped(child, j2k_wire.Resolution_MAX_BYTES))?
+            j2k_wire.Resolution_decode(mut r)?
+        } catch {
+            _ => fail Rejected {
+                reason: "res: resc or resd shorter than its fields, or a field out of range",
+                at,
+            }
+        }
+        if !resolution.extra.is_empty() { fail Rejected { reason: "res.extent", at } }
+    }
+    if !found { fail Rejected { reason: "res.resc-resd", at: b.start } }
+}
+
+/// The children of a `jp2h` box, in the order and number I.5.3 allows.
+priv fn read_children(data: [u8], jp2h: BoxSpan) -> Option<Header> from { data } fails { Rejected } {
+    let children = Siblings.inside(jp2h, 0)
+    let .Some(first) = children.next(data)? else { return .None }
+    if first.kind != BOX_IHDR { fail Rejected { reason: "jp2h.ihdr-first", at: first.start } }
+    let h = Header {
+        image: read_ihdr(data, first)?,
+        depths: .None,
+        colour: .None,
+        palette: .None,
+        mapping: .None,
+        channels: .None,
+    }
+    let has_resolution = false
+    let after_colours = false
+    while children.next(data)? is .Some(b) {
+        let at = b.start
+        if b.kind == BOX_COLR {
+            if after_colours { fail Rejected { reason: "jp2h.colr-contiguous", at } }
+            let colour = check_jp2_colr(data, b, h.colour.is_none())?
+            if h.colour.is_none() { h.colour = .Some(colour) }
+            continue
+        }
+        if h.colour.is_some() { after_colours = true }
+        match b.kind {
+            // A later one is ignored, but must be valid.
+            BOX_IHDR => {
+                let _ = read_ihdr(data, b)?
+            }
+            BOX_BPCC => {
+                if h.depths.is_some() { fail Rejected { reason: "header.one-bpcc", at } }
+                h.depths = .Some(read_bpcc(data, b)?)
+            }
+            BOX_PCLR => {
+                if h.palette.is_some() { fail Rejected { reason: "header.one-pclr", at } }
+                h.palette = .Some(read_pclr(data, b)?)
+            }
+            BOX_CMAP => {
+                if h.mapping.is_some() { fail Rejected { reason: "header.one-cmap", at } }
+                h.mapping = .Some(read_cmap(data, b)?)
+            }
+            BOX_CDEF => {
+                if h.channels.is_some() { fail Rejected { reason: "header.one-cdef", at } }
+                h.channels = .Some(read_cdef(data, b)?)
+            }
+            BOX_RES => {
+                if has_resolution { fail Rejected { reason: "header.one-res", at } }
+                has_resolution = true
+                check_res(data, b)?
+            }
+            _ => {}
+        }
+    }
+    .Some(h)
+}
+
+/// The number of channels: those of the mapping, or the components.
+priv fn Header.channel_count(h: Header) -> u64 {
+    if h.mapping is .Some(m) { m.len() } else { h.image.nc }
+}
+
+/// Whether the samples of channel `cn` are signed: those of the component or
+/// palette column it comes from. False where the boxes do not say.
+priv fn Header.is_signed(h: Header, cn: u64) -> bool fails { Rejected } {
+    let component = cn
+    if h.mapping is .Some(mapping) {
+        if cn >= mapping.len() { return false }
+        let e = mapping.entry(cn)?
+        if e.mtyp == 1 {
+            let .Some(palette) = h.palette else { return false }
+            return e.pcol < palette.len() && palette[e.pcol] >= 128
+        }
+        component = e.cmp
+    }
+    if h.image.bpc != 255 { return h.image.bpc >= 128 }
+    let .Some(depths) = h.depths else { return false }
+    component < depths.len() && depths[component] >= 128
+}
+
+/// The channel definitions against the colours and the component transform (I.5.3.6).
+priv fn Header.check_channels(h: Header, colour: Colourspace, mct: bool, at: u64) fails { Rejected } {
+    let colours = colour.colours
+    // Red, green and blue as channels 0, 1 and 2.
+    let in_place = [false, false, false]
+    if h.channels is .Some(channels) {
+        let defined: Vec<bool> = Vec.filled(65_536, false)
+        let count: u64 = 0
+        let given: u64 = 0
+        for e in channels {
+            if (e.typ == 1 || e.typ == 2) && h.is_signed(e.cn)? {
+                fail Rejected { reason: "cdef.opacity-signed", at }
+            }
+            if e.asoc != 0 && e.asoc != RESERVED && colours != 0 && e.asoc > colours {
+                fail Rejected { reason: "cdef.asoc", at }
+            }
+            if !defined[e.cn] { count += 1 }
+            defined[e.cn] = true
+            if e.typ != 0 || e.asoc == 0 { continue }
+            if e.asoc <= colours { given |= 1 << (e.asoc - 1) }
+            if e.asoc <= 3 && e.cn == e.asoc - 1 { in_place[e.cn] = true }
+        }
+        if mct && !(colour.rgb && in_place[0] && in_place[1] && in_place[2]) {
+            fail Rejected { reason: "jp2.mct-colourspace", at }
+        }
+        let all: u64 = (1 << colours) - 1
+        if count != h.channel_count() || given != all { fail Rejected { reason: "cdef.complete", at } }
+    } else if mct && !colour.rgb {
+        fail Rejected { reason: "jp2.mct-colourspace", at }
+    }
+}
+
+/// The channels against the colours of the first `colr` (I.5.3.3, I.5.3.6).
+priv fn Header.check_colours(h: Header, colour: Colourspace, at: u64) fails { Rejected } {
+    if colour.colours == 0 { return }
+    if h.channels is .Some(channels) {
+        let in_order = true
+        for e in channels {
+            if e.typ != 0 || e.asoc != e.cn + 1 { in_order = false }
+            if colour.enumerated && e.typ == 0 && h.is_signed(e.cn)? {
+                fail Rejected { reason: "colr.signed", at }
+            }
+        }
+        if in_order { fail Rejected { reason: "cdef.redundant", at } }
+        return
+    }
+    let count = h.channel_count()
+    if count > colour.colours { fail Rejected { reason: "cdef.missing", at } }
+    if count < colour.colours { fail Rejected { reason: "colr.channels", at } }
+    for cn in 0..count {
+        if colour.enumerated && h.is_signed(cn)? { fail Rejected { reason: "colr.signed", at } }
+    }
+}
+
+/// The boxes against each other.
+priv fn Header.check_boxes(h: Header, at: u64) -> Colourspace fails { Rejected } {
+    let nc = h.image.nc
+    // I.5.3.2: `bpcc` gives the bit depths exactly when BPC does not.
+    if (h.image.bpc == 255) != h.depths.is_some() { fail Rejected { reason: "ihdr.bpcc", at } }
+    let .Some(colour) = h.colour else { fail Rejected { reason: "jp2h.colr", at } }
+    if h.palette.is_some() != h.mapping.is_some() { fail Rejected { reason: "header.pclr-cmap", at } }
+    if h.depths is .Some(depths) && depths.len() != nc { fail Rejected { reason: "bpcc.count", at } }
+    if h.mapping is .Some(mapping) {
+        let columns = if h.palette is .Some(palette) { palette.len() } else { 0 }
+        let has_column = true
+        for i in 0..mapping.len() {
+            let e = mapping.entry(i)?
+            if e.cmp >= nc { fail Rejected { reason: "cmap.component", at } }
+            if e.mtyp == 1 && e.pcol >= columns { has_column = false }
+        }
+        if !has_column { fail Rejected { reason: "cmap.palette-column", at } }
+    }
+    if h.channels is .Some(channels) {
+        let count = h.channel_count()
+        if channels.any({ e => e.cn >= count }) { fail Rejected { reason: "cdef.channel", at } }
+    }
+    colour
+}
+
+/// The boxes against SIZ.
+priv fn Header.check_siz(h: Header, siz: Siz, at: u64) fails { Rejected } {
+    let s = siz.fixed
+    if is_part2(s.rsiz) { fail Rejected { reason: "jp2.rsiz", at } }
+    if h.image.height != s.ysiz - s.yosiz { fail Rejected { reason: "ihdr.height", at } }
+    if h.image.width != s.xsiz - s.xosiz { fail Rejected { reason: "ihdr.width", at } }
+    if h.image.nc != s.csiz { fail Rejected { reason: "ihdr.nc", at } }
+    let same = true
+    let first = component_depth(siz.components[0])
+    for i in 0..siz.components.len() {
+        let depth = component_depth(siz.components[i])
+        if depth != first { same = false }
+        if h.depths is .Some(depths) && depths[i].to_u64() != depth { fail Rejected { reason: "bpcc.depth", at } }
+    }
+    if h.image.bpc != (if same { first } else { 255 }) { fail Rejected { reason: "ihdr.bpc", at } }
+}
+
+/// Ssiz, which has the coding of a bit depth.
+priv fn component_depth(c: j2k_wire.Component) -> u64 { c.depthMinus1 | (if c.isSigned { 128 } else { 0 }) }
+
+/// Reads a `jp2h` box and checks it against the codestream in `jp2c`, whose SIZ
+/// it returns too.
+pub fn Header.read(data: [u8], jp2h: BoxSpan, jp2c: BoxSpan) -> (Header, Siz) from { data } fails { Rejected } {
+    let at = jp2h.start
+    let parsed = read_children(data, jp2h)?
+    let (siz, mct) = read_main_header(data, jp2c.contents())?
+    let .Some(h) = parsed else { fail Rejected { reason: "jp2h.ihdr-first", at } }
+    let colour = h.check_boxes(at)?
+    h.check_channels(colour, mct, at)?
+    h.check_siz(siz, at)?
+    h.check_colours(colour, at)?
+    (h, siz)
+}

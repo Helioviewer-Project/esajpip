@@ -1,0 +1,94 @@
+/// The JP2 files of the corpus of JPEG 2000 vectors.
+namespace j2k
+
+priv const CORPUS: str = "../tests/vectors/j2k"
+
+/// The rule that keeps `data` out of the served profile, if any.
+priv fn broken_rule(data: [u8]) -> Option<str> {
+    try {
+        let jp2c = read_jp2(data, .Jpip)?
+        check_jp2_header(data, jp2c)?
+        check_served_codestream(data, jp2c.contents())?
+        .None
+    } catch {
+        Rejected { reason, .. } => .Some(reason)
+    }
+}
+
+test "JP2 vectors break the rules their manifest gives" {
+    provide { std.sys.SystemFs } {
+        let served: u64 = 0
+        let rejected: u64 = 0
+        for line in std.sys.Fs.read_text("$CORPUS/manifest.tsv")?.lines() {
+            let fields = line.split("\t")
+            if fields[1] != "jp2" { continue }
+            let rule = broken_rule(std.sys.Fs.read("$CORPUS/${fields[0]}")?)
+            // The rules of the standards, and those of the served profile.
+            let reasons: Vec<str> = [fields[4].clone(), fields[8].clone()]
+            if rule is .Some(reason) {
+                rejected += 1
+                assert reasons.contains(reason) || reasons.contains("decode")
+            } else {
+                served += 1
+                // Readers ignore MinV, PREC and APPROX.
+                assert fields[3] == "valid" || fields[8] == "file.ftyp-minor"
+            }
+        }
+        assert served > 50 && rejected > 300
+    }
+}
+
+/// A copy of `data` with `bytes` at `at`.
+priv fn patched(data: [u8], at: u64, bytes: [u8]) -> Vec<u8> {
+    let copy = data.to_vec()
+    for i in 0..bytes.len() { copy[at + i] = bytes[i] }
+    copy
+}
+
+test "a truncated file is rejected at every length" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("$CORPUS/jp2.jp2")?
+        assert broken_rule(data).is_none()
+        for n in 0..data.len() { assert broken_rule(data[..n]).is_some() }
+        let jp2c = read_jp2(data, .Jpip)?
+        let stream = jp2c.contents()
+        for end in stream.start..stream.end {
+            let cut = try check_served_codestream(data, Extent { start: stream.start, end })
+            assert cut.is_err()
+        }
+    }
+}
+
+test "PREC, APPROX and MinV of a JP2 file are ignored" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("$CORPUS/jp2.jp2")?
+        let boxes = Siblings.top_level(data.len())
+        let fields: Vec<u64> = []
+        while boxes.next(data)? is .Some(b) {
+            if b.kind == BOX_FTYP { fields.push(b.payload + 7) }
+            if b.kind != BOX_JP2H { continue }
+            let children = Siblings.inside(b, 0)
+            while children.next(data)? is .Some(child) {
+                if child.kind == BOX_COLR {
+                    fields.push(child.payload + 1)
+                    fields.push(child.payload + 2)
+                }
+            }
+        }
+        assert fields.len() >= 3
+        for at in fields { assert broken_rule(patched(data, at, [5])).is_none() }
+    }
+}
+
+test "empty jp2h and empty jp2c reports missing SOC first" {
+    let bytes = written({ mut w =>
+        write_signature(mut w)
+        write_ftyp(mut w, j2k_wire.FtypHeader { brand: BRAND_JP2, minor: 0 }, [BRAND_JP2])?
+        write_box_header(mut w, BOX_JP2H, 0)?
+        write_box_header(mut w, BOX_JP2C, 0)?
+    })?
+    let jp2h = BoxSpan { kind: BOX_JP2H, start: 32, payload: 40, end: 40, open_ended: false }
+    let jp2c = BoxSpan { kind: BOX_JP2C, start: 40, payload: 48, end: 48, open_ended: false }
+    let r = try Header.read(bytes, jp2h, jp2c)
+    assert r is .Err(Rejected { reason: "codestream does not start with SOC", at: 48 })
+}

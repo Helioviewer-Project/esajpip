@@ -1,0 +1,149 @@
+/// JPEG 2000 box framing (T.800 I.4) and byte spans within one file.
+namespace j2k
+
+/// Files and outputs stay within a C `int`, as the server requires.
+pub const FILE_LIMIT: u64 = 2_147_483_647
+
+/// Why an input breaks a rule, and the offset of the fault.
+pub struct Rejected {
+    pub reason: str
+    pub at: u64
+}
+
+/// An error in words.
+pub struct Failed { pub message: str }
+
+pub fn Rejected.to_failed(r: Rejected) -> Failed { Failed { message: "${r.reason} at ${r.at}" } }
+
+/// What an output is for.
+@derive(Copy, Eq)
+pub enum Profile {
+    /// The profile the JPIP server serves.
+    Jpip
+    Jpeg2000
+}
+
+/// The bytes `start..end` of a file.
+@derive(Copy, Eq)
+pub struct Extent {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Extent.len(e: Extent) -> u64 { e.end - e.start }
+
+pub fn Extent.of(e: Extent, data: [u8]) -> [u8] { data[e.start..e.end] }
+
+@derive(Copy, Eq)
+pub struct BoxSpan {
+    pub kind: u64
+    pub start: u64
+    pub payload: u64
+    pub end: u64
+    /// Whether the box is written with LBox = 0, up to the end of the file.
+    pub open_ended: bool
+}
+
+pub fn BoxSpan.whole(b: BoxSpan) -> Extent { Extent { start: b.start, end: b.end } }
+
+pub fn BoxSpan.contents(b: BoxSpan) -> Extent { Extent { start: b.payload, end: b.end } }
+
+pub const BOX_ASOC: u64 = 0x6173_6F63
+pub const BOX_BPCC: u64 = 0x6270_6363
+pub const BOX_CDEF: u64 = 0x6364_6566
+pub const BOX_CGRP: u64 = 0x6367_7270
+pub const BOX_CMAP: u64 = 0x636D_6170
+pub const BOX_COLR: u64 = 0x636F_6C72
+priv const BOX_COMP: u64 = 0x636F_6D70
+priv const BOX_COPT: u64 = 0x636F_7074
+priv const BOX_CREF: u64 = 0x6372_6566
+priv const BOX_CREG: u64 = 0x6372_6567
+priv const BOX_DREP: u64 = 0x6472_6570
+pub const BOX_DTBL: u64 = 0x6474_626C
+pub const BOX_FLST: u64 = 0x666C_7374
+pub const BOX_FREE: u64 = 0x6672_6565
+pub const BOX_FTBL: u64 = 0x6674_626C
+pub const BOX_FTYP: u64 = 0x6674_7970
+priv const BOX_GRP: u64 = 0x6772_7020
+priv const BOX_GTSO: u64 = 0x6774_736F
+pub const BOX_IHDR: u64 = 0x6968_6472
+priv const BOX_INST: u64 = 0x696E_7374
+priv const BOX_J2CI: u64 = 0x6A32_6369
+priv const BOX_J2CX: u64 = 0x6A32_6378
+priv const BOX_JCLX: u64 = 0x6A63_6C78
+priv const BOX_JLXI: u64 = 0x6A6C_7869
+pub const BOX_JP2C: u64 = 0x6A70_3263
+pub const BOX_JP2H: u64 = 0x6A70_3268
+pub const BOX_JP2I: u64 = 0x6A70_3269
+pub const BOX_JPCH: u64 = 0x6A70_6368
+pub const BOX_JPLH: u64 = 0x6A70_6C68
+pub const BOX_LBL: u64 = 0x6C62_6C20
+pub const BOX_NLST: u64 = 0x6E6C_7374
+priv const BOX_OPCT: u64 = 0x6F70_6374
+pub const BOX_PCLR: u64 = 0x7063_6C72
+priv const BOX_PXFM: u64 = 0x7078_666D
+pub const BOX_RES: u64 = 0x7265_7320
+pub const BOX_RESC: u64 = 0x7265_7363
+priv const BOX_RESD: u64 = 0x7265_7364
+pub const BOX_RREQ: u64 = 0x7272_6571
+pub const BOX_SIGNATURE: u64 = 0x6A50_2020
+priv const BOX_UINF: u64 = 0x7569_6E66
+priv const BOX_ULST: u64 = 0x756C_7374
+pub const BOX_URL: u64 = 0x7572_6C20
+priv const BOX_UUID: u64 = 0x7575_6964
+pub const BOX_XML: u64 = 0x786D_6C20
+
+pub const BRAND_JP2: u64 = 0x6A70_3220
+pub const BRAND_JPX: u64 = 0x6A70_7820
+pub const BRAND_JPXB: u64 = 0x6A70_7862
+
+/// A bit reader over `start..end` of `data`.
+priv fn reader(data: [u8], start: u64, end: u64) -> j2k_wire.BitReader from { data } fails { j2k_wire.CodecError } {
+    let r = j2k_wire.BitReader.from_slice(data)
+    r.set_window(start, end)?
+    r
+}
+
+/// The boxes that follow one another in a file or in a superbox.
+@derive(Copy)
+pub struct Siblings {
+    priv at: u64
+    priv end: u64
+    priv open_ended: bool
+}
+
+pub fn Siblings.top_level(size: u64) -> Siblings {
+    Siblings { at: 0, end: size, open_ended: true }
+}
+
+/// The children of `parent`, from `skip` bytes into its contents.
+pub fn Siblings.inside(parent: BoxSpan, skip: u64) -> Siblings {
+    Siblings { at: parent.payload + skip, end: parent.end, open_ended: parent.open_ended }
+}
+
+/// The next box, or `.None` where the container ends exactly.
+pub fn Siblings.next(mut s: Siblings, data: [u8]) -> Option<BoxSpan> fails { Rejected } {
+    if s.at == s.end { return .None }
+    let start = s.at
+    let room = s.end - start
+    let (header, payload) = try {
+        let r = reader(data, start, s.end)?
+        let header = j2k_wire.BoxHeader_decode(mut r)?
+        (header, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "invalid or truncated box header", at: start }
+    }
+    // I.4: only the last box of the file may leave its length open, and a box
+    // inside a superbox only if the superbox does too.
+    let open_ended = header.lbox == 0
+    if open_ended && !s.open_ended {
+        fail Rejected {
+            reason: "LBox = 0 inside a box that does not run to the end of the file",
+            at: start,
+        }
+    }
+    let length = if open_ended { room } else { header.xlbox ?? header.lbox }
+    if length > room { fail Rejected { reason: "box overruns its container", at: start } }
+    s.at = start + length
+    .Some(BoxSpan { kind: header.tbox, start, payload, end: s.at, open_ended })
+}

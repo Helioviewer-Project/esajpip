@@ -1,0 +1,8 @@
+/// JPEG 2000 files and codestreams for the tools: reading, rules, geometry and writing.
+Package {
+    name: "j2k"
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "j2k_wire", source: .Path { path: "../j2k_wire" } }
+    ]
+}
