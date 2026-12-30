@@ -1,0 +1,18 @@
+/// `hv_merge`: merges JP2 files into a JPX file for JHelioviewer and the JPIP server.
+Package {
+    name: "merge"
+    entry: "merge.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "j2k_wire", source: .Path { path: "../j2k_wire" } }
+        Dep { name: "j2k", source: .Path { path: "../j2k" } }
+        Dep {
+            name: "transcode"
+            source: .Path { path: "../transcode" }
+            caps: [.Env, .Fs, .Process]
+            allow_ffi: true
+        }
+    ]
+}

@@ -5,6 +5,7 @@ Workspace {
         "j2k",
         "j2k_wire",
         "jpip",
+        "merge",
         "transcode",
     ]
 }

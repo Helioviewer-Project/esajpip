@@ -1,0 +1,202 @@
+/// The JPX file: the headers, codestreams and XML boxes of JP2 files, one
+/// after the other. Only the first input and the current one are open.
+namespace merge
+
+/// The bytes kept for the Reader Requirements box, which is written last. Its
+/// seven features take 36 at most, and a `free` box fills the rest.
+priv const RREQ_SPACE: u64 = 44
+priv const LINK_LIMIT: u64 = 65_535
+/// The codestreams and layers an `nlst` box can number (T.801 Table M.42).
+priv const INPUT_LIMIT: u64 = 0xFF_FFFF
+priv const NLST_CODESTREAM: u64 = 1
+priv const NLST_LAYER: u64 = 2
+
+// Standard features (T.801 Table M.14).
+priv const NO_EXTENSIONS: u64 = 1
+priv const SEVERAL_CODESTREAMS: u64 = 2
+priv const PROFILE_1: u64 = 4
+priv const NO_PROFILE: u64 = 5
+priv const OPACITY: u64 = 9
+priv const PREMULTIPLIED: u64 = 10
+priv const LINKED: u64 = 15
+
+/// The JPX file: what has been written, and what waits.
+priv struct Progress {
+    written: u64
+    pending: j2k_wire.BitWriter
+    /// Bit i is set if the file needs feature i.
+    features: u64
+}
+
+/// Writes `bytes` after what waits.
+priv fn Progress.flush_with(mut p: Progress, output: transcode.Output, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls } fails { j2k.Failed }
+{
+    p.written += p.pending.byte_pos() + bytes.len()
+    if p.written > j2k.FILE_LIMIT {
+        fail j2k.Failed { message: "file.size-limit: output larger than INT_MAX bytes" }
+    }
+    output.write(p.pending.view_of())?
+    output.write(bytes)?
+    p.pending.clear()
+}
+
+/// Merges the inputs of `job` into its output.
+priv fn merge(job: Job)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls } fails { j2k.Failed }
+{
+    let before = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(job.output))
+    let replaced: Option<std.sys.FileId> = if before is .Ok(s) { s.file_id() } else { .None }
+    let output = transcode.Output.create(job.output, .None)?
+    let written = try write_file(job, replaced, output)
+    if written is .Err(e) { fail output.abort(e) }
+    output.commit()?
+}
+
+priv fn write_file(job: Job, replaced: Option<std.sys.FileId>, output: transcode.Output)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls } fails { j2k.Failed }
+{
+    if job.inputs.is_empty() { fail j2k.Failed { message: "no JP2 input files" } }
+    if job.linked && job.inputs.len() > LINK_LIMIT {
+        fail j2k.Failed { message: "a linked JPX file holds at most 65,535 links" }
+    }
+    if job.inputs.len() > INPUT_LIMIT {
+        fail j2k.Failed { message: "a JPX file holds at most 16,777,215 input files" }
+    }
+    write_boxes(job, replaced, output) catch {
+        j2k.Failed { message } => fail j2k.Failed { message },
+        j2k.Rejected { reason, at } => fail j2k.Rejected { reason, at }.to_failed(),
+        _ => fail j2k.Failed { message: "the output cannot be encoded" },
+    }
+}
+
+priv fn write_boxes(job: Job, replaced: Option<std.sys.FileId>, output: transcode.Output)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls }
+    fails { j2k.Failed, j2k.Rejected, j2k_wire.CodecError }
+{
+    let p = Progress { written: 0, pending: j2k_wire.BitWriter.new(), features: 1 << NO_EXTENSIONS }
+    if job.inputs.len() > 1 { p.features |= 1 << SEVERAL_CODESTREAMS }
+    if job.linked { p.features |= 1 << LINKED }
+    j2k.write_signature(mut p.pending)
+    // T.801 M.8.
+    let compatible: Vec<u64> = [j2k.BRAND_JPX]
+    if !job.linked {
+        compatible.push(j2k.BRAND_JP2)
+        compatible.push(j2k.BRAND_JPXB)
+    }
+    j2k.write_ftyp(mut p.pending, j2k_wire.FtypHeader { brand: j2k.BRAND_JPX, minor: 1 }, compatible)?
+    let rreq = p.pending.byte_pos()
+    p.pending.write_zero_bits(8 * RREQ_SPACE)
+
+    let map = map_input(job.inputs[0], replaced)?
+    defer map.close() ?? ()
+    let first = read_source(job.inputs[0], map.view_of(), job)?
+    check_first(first)?
+    write_jp2h(mut p.pending, first)?
+    write_input(mut p, output, job, 0, first, first)?
+    for i in 1..job.inputs.len() {
+        let map = map_input(job.inputs[i], replaced)?
+        defer map.close() ?? ()
+        let s = read_source(job.inputs[i], map.view_of(), job)?
+        check_later(s, first)?
+        write_input(mut p, output, job, i, s, first)?
+    }
+    if job.linked { write_links(mut p.pending, job.inputs)? }
+    p.flush_with(output, [])?
+    output.patch(rreq, requirements(p.features)?)?
+}
+
+/// Writes the headers, the codestream and the XML box of input `i`.
+priv fn write_input(mut p: Progress, output: transcode.Output, job: Job, i: u64, s: Source, first: Source)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls }
+    fails { j2k.Failed, j2k_wire.CodecError }
+{
+    if s.header.has_channel_type(1) { p.features |= 1 << OPACITY }
+    if s.header.has_channel_type(2) { p.features |= 1 << PREMULTIPLIED }
+    if s.rsiz == 2 { p.features |= 1 << PROFILE_1 }
+    if s.rsiz == 0 { p.features |= 1 << NO_PROFILE }
+    write_headers(mut p.pending, s, first)?
+    let span = s.jp2c.contents()
+    if job.linked {
+        let ftbl = j2k.begin_box(mut p.pending, j2k.BOX_FTBL)?
+        j2k.write_flst(mut p.pending, j2k_wire.Fragment { off: span.start, len: span.len(), dr: i + 1 })?
+        j2k.end_box(mut p.pending, ftbl)?
+    } else if job.transcode is .Some(precincts) {
+        let jp2c = j2k.begin_box(mut p.pending, j2k.BOX_JP2C)?
+        transcode.transcode_codestream(s.data, span, precincts, .Jpip, mut p.pending) catch {
+            j2k.Failed { message } => fail j2k.Failed { message: "${s.path}: $message" }
+        }
+        j2k.end_box(mut p.pending, jp2c)?
+    } else {
+        j2k.write_box_header(mut p.pending, j2k.BOX_JP2C, span.len())?
+        p.flush_with(output, span.of(s.data))?
+    }
+    if s.xml is .Some(b) { write_xml(mut p.pending, s, b, i, job.transcode.is_some())? }
+    p.flush_with(output, [])?
+}
+
+/// Writes the XML box of input `i`, associated with its codestream and its
+/// compositing layer (T.801 M.11.11). Transcoded output has it up to its first
+/// NUL, as `hv_transcode` does.
+priv fn write_xml(
+    mut w: j2k_wire.BitWriter, s: Source, b: j2k.BoxSpan, i: u64, cut: bool,
+) fails { j2k_wire.CodecError } {
+    let end = if cut { s.data.find_byte(b.payload, b.end, 0) } else { b.end }
+    let asoc = j2k.begin_box(mut w, j2k.BOX_ASOC)?
+    j2k.write_nlst(mut w, [
+        j2k_wire.NlstEntry { entity: NLST_CODESTREAM, number: i },
+        j2k_wire.NlstEntry { entity: NLST_LAYER, number: i },
+    ])?
+    if end == b.end && !b.open_ended {
+        w.write_bytes(b.whole().of(s.data))
+    } else {
+        j2k.write_box_header(mut w, b.kind, end - b.payload)?
+        w.write_bytes(s.data[b.payload..end])
+    }
+    j2k.end_box(mut w, asoc)?
+}
+
+/// The Data Reference box: the URL of every input (T.801 M.11.2).
+priv fn write_links(mut w: j2k_wire.BitWriter, paths: [str])
+    needs { std.sys.Fs } fails { j2k.Failed, j2k_wire.CodecError }
+{
+    let dtbl = j2k.begin_box(mut w, j2k.BOX_DTBL)?
+    j2k_wire.DataReferenceCount_encode(paths.len(), mut w, .Check)?
+    for path in paths {
+        let resolved = std.sys.Fs.resolve(path) catch {
+            _ => fail j2k.Failed { message: "$path: cannot resolve the path" }
+        }
+        if !resolved.ends_with(".jp2") { fail j2k.Failed { message: "$path: url.jp2-target" } }
+        j2k.write_url(mut w, file_url(resolved))?
+    }
+    j2k.end_box(mut w, dtbl)?
+}
+
+/// The `file` URL of an absolute path.
+priv fn file_url(path: str) -> str {
+    let url = "file:/"
+    for name in path.split("/") {
+        url.push("/")
+        std.url.encode_component(mut url, name)
+    }
+    url
+}
+
+/// The Reader Requirements box (T.801 M.11.1) and the `free` box after it. All
+/// the features are needed, to understand the file and to display it.
+priv fn requirements(features: u64) -> Vec<u8> fails { j2k_wire.CodecError } {
+    let standard: Vec<j2k_wire.RreqStandardFeature> = []
+    let all: u8 = 0
+    for i in 0..16 {
+        if features >> i & 1 == 0 { continue }
+        let bit = (0x80 >> standard.len()).to_u8()
+        standard.push(j2k_wire.RreqStandardFeature { sf: i, sm: [bit] })
+        all |= bit
+    }
+    let w = j2k_wire.BitWriter.new()
+    j2k.write_rreq(mut w, j2k_wire.RreqHeader { fuam: [all], dcm: [all], nsf: standard.len() }, standard)?
+    let free = j2k.begin_box(mut w, j2k.BOX_FREE)?
+    w.write_zero_bits(8 * (RREQ_SPACE - w.byte_pos()))
+    j2k.end_box(mut w, free)?
+    w.into_bytes()
+}

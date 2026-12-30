@@ -1,0 +1,194 @@
+/// The input files, and what the JPX file needs of them.
+namespace merge
+
+/// The most Color Specification boxes the merge keeps of an input.
+priv const COLR_LIMIT: u64 = 16
+/// The largest Rsiz the Reader Requirements describe: Profile 1.
+priv const RSIZ_LIMIT: u64 = 2
+
+/// The boxes of an input, a JP2 file.
+priv struct Source {
+    path: str
+    data: [u8]
+    jp2c: j2k.BoxSpan
+    jp2h: j2k.BoxSpan
+    /// The first XML box.
+    xml: Option<j2k.BoxSpan>
+    /// The first of each kind in `jp2h`.
+    ihdr: j2k.BoxSpan
+    bpcc: Option<j2k.BoxSpan>
+    pclr: Option<j2k.BoxSpan>
+    cmap: Option<j2k.BoxSpan>
+    cdef: Option<j2k.BoxSpan>
+    res: Option<j2k.BoxSpan>
+    colrs: Vec<j2k.BoxSpan>
+    /// The IPR boxes at the top level and in `jp2h`.
+    iprs: Vec<j2k.BoxSpan>
+    header: j2k.Header
+    rsiz: u64
+}
+
+/// Maps the input `path`, which must not be the file the output replaces.
+priv fn map_input(path: str, replaced: Option<std.sys.FileId>) -> std.ReadMap
+    needs { std.sys.Fs } fails { j2k.Failed }
+{
+    // Opening a FIFO without a writer must not block.
+    let file = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail transcode.cannot("open", path, e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let status = std.sys.Fs.stat_fd(file) catch { e => fail transcode.cannot("open", path, e) }
+    if status.kind != .File { fail j2k.Failed { message: "cannot open $path: not a regular file" } }
+    if replaced.is_some() && replaced == status.file_id() {
+        fail j2k.Failed { message: "$path is also the output: hv_merge cannot replace an input file" }
+    }
+    if status.len == 0 { return std.ReadMap.empty() }
+    std.sys.Fs.mmap_ro_fd(file) catch { e => fail transcode.cannot("map", path, e) }
+}
+
+/// Finds the boxes of `data`, the file `path`, after the checks for `job`.
+priv fn read_source(path: str, data: [u8], job: Job) -> Source from { data } fails { j2k.Failed } {
+    find_boxes(path, data, job) catch {
+        j2k.Rejected { reason, at } => fail j2k.Failed { message: "$path: $reason at $at" },
+        j2k.Failed { message } => fail j2k.Failed { message: "$path: $message" },
+    }
+}
+
+priv fn find_boxes(path: str, data: [u8], job: Job) -> Source from { data } fails { j2k.Failed, j2k.Rejected } {
+    let size = data.len()
+    if size > j2k.FILE_LIMIT { fail j2k.Rejected { reason: "file.size-limit", at: 0 } }
+    // The server reads linked files as they are. Transcoding needs a container
+    // it can serve too, but no PLT.
+    let served = job.linked || job.validate || job.transcode.is_some()
+    let jp2c = j2k.read_jp2(data, if served { .Jpip } else { .Jpeg2000 })?
+    if job.validate { j2k.check_served_codestream(data, jp2c.contents())? }
+    let found: Option<j2k.BoxSpan> = .None
+    let headers: u64 = 0
+    let xml: Option<j2k.BoxSpan> = .None
+    let iprs: Vec<j2k.BoxSpan> = []
+    let boxes = j2k.Siblings.top_level(size)
+    while boxes.next(data)? is .Some(b) {
+        match b.kind {
+            j2k.BOX_JP2H => {
+                if found.is_none() { found = .Some(b) }
+                headers += 1
+            }
+            j2k.BOX_XML if xml.is_none() => xml = .Some(b),
+            j2k.BOX_JP2I => iprs.push(b),
+            _ => {}
+        }
+    }
+    let jp2h = j2k.one_header(found, headers, jp2c, size)?
+    let (header, siz) = j2k.Header.read(data, jp2h, jp2c)?
+    let bpcc: Option<j2k.BoxSpan> = .None
+    let pclr: Option<j2k.BoxSpan> = .None
+    let cmap: Option<j2k.BoxSpan> = .None
+    let cdef: Option<j2k.BoxSpan> = .None
+    let res: Option<j2k.BoxSpan> = .None
+    let colrs: Vec<j2k.BoxSpan> = []
+    let children = j2k.Siblings.inside(jp2h, 0)
+    // `Header.read` takes only an `ihdr` box here, and no more than one of
+    // those without a condition below.
+    let .Some(ihdr) = children.next(data)? else {
+        fail j2k.Rejected { reason: "jp2h.ihdr-first", at: jp2h.start }
+    }
+    while children.next(data)? is .Some(b) {
+        match b.kind {
+            j2k.BOX_JP2I => iprs.push(b),
+            j2k.BOX_COLR => {
+                if colrs.len() == COLR_LIMIT {
+                    fail j2k.Failed { message: "more than $COLR_LIMIT Color Specification boxes" }
+                }
+                colrs.push(b)
+            }
+            j2k.BOX_BPCC => bpcc = .Some(b),
+            j2k.BOX_PCLR => pclr = .Some(b),
+            j2k.BOX_CMAP => cmap = .Some(b),
+            j2k.BOX_CDEF => cdef = .Some(b),
+            j2k.BOX_RES => res = .Some(b),
+            _ => {}
+        }
+    }
+    let rsiz = siz.fixed.rsiz
+    if rsiz > RSIZ_LIMIT {
+        fail j2k.Failed {
+            message: "unsupported Rsiz $rsiz for merge Reader Requirements (supported: 0, 1, 2)",
+        }
+    }
+    Source {
+        path: path.clone(),
+        data,
+        jp2c,
+        jp2h,
+        xml,
+        ihdr,
+        bpcc,
+        pclr,
+        cmap,
+        cdef,
+        res,
+        colrs,
+        iprs,
+        header,
+        rsiz,
+    }
+}
+
+/// Whether two inputs hold the same contents in a box, or both have none.
+priv fn same_box(s: Source, b: Option<j2k.BoxSpan>, first: Source, original: Option<j2k.BoxSpan>) -> bool {
+    let .Some(x) = b else { return original.is_none() }
+    let .Some(y) = original else { return false }
+    x.contents().of(s.data) == y.contents().of(first.data)
+}
+
+/// Whether two inputs have the same colours. PREC and APPROX, the bytes after
+/// METH, are ignored in a JP2 file (T.800 I.5.3.3).
+priv fn same_colrs(s: Source, first: Source) -> bool {
+    if s.colrs.len() != first.colrs.len() { return false }
+    for i in 0..s.colrs.len() {
+        let x = s.colrs[i].contents().of(s.data)
+        let y = first.colrs[i].contents().of(first.data)
+        if x[0] != y[0] || x[3..] != y[3..] { return false }
+    }
+    true
+}
+
+/// Checks the first input against the rules of T.801 for the `jp2h` box of the
+/// JPX file, which a JP2 file need not keep.
+priv fn check_first(s: Source) fails { j2k.Failed } {
+    let place = "the JPX file's jp2h"
+    check_copied(s, .Some(s.jp2h), 0, place)?
+    check_colrs(s, place)?
+}
+
+/// Checks what the JPX file takes of a later input, and that it has what it
+/// could not take back of the first one.
+priv fn check_later(s: Source, first: Source) fails { j2k.Failed } {
+    check_copied(s, s.res, j2k.BOX_JPLH, "its jplh")?
+    if !same_colrs(s, first) { check_colrs(s, "its jplh's cgrp")? }
+    let missing = if first.cdef.is_some() && s.cdef.is_none() { "cdef" }
+        else if first.res.is_some() && s.res.is_none() { "res" }
+        else { return }
+    fail j2k.Failed {
+        message: "${s.path}: no $missing box, but the first input has one, which it would inherit",
+    }
+}
+
+/// Checks a box as a child of a `parent` box, and that the input has an IPR
+/// box to copy exactly if its `ihdr` says so.
+priv fn check_copied(s: Source, b: Option<j2k.BoxSpan>, parent: u64, place: str) fails { j2k.Failed } {
+    let has_ipr = !s.iprs.is_empty()
+    if b is .Some(copied) {
+        let inside = j2k.check_placed(s.data, copied, parent) catch { e => fail misfit(s, e, place) }
+        if inside { has_ipr = true }
+    }
+    if (s.header.image.ipr != 0) != has_ipr {
+        fail j2k.Failed { message: "${s.path}: ihdr.ipr at ${s.jp2h.start}" }
+    }
+}
+
+priv fn check_colrs(s: Source, place: str) fails { j2k.Failed } {
+    j2k.check_jpx_colrs(s.data, s.colrs) catch { e => fail misfit(s, e, place) }
+}
+
+priv fn misfit(s: Source, e: j2k.Rejected, place: str) -> j2k.Failed {
+    j2k.Failed { message: "${s.path}: ${e.reason} at ${e.at}, in $place" }
+}

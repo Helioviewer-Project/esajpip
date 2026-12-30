@@ -1,0 +1,53 @@
+/// `hv_merge`: merges JP2 files into a JPX file. The output replaces the file
+/// of its name when it is complete.
+namespace merge
+
+priv const USAGE: str = "usage: hv_merge -i jp2file[,jp2file...] [jp2file ...] -o jpxfile [-links] [--validate | --transcode [-p W,H]] [-s argfile]"
+priv const HELP: str = """
+
+    Merge JP2 files into JPX files.
+
+    options:
+      -h, --help   show this help message and exit
+      -i FILE...   input JP2 filenames, comma or space separated; may repeat
+      -o FILE      output JPX filename; required exactly once
+      -links       record links rather than actual codestream data
+      --validate   validate the complete codestream, including PLT entries
+      --transcode  transcode every input in memory to RPCL with PLT, then embed it
+      -p W,H       precinct powers of 2 from 2 to 32,768 (default 128,128)
+      -s FILE      insert the words of FILE (- for stdin), with quotes and
+                   backslash escapes (see merge/README.md); no -s inside
+
+    Use exact option names and separate values; -p requires --transcode.
+    --transcode cannot be combined with -links or --validate.
+    """
+
+priv fn run()
+    needs {
+        std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, transcode.FileCalls,
+    }
+    fails { j2k.Failed, Stop }
+{
+    let words = transcode.arguments()?
+    merge(parse(expand(words)?)?)?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    provide { std.os.Libc, transcode.FileCalls } {
+        run() catch {
+            j2k.Failed { message } => {
+                std.sys.Stdio.eprintln("hv_merge: $message")
+                std.sys.Process.exit(1)
+            }
+            Stop.Unreadable(name) => {
+                std.sys.Stdio.eprintln("hv_merge: cannot read the arguments in $name")
+                std.sys.Process.exit(1)
+            }
+            Stop.Usage => {
+                std.sys.Stdio.eprintln(USAGE)
+                std.sys.Process.exit(2)
+            }
+            Stop.Help => std.sys.Stdio.write_out("$USAGE\n$HELP\n") ?? (),
+        }
+    }
+}

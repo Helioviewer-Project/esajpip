@@ -45,7 +45,30 @@ It differs from the C++ server in this:
 - A failed start is also reported on the standard error output.
 - GLib escapes in `server.ini` values are not interpreted, and some log texts are different.
 
-### Build and test
+The server reads `server.ini` from its working directory.
+
+## File tools
+
+`hv_transcode` and `hv_merge` in Blood, with the command lines, the messages and
+the output bytes of the C programs in [`transcode/`](../transcode/README.md) and
+[`merge/`](../merge/README.md).
+
+| Package | Contents |
+| --- | --- |
+| [`j2k/`](j2k) | JP2 and codestream reading and rules, precinct and code-block geometry, and box and marker writing, on the codecs of `j2k_wire/`. |
+| [`transcode/`](transcode) | The transcoder, and output files that appear when they are complete. |
+| [`hv_transcode/`](hv_transcode) | The `hv_transcode` program. |
+| [`merge/`](merge) | The `hv_merge` program. |
+
+They differ from the C programs in this:
+
+- Arguments, and the words of argument files, must be UTF-8.
+- Errors are written whole. The C programs cut them at 511 bytes (`hv_transcode`) or 4,095 bytes (`hv_merge`).
+- `hv_merge` names the output file when it cannot write to it.
+- `hv_merge` holds the header and XML boxes of one input, and all the links, in memory before it writes them.
+- The temporary file stays if an input of `hv_merge` is truncated during the merge, which ends the program.
+
+## Build and test
 
 Run these here:
 
@@ -54,9 +77,17 @@ blood check
 blood lint
 blood test --release
 blood build --release esajpip -o /path/to/esajpip
+blood build --release hv_transcode -o /path/to/hv_transcode
+blood build --release merge -o /path/to/hv_merge
 ```
 
-The server reads `server.ini` from its working directory.
+The command tests of the C programs also run on these. They delete `WORK_DIR` first:
+
+```sh
+sh ../tests/transcode/cli_test.sh /path/to/hv_transcode ../tests/transcode/fixtures WORK_DIR
+sh ../tests/merge/cli_test.sh /path/to/hv_merge /path/to/hv_transcode \
+    ../tests/merge/fixtures ../tests/transcode/fixtures WORK_DIR
+```
 
 After a change in `spec/`, or to the Blood emitter in `spec/asn1c`, regenerate
 `j2k_wire/`:

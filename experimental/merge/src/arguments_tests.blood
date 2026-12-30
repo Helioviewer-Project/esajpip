@@ -1,0 +1,66 @@
+/// The words of command lines and argument files.
+namespace merge
+
+/// Why the command line `text` gives no job.
+priv fn stop_of(text: str) -> Option<Stop> {
+    let r = try parse(split_words(std.bytes.of_str(text)) ?? [])
+    if r is .Err(e) { .Some(e) } else { .None }
+}
+
+test "words are split as a shell does" {
+    assert split_words(b" a\tb\r\nc ") == .Some(["a", "b", "c"])
+    assert split_words(b"a\\ b 'c \\ \"d' \"e \\\" \\\\ \\n '\"x") == .Some(["a b", "c \\ \"d", "e \" \\ \\n 'x"])
+    assert split_words(b"'' x\"\"y \x0C") == .Some(["", "xy", "\x0C"])
+    let none: Vec<str> = []
+    assert split_words(b" \n") == .Some(none)
+    for text in ["a 'b", "a \"b", "a\\", "\"a\\\"", "a\0b"] {
+        assert split_words(std.bytes.of_str(text)).is_none()
+    }
+    assert split_words(b"\xFF").is_none()
+}
+
+test "names add up in order" {
+    let job = parse(["-i", "a,,b", "c", "-links", "--validate", "-o", "out", "-i", ",d,"])?
+    assert job.inputs == ["a", "b", "c", "d"] && job.output == "out"
+    assert job.linked && job.validate && job.transcode.is_none()
+    let plain = parse(["-i", "", "-o", "out", "--transcode"])?
+    assert plain.inputs.is_empty() && !plain.linked && !plain.validate
+    assert plain.transcode == .Some(transcode.DEFAULT_PRECINCTS)
+    let sized = parse(["-p", "64,32", "-i", "a", "-o", "out", "--transcode"])?
+    assert sized.transcode == transcode.Precincts.parse("64,32")
+}
+
+test "other command lines are usage errors" {
+    assert stop_of("-i a -o out").is_none()
+    let wrong = [
+        "-o again", "-o", "-i", "-i -", "-p 128,128", "--transcode -p 3,128", "--transcode -p", "--transcode -links",
+        "--validate --transcode", "-s x", "-x", "--",
+    ]
+    for more in wrong { assert stop_of("-i a -o out $more") == .Some(.Usage) }
+    for less in ["", "-i a", "-o out"] { assert stop_of(less) == .Some(.Usage) }
+    assert stop_of("-h -x") == .Some(.Help)
+}
+
+test "argument files come in place of -s" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-words")?
+        defer directory.close() ?? ()
+        let at = directory.path()
+        std.sys.Fs.write("$at/names", b"b 'c d'\n".to_vec())?
+        std.sys.Fs.write("$at/nested", b"-s names".to_vec())?
+        std.sys.Fs.write("$at/open", b"'b".to_vec())?
+        assert expand(["-i", "a", "-s", "$at/names", "-o"])? == ["-i", "a", "b", "c d", "-o"]
+        let stops = [
+            ("-s $at/nested", Stop.Usage),
+            ("-s", .Usage),
+            ("-s -o", .Usage),
+            ("-s $at/open", .Unreadable("$at/open")),
+            ("-s $at/none", .Unreadable("$at/none")),
+            ("-s $at/none --help", .Help),
+        ]
+        for (text, stop) in stops {
+            let r = try expand(split_words(std.bytes.of_str(text)) ?? [])
+            assert r is .Err(e) && e == stop
+        }
+    }
+}

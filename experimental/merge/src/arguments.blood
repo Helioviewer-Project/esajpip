@@ -1,0 +1,145 @@
+/// The command line of `hv_merge`.
+namespace merge
+
+/// What to merge.
+priv struct Job {
+    inputs: Vec<str>
+    output: str
+    /// Links to the codestreams instead of copies of them.
+    linked: bool
+    /// Whether to check the whole codestreams against the served profile.
+    validate: bool
+    /// The precincts to transcode every input to.
+    transcode: Option<transcode.Precincts>
+}
+
+/// Why the command line gives no job.
+@derive(Eq)
+priv enum Stop {
+    Help
+    Usage
+    Unreadable(str)
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// The words of `text`, or `.None` if a quote is not closed, it ends in a
+/// backslash, or it is not text. A backslash outside quotes keeps the next
+/// character, single quotes keep everything, and in double quotes a backslash
+/// keeps only a double quote or a backslash.
+priv fn split_words(text: [u8]) -> Option<Vec<str>> {
+    if text.any({ c => c == 0 }) { return .None }
+    let words: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        while i < text.len() && is_blank(text[i]) { i += 1 }
+        if i == text.len() { return .Some(words) }
+        let word: Vec<u8> = []
+        let quote: Option<u8> = .None
+        while i < text.len() && (quote.is_some() || !is_blank(text[i])) {
+            let c = text[i]
+            i += 1
+            if c == '\\' && quote != .Some('\'') {
+                if quote.is_some() && !(i < text.len() && (text[i] == '"' || text[i] == '\\')) {
+                    word.push(c)
+                    continue
+                }
+                if i == text.len() { return .None }
+                word.push(text[i])
+                i += 1
+            } else if quote == .Some(c) {
+                quote = .None
+            } else if quote.is_none() && (c == '"' || c == '\'') {
+                quote = .Some(c)
+            } else {
+                word.push(c)
+            }
+        }
+        if quote.is_some() { return .None }
+        words.push(word.into_str() catch { std.Malformed { .. } => return .None })
+    }
+}
+
+/// The bytes of an argument file, or of the standard input for `-`.
+priv fn read_words(name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let text = try {
+        if name == "-" { std.sys.Stdio.read_all_bytes(j2k.FILE_LIMIT)?.into_vec() } else { std.sys.Fs.read(name)? }
+    } catch {
+        _ => fail .Unreadable(name.clone())
+    }
+    let .Some(words) = split_words(text) else { fail .Unreadable(name.clone()) }
+    words
+}
+
+/// The command line with the words of argument files in place of each `-s`.
+/// `-h` comes before any of them is read.
+priv fn expand(words: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if words.any({ w => w == "-h" || w == "--help" }) { fail .Help }
+    let all: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == "-s" {
+            i += 1
+            if i == words.len() || (words[i].starts_with("-") && words[i] != "-") { fail .Usage }
+            let read = read_words(words[i])?
+            if read.any({ w => w == "-s" }) { fail .Usage }
+            all.append_move(move read)
+        } else {
+            all.push(words[i].clone())
+        }
+        i += 1
+    }
+    all
+}
+
+/// The job the `words` give, once there is no `-s` among them.
+priv fn parse(words: [str]) -> Job fails { Stop } {
+    let inputs: Vec<str> = []
+    let given = false
+    let output: Option<str> = .None
+    let linked = false
+    let validate = false
+    let transcoded = false
+    let precincts: Option<transcode.Precincts> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        let option = words[i]
+        i += 1
+        // A value never starts with "-".
+        let has_value = i < words.len() && !words[i].starts_with("-")
+        match option {
+            "-h" | "--help" => fail .Help,
+            "-links" => linked = true,
+            "--validate" => validate = true,
+            "--transcode" => transcoded = true,
+            "-i" if has_value => {
+                given = true
+                while i < words.len() && !words[i].starts_with("-") {
+                    for name in words[i].split(",") {
+                        if !name.is_empty() { inputs.push(name.clone()) }
+                    }
+                    i += 1
+                }
+            }
+            "-o" if has_value && output.is_none() => {
+                output = .Some(words[i].clone())
+                i += 1
+            }
+            "-p" if has_value => {
+                precincts = transcode.Precincts.parse(words[i])
+                if precincts.is_none() { fail .Usage }
+                i += 1
+            }
+            _ => fail .Usage,
+        }
+    }
+    if transcoded && (linked || validate) || precincts.is_some() && !transcoded || !given { fail .Usage }
+    let .Some(output) = output else { fail .Usage }
+    Job {
+        inputs,
+        output,
+        linked,
+        validate,
+        transcode: if transcoded { .Some(precincts ?? transcode.DEFAULT_PRECINCTS) } else { .None },
+    }
+}

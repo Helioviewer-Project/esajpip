@@ -1,0 +1,78 @@
+/// The header boxes of the JPX file: those of the first input for all, and
+/// what is different in the later ones (T.801 M.11.5 to M.11.7).
+namespace merge
+
+/// Copies a box with a header of the shortest form.
+priv fn copy_box(mut w: j2k_wire.BitWriter, s: Source, b: j2k.BoxSpan) fails { j2k_wire.CodecError } {
+    j2k.write_box_header(mut w, b.kind, b.contents().len())?
+    w.write_bytes(b.contents().of(s.data))
+}
+
+/// Copies a `colr` box with PREC 0 and APPROX 1, an accurate colourspace
+/// (T.801 M.11.7.2), in the two bytes after METH.
+priv fn copy_colr(mut w: j2k_wire.BitWriter, s: Source, b: j2k.BoxSpan) fails { j2k_wire.CodecError } {
+    j2k.write_box_header(mut w, b.kind, b.contents().len())?
+    let start = w.byte_pos()
+    w.write_bytes(b.contents().of(s.data))
+    w.patch_uint_be(start + 1, 1, 2)?
+}
+
+/// Copies a box unless the first input has the same.
+priv fn copy_differing(
+    mut w: j2k_wire.BitWriter, s: Source, b: Option<j2k.BoxSpan>, first: Source, original: Option<j2k.BoxSpan>,
+) fails { j2k_wire.CodecError } {
+    if b is .Some(own) && !same_box(s, b, first, original) { copy_box(mut w, s, own)? }
+}
+
+/// The JP2 Header box of the first input, as the defaults of the JPX file.
+priv fn write_jp2h(mut w: j2k_wire.BitWriter, first: Source) fails { j2k.Rejected, j2k_wire.CodecError } {
+    let start = j2k.begin_box(mut w, j2k.BOX_JP2H)?
+    let children = j2k.Siblings.inside(first.jp2h, 0)
+    while children.next(first.data)? is .Some(b) {
+        if b.kind == j2k.BOX_COLR { copy_colr(mut w, first, b)? } else { copy_box(mut w, first, b)? }
+    }
+    j2k.end_box(mut w, start)?
+}
+
+/// The Component Mapping box of an input without the palette of the first:
+/// each component is a channel. None if the first input maps them so.
+priv fn write_direct_cmap(mut w: j2k_wire.BitWriter, s: Source, first: Source) fails { j2k_wire.CodecError } {
+    let entries = j2k_wire.BitWriter.new()
+    for i in 0..s.header.image.nc {
+        j2k_wire.CmapEntry_encode(j2k_wire.CmapEntry { cmp: i, mtyp: 0, pcol: 0 }, mut entries, .Check)?
+    }
+    if first.cmap is .Some(b) && b.contents().of(first.data) == entries.view_of() { return }
+    j2k.write_box_header(mut w, j2k.BOX_CMAP, entries.byte_pos())?
+    w.write_bytes(entries.view_of())
+}
+
+/// The Codestream Header and Compositing Layer Header boxes of an input. They
+/// hold what its JP2 Header box has otherwise than the first input's, and its
+/// IPR boxes, which its `ihdr` announces.
+priv fn write_headers(mut w: j2k_wire.BitWriter, s: Source, first: Source) fails { j2k_wire.CodecError } {
+    let same = s.jp2h.whole().of(s.data) == first.jp2h.whole().of(first.data)
+    let jpch = j2k.begin_box(mut w, j2k.BOX_JPCH)?
+    if !same {
+        copy_box(mut w, s, s.ihdr)?
+        copy_differing(mut w, s, s.bpcc, first, first.bpcc)?
+        copy_differing(mut w, s, s.pclr, first, first.pclr)?
+        if s.pclr.is_none() && first.pclr.is_some() {
+            write_direct_cmap(mut w, s, first)?
+        } else {
+            copy_differing(mut w, s, s.cmap, first, first.cmap)?
+        }
+    }
+    for b in s.iprs { copy_box(mut w, s, b)? }
+    j2k.end_box(mut w, jpch)?
+    let jplh = j2k.begin_box(mut w, j2k.BOX_JPLH)?
+    if !same {
+        if !same_colrs(s, first) {
+            let cgrp = j2k.begin_box(mut w, j2k.BOX_CGRP)?
+            for b in s.colrs { copy_colr(mut w, s, b)? }
+            j2k.end_box(mut w, cgrp)?
+        }
+        copy_differing(mut w, s, s.cdef, first, first.cdef)?
+        copy_differing(mut w, s, s.res, first, first.res)?
+    }
+    j2k.end_box(mut w, jplh)?
+}
