@@ -1,0 +1,497 @@
+namespace j2k_wire
+
+@derive(Copy, Eq, Show)
+pub enum CheckMode {
+    Check
+    Skip
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    InvalidConstraint
+    UnexpectedEof
+    InvalidValue
+    InvalidPresence
+    InvalidChoiceTag
+    InvalidLength
+    TerminatorNotFound
+    NotByteAligned
+    Overflow
+}
+
+pub struct BitWriter {
+    priv buf: std.bytes.Bytes
+    priv cur_byte: u64
+    priv cur_bit: u64
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.new(), cur_byte: 0, cur_bit: 0 }
+}
+
+pub fn BitWriter.with_capacity(cap: u64) -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.with_capacity(cap), cur_byte: 0, cur_bit: 0 }
+}
+
+pub fn BitWriter.clear(mut w: BitWriter) {
+    w.buf.clear()
+    w.cur_byte = 0
+    w.cur_bit = 0
+}
+
+pub fn BitWriter.view_of(w: BitWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn BitWriter.into_bytes(move w: BitWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BitWriter.byte_pos(w: BitWriter) -> u64 {
+    w.cur_byte
+}
+
+pub fn BitWriter.bit_pos(w: BitWriter) -> u64 {
+    w.cur_bit
+}
+
+pub fn BitWriter.write_bit(mut w: BitWriter, bit: bool) {
+    if w.cur_bit == 0 {
+        w.buf.push_byte(0)
+    }
+    if bit {
+        let shift: u64 = 7 - w.cur_bit
+        let mask: u8 = (1 << shift).to_u8()
+        w.buf.set(w.cur_byte, w.buf.byte(w.cur_byte) | mask)
+    }
+    w.cur_bit += 1
+    if w.cur_bit == 8 {
+        w.cur_bit = 0
+        w.cur_byte += 1
+    }
+}
+
+pub fn BitWriter.write_zero_bits(mut w: BitWriter, n: u64) {
+    for _ in 0..n {
+        w.write_bit(false)
+    }
+}
+
+pub fn BitWriter.pad_to_byte(mut w: BitWriter) {
+    if w.cur_bit != 0 {
+        w.cur_bit = 0
+        w.cur_byte += 1
+    }
+}
+
+pub fn BitWriter.write_byte(mut w: BitWriter, b: u8) {
+    if w.cur_bit == 0 {
+        w.buf.push_byte(b)
+        w.cur_byte += 1
+        return
+    }
+    let lo_bits = w.cur_bit
+    let hi_bits = 8 - lo_bits
+    let prev = w.buf.byte(w.cur_byte)
+    w.buf.set(w.cur_byte, prev | ((b.to_u64() >> lo_bits) & 0xFF).to_u8())
+    w.cur_byte += 1
+    w.buf.push_byte(((b.to_u64() << hi_bits) & 0xFF).to_u8())
+}
+
+pub fn BitWriter.write_bytes(mut w: BitWriter, data: [u8]) {
+    if w.cur_bit == 0 {
+        w.buf.push_bytes(data)
+        w.cur_byte += data.len()
+        return
+    }
+    for b in data {
+        w.write_byte(b)
+    }
+}
+
+pub fn BitWriter.write_uint(mut w: BitWriter, v: u64, nbits: u64) fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if nbits < 64 {
+        let one: u64 = 1
+        let max_v: u64 = (one << nbits) - 1
+        if v > max_v {
+            fail .Overflow
+        }
+    }
+    if w.cur_bit == 0 && (nbits & 7) == 0 {
+        if nbits == 8 {
+            w.buf.push_byte((v & 0xFF).to_u8())
+            w.cur_byte += 1
+            return
+        }
+        if nbits == 16 {
+            w.buf.push_u16_be(v.to_u16())
+            w.cur_byte += 2
+            return
+        }
+        if nbits == 32 {
+            w.buf.push_u32_be(v.to_u32())
+            w.cur_byte += 4
+            return
+        }
+        if nbits == 64 {
+            w.buf.push_u64_be(v)
+            w.cur_byte += 8
+            return
+        }
+        let nbytes = nbits / 8
+        for i in 0..nbytes {
+            let shift: u64 = (nbytes - 1 - i) * 8
+            w.buf.push_byte(((v >> shift) & 0xFF).to_u8())
+        }
+        w.cur_byte += nbytes
+        return
+    }
+    if w.cur_bit + nbits <= 8 {
+        if w.cur_bit == 0 {
+            w.buf.push_byte(0)
+        }
+        let shift: u64 = 8 - w.cur_bit - nbits
+        let prev = w.buf.byte(w.cur_byte)
+        w.buf.set(w.cur_byte, prev | ((v << shift) & 0xFF).to_u8())
+        w.cur_bit += nbits
+        if w.cur_bit == 8 {
+            w.cur_bit = 0
+            w.cur_byte += 1
+        }
+        return
+    }
+    for i in 0..nbits {
+        let shift: u64 = nbits - 1 - i
+        let bit = ((v >> shift) & 1) != 0
+        w.write_bit(bit)
+    }
+}
+
+pub fn BitWriter.write_sint(mut w: BitWriter, v: i64, nbits: u64) fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if nbits < 64 {
+        let one: u64 = 1
+        let half_u: u64 = one << (nbits - 1)
+        let half: i64 = half_u.to_i64()
+        let min_v: i64 = -half
+        let max_v: i64 = half - 1
+        if v < min_v || v > max_v {
+            fail .Overflow
+        }
+        let raw: u64 = if v < 0 {
+            let mag: u64 = (-v).to_u64()
+            (one << nbits) - mag
+        } else {
+            v.to_u64()
+        }
+        w.write_uint(raw, nbits)?
+        return
+    }
+    let raw: u64 = if v == -9223372036854775807 - 1 {
+        9223372036854775808
+    } else if v < 0 {
+        let mag: u64 = (-v).to_u64()
+        (18446744073709551615 - mag) + 1
+    } else {
+        v.to_u64()
+    }
+    w.write_uint(raw, 64)?
+}
+
+pub fn BitWriter.patch_uint_be(mut w: BitWriter, byte_pos: u64, v: u64, nbytes: u64) fails { CodecError } {
+    if nbytes == 0 || nbytes > 8 || byte_pos > w.buf.len() || w.buf.len() - byte_pos < nbytes {
+        fail .InvalidLength
+    }
+    if nbytes < 8 {
+        let one: u64 = 1
+        let max_v: u64 = (one << (nbytes * 8)) - 1
+        if v > max_v {
+            fail .Overflow
+        }
+    }
+    for i in 0..nbytes {
+        let shift: u64 = (nbytes - 1 - i) * 8
+        w.buf.set(byte_pos + i, ((v >> shift) & 0xFF).to_u8())
+    }
+}
+
+pub struct BitReader {
+    priv buf: [u8]
+    priv cur_byte: u64
+    priv cur_bit: u64
+    priv end_byte: u64
+}
+
+@inline
+pub fn BitReader.from_slice(data: [u8]) -> BitReader from { data } {
+    BitReader { buf: data, cur_byte: 0, cur_bit: 0, end_byte: data.len() }
+}
+
+@inline
+pub fn BitReader.byte_pos(r: BitReader) -> u64 {
+    r.cur_byte
+}
+
+pub fn BitReader.bit_pos(r: BitReader) -> u64 {
+    r.cur_bit
+}
+
+pub fn BitReader.total_len(r: BitReader) -> u64 {
+    r.buf.len()
+}
+
+pub fn BitReader.byte_at(r: BitReader, pos: u64) -> u8 fails { CodecError } {
+    if pos >= r.buf.len() {
+        fail .UnexpectedEof
+    }
+    r.buf[pos]
+}
+
+@inline
+pub fn BitReader.set_window(mut r: BitReader, start: u64, end: u64) fails { CodecError } {
+    if start > end || end > r.buf.len() {
+        fail .InvalidLength
+    }
+    r.cur_byte = start
+    r.cur_bit = 0
+    r.end_byte = end
+}
+
+pub fn BitReader.remaining_bytes(r: BitReader) -> u64 fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    r.end_byte - r.cur_byte
+}
+
+pub fn BitReader.remaining_bits(r: BitReader) -> u64 {
+    (r.end_byte - r.cur_byte) * 8 - r.cur_bit
+}
+
+@inline
+pub fn BitReader.read_bit(mut r: BitReader) -> bool fails { CodecError } {
+    if r.cur_byte >= r.end_byte {
+        fail .UnexpectedEof
+    }
+    let shift: u64 = 7 - r.cur_bit
+    let bit = ((r.buf[r.cur_byte].to_u64() >> shift) & 1) != 0
+    r.cur_bit += 1
+    if r.cur_bit == 8 {
+        r.cur_bit = 0
+        r.cur_byte += 1
+    }
+    bit
+}
+
+pub fn BitReader.read_byte(mut r: BitReader) -> u8 fails { CodecError } {
+    if r.cur_bit == 0 {
+        if r.cur_byte >= r.end_byte {
+            fail .UnexpectedEof
+        }
+        let b = r.buf[r.cur_byte]
+        r.cur_byte += 1
+        return b
+    }
+    let acc: u64 = 0
+    for _ in 0..8 {
+        let bit = r.read_bit()?
+        acc = (acc << 1) | (if bit { 1 } else { 0 })
+    }
+    acc.to_u8()
+}
+
+pub fn BitReader.read_bytes(mut r: BitReader, n: u64) -> Vec<u8> fails { CodecError } {
+    if n == 0 {
+        return []
+    }
+    if r.cur_bit == 0 {
+        if r.end_byte - r.cur_byte < n {
+            fail .UnexpectedEof
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(r.buf[r.cur_byte..r.cur_byte + n])
+        r.cur_byte += n
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(r.read_byte()?)
+    }
+    out
+}
+
+@inline
+pub fn BitReader.read_uint(mut r: BitReader, nbits: u64) -> u64 fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if r.cur_bit == 0 && (nbits & 7) == 0 {
+        let nbytes = nbits / 8
+        if r.end_byte - r.cur_byte < nbytes {
+            fail .UnexpectedEof
+        }
+        let p = r.cur_byte
+        r.cur_byte = p + nbytes
+        if nbytes == 1 {
+            return r.buf[p].to_u64()
+        }
+        if nbytes == 2 {
+            return (r.buf[p].to_u64() << 8) | r.buf[p + 1].to_u64()
+        }
+        if nbytes == 4 {
+            return (r.buf[p].to_u64() << 24) | (r.buf[p + 1].to_u64() << 16) |
+                   (r.buf[p + 2].to_u64() << 8) | r.buf[p + 3].to_u64()
+        }
+        let acc: u64 = 0
+        for i in 0..nbytes {
+            acc = (acc << 8) | r.buf[p + i].to_u64()
+        }
+        return acc
+    }
+    if r.cur_bit + nbits <= 8 {
+        if r.cur_byte >= r.end_byte {
+            fail .UnexpectedEof
+        }
+        let shift: u64 = 8 - r.cur_bit - nbits
+        let one: u64 = 1
+        let mask: u64 = (one << nbits) - 1
+        let val = (r.buf[r.cur_byte].to_u64() >> shift) & mask
+        r.cur_bit += nbits
+        if r.cur_bit == 8 {
+            r.cur_bit = 0
+            r.cur_byte += 1
+        }
+        return val
+    }
+    let acc: u64 = 0
+    for _ in 0..nbits {
+        let bit = r.read_bit()?
+        acc = (acc << 1) | (if bit { 1 } else { 0 })
+    }
+    acc
+}
+
+pub fn BitReader.read_sint(mut r: BitReader, nbits: u64) -> i64 fails { CodecError } {
+    let raw = r.read_uint(nbits)?
+    if nbits < 64 {
+        let one: u64 = 1
+        let sign_bit: u64 = one << (nbits - 1)
+        if (raw & sign_bit) != 0 {
+            let mag: u64 = (one << nbits) - raw
+            return -(mag.to_i64())
+        }
+        return raw.to_i64()
+    }
+    let sign_bit: u64 = 9223372036854775808
+    if raw == sign_bit {
+        -9223372036854775807 - 1
+    } else if raw > sign_bit {
+        let mag: u64 = (18446744073709551615 - raw) + 1
+        -(mag.to_i64())
+    } else {
+        raw.to_i64()
+    }
+}
+
+pub fn BitReader.peek_bytes_eq(r: BitReader, pat: [u8]) -> bool {
+    if r.cur_bit != 0 || r.end_byte - r.cur_byte < pat.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if r.buf[r.cur_byte + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BitReader.skip_bytes(mut r: BitReader, n: u64) fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    if r.end_byte - r.cur_byte < n {
+        fail .UnexpectedEof
+    }
+    r.cur_byte += n
+}
+
+pub fn BitReader.begin_region(mut r: BitReader, len: u64) -> (u64, u64) fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    if len > r.end_byte - r.cur_byte {
+        fail .InvalidLength
+    }
+    let saved_end = r.end_byte
+    let region_end = r.cur_byte + len
+    r.end_byte = region_end
+    (saved_end, region_end)
+}
+
+pub fn BitReader.end_region(mut r: BitReader, saved_end: u64, region_end: u64) {
+    r.cur_byte = region_end
+    r.cur_bit = 0
+    r.end_byte = saved_end
+}
+
+pub fn BitReader.restore_end(mut r: BitReader, saved_end: u64) {
+    r.end_byte = saved_end
+}
+
+pub fn ia5_is_ascii(s: [u8]) -> bool {
+    for b in s {
+        if b > 0x7F {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ia5_valid_for_term(s: [u8], term: [u8]) -> bool {
+    if !ia5_is_ascii(s) {
+        return false
+    }
+    if term.len() == 0 || term.len() > s.len() {
+        return true
+    }
+    let limit = s.len() - term.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..term.len() {
+            if s[i + j] != term[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BitReader.read_ia5_term(mut r: BitReader, max_len: u64, term: [u8]) -> Vec<u8> fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    let out: Vec<u8> = []
+    loop {
+        if r.peek_bytes_eq(term) {
+            r.skip_bytes(term.len())?
+            return out
+        }
+        if out.len() >= max_len {
+            fail .TerminatorNotFound
+        }
+        let b = r.read_byte()?
+        if b > 0x7F {
+            fail .InvalidValue
+        }
+        out.push(b)
+    }
+}
