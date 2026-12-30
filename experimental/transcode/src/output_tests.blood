@@ -1,0 +1,115 @@
+/// Output files, and the files and links they replace.
+namespace transcode
+
+priv const OLD: [u8; 3] = [1, 2, 3]
+priv const NEW: [u8; 4] = [4, 5, 6, 7]
+
+/// Writes NEW to `name`, in two parts, and patches the first byte.
+priv fn put(name: str, mode: Option<u32>)
+    needs { FileCalls, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    let output = Output.create(name, mode)?
+    let result: Result<(), j2k.Failed> = try {
+        output.write([0, 5])?
+        output.write([6, 7])?
+        output.patch(0, [4])?
+    }
+    if result is .Err(e) { fail output.abort(e) }
+    output.commit()?
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777
+}
+
+test "a complete output replaces its file" {
+    provide { std.os.Libc, std.sys.Host, FileCalls } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-output")?
+        defer directory.close() ?? ()
+        let name = directory.join("out")?
+        std.sys.Fs.write(name, OLD.to_vec())?
+        let output = Output.create(name, .None)?
+        let written = try output.write(NEW)
+        let before = try std.sys.Fs.read(name)
+        assert output.abort(j2k.Failed { message: "why" }).message == "why"
+        assert written.is_ok() && before == .Ok(OLD.to_vec())
+        assert std.sys.Fs.read(name)? == OLD
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+
+        for mode in [0o640u32, 0o604] {
+            put(name, .Some(mode))?
+            assert std.sys.Fs.read(name)? == NEW && mode_of(name)?.to_u32() == mode
+            std.sys.Fs.write(name, OLD.to_vec())?
+            put(name, .None)?
+            assert std.sys.Fs.read(name)? == NEW && mode_of(name)?.to_u32() == mode
+        }
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+    }
+}
+
+test "links stay, and what they point to is replaced" {
+    provide { std.os.Libc, std.sys.Host, FileCalls } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-output")?
+        defer directory.close() ?? ()
+        let at = directory.path()
+        std.sys.Fs.create_dir("$at/d")?
+        std.sys.Fs.write("$at/d/file", OLD.to_vec())?
+        std.sys.Fs.symlink("d/file", "$at/link")?
+        std.sys.Fs.symlink("d/none", "$at/dangling")?
+        std.sys.Fs.symlink("loop", "$at/loop")?
+        for (link, file) in [("link", "d/file"), ("dangling", "d/none")] {
+            put("$at/$link", .Some(0o600))?
+            assert std.sys.Fs.lstat("$at/$link")?.kind == .Symlink
+            assert std.sys.Fs.read("$at/$file")? == NEW
+        }
+        for name in ["loop", "none/file", "d/file/x"] {
+            let r = try put("$at/$name", .None)
+            assert r is .Err(e) && e.message.starts_with("cannot create $at/$name: ")
+        }
+        let r = try put("", .None)
+        assert r is .Err(e) && e.message.starts_with("cannot create : ")
+        assert std.sys.Fs.list("$at/d")?.len() == 2
+    }
+}
+
+test "a directory cannot be replaced" {
+    provide { std.os.Libc, std.sys.Host, FileCalls } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-output")?
+        defer directory.close() ?? ()
+        let name = directory.join("d")?
+        std.sys.Fs.create_dir(name)?
+        let r = try put(name, .None)
+        assert r is .Err(e) && e.message.starts_with("cannot write $name: ")
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+    }
+}
+
+// `Process.Test` has no process to end.
+test "a signal that came before the end is obeyed without a temporary file" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Process.Test, std.sys.Signals.Test, FileCalls } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-output")?
+        defer directory.close() ?? ()
+        let name = directory.join("out")?
+        std.sys.Fs.write(name, OLD.to_vec())?
+
+        let failing = Output.create(name, .None)?
+        std.sys.Signals.Test.inject(.Term)
+        assert failing.abort(j2k.Failed { message: "why" }).message.starts_with("why; interrupted")
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+
+        let writing = Output.create(name, .None)?
+        std.sys.Signals.Test.inject(.Int)
+        let written = try writing.write(NEW)
+        let left = try std.sys.Fs.list(directory.path())
+        assert writing.abort(j2k.Failed { message: "why" }).message == "why"
+        assert left is .Ok(names) && names.len() == 1
+        assert written is .Err(e) && e.message.starts_with("interrupted")
+
+        let complete = Output.create(name, .None)?
+        std.sys.Signals.Test.inject(.Hup)
+        let committed = try complete.commit()
+        assert committed is .Err(e) && e.message.starts_with("interrupted")
+        assert std.sys.Fs.read(name)? == OLD && std.sys.Fs.list(directory.path())?.len() == 1
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}

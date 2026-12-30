@@ -1,0 +1,48 @@
+/// The bits of packet headers.
+namespace transcode
+
+test "headers are stuffed after a byte 0xFF" {
+    let w = HeaderWriter.new()
+    w.bits(0xFF, 8)
+    w.finish()
+    assert w.bytes == [0xFF, 0]
+    w.bytes.clear()
+    w.bits(0x1FF, 9)
+    w.finish()
+    assert w.bytes == [0xFF, 0x40]
+    let r = HeaderReader.new(w.bytes, 0, 2)
+    assert r.bits(9)? == 0x1FF && r.finish()? == 2
+}
+
+test "coding passes are read as they are written" {
+    let w = HeaderWriter.new()
+    for n in 1..=164 { w.passes(n) }
+    w.finish()
+    let r = HeaderReader.new(w.bytes, 0, w.bytes.len())
+    for n in 1..=164 { assert r.passes()? == n }
+    assert r.finish()? == w.bytes.len()
+}
+
+test "headers that end early or are not stuffed are refused" {
+    let cut = HeaderReader.new(b"\xFF", 0, 1)
+    assert cut.bits(8)? == 0xFF
+    let end = try cut.finish()
+    assert end is .Err(e) && e == .Overrun
+    let plain = HeaderReader.new(b"\xFF\x80", 0, 2)
+    assert plain.bits(8)? == 0xFF
+    let next = try plain.bit()
+    assert next is .Err(e) && e == .Stuffing
+    let last = try plain.finish()
+    assert last is .Err(e) && e == .Stuffing
+}
+
+test "precinct sizes are powers of two" {
+    assert Precincts.parse("128,128") == .Some(DEFAULT_PRECINCTS)
+    assert Precincts.parse("2,032768") == .Some(Precincts { ppx: 1, ppy: 15 })
+    assert Precincts.parse("0000000000000000000000128,128") == .Some(DEFAULT_PRECINCTS)
+    let wrong = [
+        "", ",", "128", "128,", ",128", "1,128", "128,65536", "100,128", " 128,128", "128, 128", "+128,128",
+        "128,128,", "0,0", "18446744073709551744,128", "128,+128", "+,128",
+    ]
+    for text in wrong { assert Precincts.parse(text).is_none() }
+}

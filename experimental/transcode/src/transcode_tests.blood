@@ -1,0 +1,316 @@
+/// Transcoded files against those of Kakadu, and inputs with faults.
+namespace transcode
+
+priv const FIXTURES: str = "../tests/transcode/fixtures"
+priv const SERVED: [str; 6] = [
+    "2015_12_21__00_10_34_34__SDO_AIA_AIA_171",
+    "solo_fsi174_127x129_RLCP_PLT",
+    "solo_fsi174_509x513_PCRL",
+    "solo_fsi174_510x514_LRCP",
+    "solo_fsi174_511x513_LRCP_PLT",
+    "synthetic_rgb_129x129_CPRL_SOP_EPH",
+]
+/// An image with its origin elsewhere, which the server does not take.
+priv const SHIFTED: str = "synthetic_rgb_129x129_origin129_CPRL"
+priv const SMALL: str = "synthetic_rgb_129x129_CPRL_SOP_EPH"
+
+priv fn load(directory: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$FIXTURES/$directory/$name.jp2")?
+}
+
+/// The codestream of a JP2 file.
+priv fn stream_of(file: [u8]) -> Vec<u8> fails { j2k.Rejected } {
+    j2k.read_jp2(file, .Jpeg2000)?.contents().of(file).to_vec()
+}
+
+priv fn whole(data: [u8]) -> j2k.Extent { j2k.Extent { start: 0, end: data.len() } }
+
+/// The transcoded codestream, or why there is none.
+priv fn result(stream: [u8]) -> Result<Vec<u8>, str> {
+    let w = j2k_wire.BitWriter.new()
+    try {
+        transcode_codestream(stream, whole(stream), DEFAULT_PRECINCTS, .Jpeg2000, mut w)?
+        .Ok(w.into_bytes())
+    } catch {
+        j2k.Failed { message } => .Err(message)
+    }
+}
+
+/// Why the codestream is refused.
+priv fn fault(stream: [u8]) -> str {
+    match result(stream) {
+        .Ok(_) => "none",
+        .Err(message) => message,
+    }
+}
+
+/// Where the marker `code` starts in the headers of a codestream.
+priv fn marker_position(stream: [u8], code: u16) -> u64 {
+    let at: u64 = 2
+    while stream.load_u16_be(at) != code {
+        at += 2 + stream.load_u16_be(at + 2).to_u64()
+    }
+    at
+}
+
+/// The codestream without COM, which Kakadu writes for itself.
+priv fn without_comments(stream: [u8]) -> Vec<u8> {
+    let kept = stream[..2].to_vec()
+    let at: u64 = 2
+    while stream.load_u16_be(at) != 0xFF90 {
+        let end = at + 2 + stream.load_u16_be(at + 2).to_u64()
+        if stream.load_u16_be(at) != 0xFF64 { kept.push_bytes(stream[at..end]) }
+        at = end
+    }
+    kept.push_bytes(stream[at..])
+    kept
+}
+
+/// `data` with `bytes` in place of `at..end`.
+priv fn spliced(data: [u8], at: u64, end: u64, bytes: [u8]) -> Vec<u8> {
+    let new = data[..at].to_vec()
+    new.push_bytes(bytes)
+    new.push_bytes(data[end..])
+    new
+}
+
+/// The start of every `pattern` in `data`.
+priv fn positions(data: [u8], pattern: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..data.len() {
+        if data[i..].starts_with(pattern) { found.push(i) }
+    }
+    found
+}
+
+test "files come out as Kakadu writes them" {
+    provide { std.sys.SystemFs } {
+        for name in SERVED {
+            let input = load("input", name)?
+            let expected = load("kakadu", name)?
+            let output = transcode_file(input, DEFAULT_PRECINCTS, .Jpip)?
+            assert output == transcode_file(input, DEFAULT_PRECINCTS, .Jpeg2000)?
+            j2k.check_jp2_header(output, j2k.read_jp2(output, .Jpip)?)?
+            let boxes = j2k.Siblings.top_level(output.len())
+            let theirs = j2k.Siblings.top_level(expected.len())
+            loop {
+                let ours = boxes.next(output)?
+                let other = theirs.next(expected)?
+                assert ours.is_some() == other.is_some()
+                let .Some(b) = ours else { break }
+                let .Some(k) = other else { break }
+                assert b.kind == k.kind
+                if b.kind == j2k.BOX_JP2C {
+                    j2k.check_served_codestream(output, b.contents())?
+                    let stream = b.contents().of(output)
+                    assert without_comments(stream) == without_comments(k.contents().of(expected))
+                    // The output comes out as it is.
+                    assert result(stream) is .Ok(again) && again == stream
+                } else if b.kind == j2k.BOX_XML {
+                    // The reference holds another serialization.
+                    assert !b.contents().of(output).any({ c => c == 0 })
+                } else {
+                    assert b.contents().of(output) == k.contents().of(expected)
+                }
+            }
+        }
+    }
+}
+
+test "only general output takes an image with another origin" {
+    provide { std.sys.SystemFs } {
+        let input = load("input", SHIFTED)?
+        let r = try transcode_file(input, DEFAULT_PRECINCTS, .Jpip)
+        assert r is .Err(e) && e.message.starts_with("siz.zero-origin at ")
+        let output = transcode_file(input, DEFAULT_PRECINCTS, .Jpeg2000)?
+        assert without_comments(stream_of(output)?) == without_comments(stream_of(load("kakadu", SHIFTED)?)?)
+    }
+}
+
+/// Appends a tile-part to `stream`, with Psot = 0 if `open_ended`.
+priv fn push_part(mut stream: Vec<u8>, number: u64, count: u64, data: [u8], open_ended: bool) {
+    stream.push_bytes(b"\xFF\x90\x00\x0A\x00\x00")
+    stream.push_u32_be(if open_ended { 0 } else { (data.len() + 14).to_u32() })
+    stream.push(number.to_u8())
+    stream.push(count.to_u8())
+    stream.push_bytes(b"\xFF\x93")
+    stream.push_bytes(data)
+}
+
+/// A codestream with its packets in two tile-parts.
+priv fn in_two(main: [u8], packets: [u8], cut: u64, open_ended: bool) -> Vec<u8> {
+    let new = main.to_vec()
+    push_part(mut new, 0, 2, packets[..cut], false)
+    push_part(mut new, 1, 0, packets[cut..], open_ended)
+    new.push_bytes(b"\xFF\xD9")
+    new
+}
+
+test "tile-parts end between packets" {
+    provide { std.sys.SystemFs } {
+        let stream = stream_of(load("input", SMALL)?)?
+        let sot = marker_position(stream, 0xFF90)
+        let main = stream[..sot]
+        let data = stream[sot + 12..stream.len() - 2]
+        // The data starts at the first SOP: there may be a PLT before.
+        let sops = positions(data, b"\xFF\x91\x00\x04")
+        assert sops.len() == 27
+        let packets = data[sops[0]..]
+        let expected = result(stream)
+        assert expected.is_ok()
+        for i in 0..sops.len() {
+            assert result(in_two(main, packets, sops[i] - sops[0], i % 2 == 0)) == expected
+        }
+        let inside = sops[5] - sops[0]
+        assert fault(in_two(main, packets, inside + 1, false)) == "packet crosses a tile-part boundary"
+        // The first packet has a body.
+        let body = sops[1] - sops[0] - 1
+        assert fault(in_two(main, packets, body, false)) == "packet crosses a tile-part boundary"
+        // A tile-part after one with Psot = 0 lies in its data.
+        let hidden = main.to_vec()
+        push_part(mut hidden, 0, 0, packets[..inside], true)
+        push_part(mut hidden, 1, 0, packets[inside..], false)
+        hidden.push_bytes(b"\xFF\xD9")
+        assert fault(hidden) == "Psot=0 is only valid for the last tile-part"
+        let short = main.to_vec()
+        push_part(mut short, 0, 1, packets[..inside], false)
+        short.push_bytes(b"\xFF\xD9")
+        assert fault(short) == "truncated input is not supported: missing packets"
+        let long = main.to_vec()
+        push_part(mut long, 0, 1, packets, false)
+        long.push_bytes(b"\x00\x00\x00\xFF\xD9")
+        long[sot + 9] += 3
+        assert fault(long) == "3 unparsed tile bytes"
+    }
+}
+
+test "packets with faults are refused" {
+    provide { std.sys.SystemFs } {
+        let stream = stream_of(load("input", SMALL)?)?
+        let sops = positions(stream, b"\xFF\x91\x00\x04")
+        let ephs = positions(stream, b"\xFF\x92")
+        assert sops.len() == 27 && ephs.len() == 27
+        let nsop = spliced(stream, sops[5] + 5, sops[5] + 6, [6])
+        assert fault(nsop) == "invalid SOP marker segment before packet 5"
+        let lsop = spliced(stream, sops[5] + 3, sops[5] + 4, [5])
+        assert fault(lsop) == "invalid SOP marker segment before packet 5"
+        let eph = spliced(stream, ephs[7], ephs[7] + 2, b"\x00\x00")
+        assert fault(eph) == "missing EPH marker after packet header 7"
+        let stuffed: u64 = 0
+        let ended: u64 = 0
+        let marked: u64 = 0
+        for i in 0..26 {
+            let ff = sops[i] + 6
+            while ff < ephs[i] && stream[ff] != 0xFF { ff += 1 }
+            if ff + 1 < ephs[i] {
+                let r = result(spliced(stream, ff + 1, ff + 2, [stream[ff + 1] | 0x80]))
+                assert r is .Err(m) && m == "invalid bit stuffing in packet header $i"
+                stuffed += 1
+            }
+            if ephs[i] + 4 > sops[i + 1] { continue }
+            let last = result(spliced(stream, sops[i + 1] - 1, sops[i + 1], [0xFF]))
+            if last is .Err(m) && m == "a code-block's contribution to packet $i ends in 0xFF (T.800 B.10.7)" {
+                ended += 1
+            }
+            let pair = result(spliced(stream, sops[i + 1] - 2, sops[i + 1], b"\xFF\xA0"))
+            if pair is .Err(m) && m.ends_with("packet $i holds 0xFF and a byte above 0x8F, a marker (T.800 C.3.4)") {
+                marked += 1
+            }
+        }
+        assert stuffed > 0 && ended > 0 && marked > 0
+    }
+}
+
+test "markers are kept, dropped or refused" {
+    provide { std.sys.SystemFs } {
+        let stream = stream_of(load("input", SHIFTED)?)?
+        let sot = marker_position(stream, 0xFF90)
+        let output = result(stream).value()?
+        let new_sot = marker_position(output, 0xFF90)
+        // A marker segment without anything to read, in the main header.
+        let cases: [(u16, str); 10] = [
+            (0xFF5D, "kept"), (0xFF5E, "kept"), (0xFF63, "kept"), (0xFF64, "kept"),
+            (0xFF55, "dropped"), (0xFF57, "dropped"),
+            (0xFF53, "unsupported main header marker 0xFF53"),
+            (0xFF5F, "unsupported main header marker 0xFF5F"),
+            (0xFF60, "unsupported main header marker 0xFF60"),
+            (0xFF70, "unsupported main header marker 0xFF70"),
+        ]
+        for (code, fate) in cases {
+            let segment: Vec<u8> = []
+            segment.push_u16_be(code)
+            segment.push_bytes(b"\x00\x05\x01\x02\x03")
+            let r = result(spliced(stream, sot, sot, segment))
+            let expected: Result<Vec<u8>, str> = match fate {
+                "kept" => .Ok(spliced(output, new_sot, new_sot, segment)),
+                "dropped" => .Ok(output.clone()),
+                _ => .Err(fate.clone()),
+            }
+            assert r == expected
+        }
+        // One without a length, and one in the tile-part header.
+        assert fault(spliced(stream, sot, sot, b"\xFF\x30")) == "unsupported main header marker 0xFF30"
+        let qcd = spliced(stream, sot + 12, sot + 12, b"\xFF\x5D\x00\x05\x01\x02\x03")
+        let psot = stream[..].load_u32_be(sot + 6)
+        let longer: Vec<u8> = []
+        longer.push_u32_be(psot + 7)
+        assert fault(spliced(qcd, sot + 6, sot + 10, longer)) == "unsupported tile-part marker 0xFF5D"
+    }
+}
+
+test "headers cannot ask for more than their data" {
+    provide { std.sys.SystemFs } {
+        let stream = stream_of(load("input", SHIFTED)?)?
+        let siz = marker_position(stream, 0xFF51) + 4
+        let cod = marker_position(stream, 0xFF52) + 4
+        let huge = spliced(stream, siz + 2, siz + 6, b"\x7F\xFF\xFF\xFF")
+        huge = spliced(huge, siz + 18, siz + 22, b"\x7F\xFF\xFF\xFF")
+        assert fault(spliced(huge, cod + 2, cod + 4, b"\xEB\x04")) == "packet count exceeds tile data"
+        let wide = stream.clone()
+        for field in [siz + 2, siz + 6, siz + 18, siz + 22] {
+            wide = spliced(wide, field, field + 4, b"\x00\x01\x00\x00")
+        }
+        assert fault(spliced(wide, cod + 10, cod + 13, b"\xFF\xFF\xFF")) == "code-block count exceeds supported limit (250,000)"
+        let bypass = spliced(stream, cod + 8, cod + 9, [1])
+        assert fault(bypass) == "code-block styles with bypass or termall are not supported"
+        let small = Precincts { ppx: 4, ppy: 4 }
+        let w = j2k_wire.BitWriter.new()
+        let r = try transcode_codestream(stream, whole(stream), small, .Jpeg2000, mut w)
+        assert r is .Err(e) && e.message == "16x16 precincts change the code-block partition"
+    }
+}
+
+test "damaged files are refused or come out sound" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.SystemFs } {
+        let input = load("input", SMALL)?
+        let _ = seed
+        for _ in 0..200 {
+            let data = input.clone()
+            for _ in 0..=t.pick(3) { data[t.pick(data.len())] = t.pick(256).to_u8() }
+            if t.pick(4) == 0 { data = data[..t.pick(data.len())].to_vec() }
+            let r = try transcode_file(data, DEFAULT_PRECINCTS, .Jpip)
+            if r is .Ok(output) {
+                let jp2c = j2k.read_jp2(output, .Jpip)?
+                j2k.check_jp2_header(output, jp2c)?
+                j2k.check_served_codestream(output, jp2c.contents())?
+            }
+        }
+    }
+}
+
+test "boxes keep their order and their bytes" {
+    provide { std.sys.SystemFs } {
+        let input = load("input", SMALL)?
+        let jp2c = j2k.read_jp2(input, .Jpip)?
+        let xml = b"\x00\x00\x00\x0Exml <a/>\x00\x01"
+        let long = b"\x00\x00\x00\x01free\x00\x00\x00\x00\x00\x00\x00\x12\x05\x06"
+        let open = b"\x00\x00\x00\x00uuid0123456789abcdef"
+        let file = spliced(input, jp2c.start, jp2c.start, long)
+        file.push_bytes(xml)
+        file.push_bytes(open)
+        let output = transcode_file(file, DEFAULT_PRECINCTS, .Jpip)?
+        assert output[jp2c.start..jp2c.start + long.len()] == long
+        let tail = b"\x00\x00\x00\x0Cxml <a/>\x00\x00\x00\x00uuid0123456789abcdef"
+        assert output[output.len() - tail.len()..] == tail
+    }
+}

@@ -1,0 +1,29 @@
+/// The precinct size of an output.
+namespace transcode
+
+/// Precincts of 2 to 32,768 samples a side, as exponents.
+@derive(Copy, Eq)
+pub struct Precincts {
+    priv ppx: u64
+    priv ppy: u64
+}
+
+/// Precincts of 128 by 128 samples.
+pub const DEFAULT_PRECINCTS: Precincts = Precincts { ppx: 7, ppy: 7 }
+
+/// The exponent of a power of two from 2 to 32,768 written in decimal.
+priv fn exponent(digits: str) -> Option<u64> {
+    // `parse_u64` takes a sign.
+    if digits.starts_with("+") { return .None }
+    let value = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if value < 2 || value > 32_768 || value & (value - 1) != 0 { return .None }
+    .Some(value.trailing_zeros())
+}
+
+/// Reads `W,H`.
+pub fn Precincts.parse(text: str) -> Option<Precincts> {
+    let sides = text.split_once(",") catch { NotFound { .. } => return .None }
+    let .Some(ppx) = exponent(sides.before) else { return .None }
+    let .Some(ppy) = exponent(sides.after) else { return .None }
+    .Some(Precincts { ppx, ppy })
+}

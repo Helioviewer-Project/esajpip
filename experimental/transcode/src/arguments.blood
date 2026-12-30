@@ -1,0 +1,15 @@
+/// The command line of the tools.
+namespace transcode
+
+/// The arguments after the program name.
+pub fn arguments() -> Vec<str> needs { std.sys.Env } fails { j2k.Failed } {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(word) {
+        words.push(std.path.OsPath.from_owned_bytes(move word).to_str() catch {
+            _ => fail j2k.Failed { message: "an argument is not UTF-8" }
+        })
+        i += 1
+    }
+    words
+}

@@ -1,0 +1,17 @@
+/// `hv_transcode`: rewrites JP2 files for JHelioviewer and the JPIP server.
+Package {
+    name: "hv_transcode"
+    entry: "hv_transcode.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "j2k", source: .Path { path: "../j2k" } }
+        Dep {
+            name: "transcode"
+            source: .Path { path: "../transcode" }
+            caps: [.Env, .Fs, .Process]
+            allow_ffi: true
+        }
+    ]
+}

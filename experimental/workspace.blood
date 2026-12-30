@@ -1,8 +1,10 @@
 Workspace {
     members: [
         "esajpip",
+        "hv_transcode",
         "j2k",
         "j2k_wire",
         "jpip",
+        "transcode",
     ]
 }

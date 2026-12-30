@@ -1,0 +1,64 @@
+/// Rewrites JP2 files.
+namespace transcode
+
+/// Transcodes the JP2 file `data`. Its boxes keep their order and contents,
+/// but the codestream, the end of XML boxes and the fields that readers ignore.
+pub fn transcode_file(data: [u8], precincts: Precincts, profile: j2k.Profile) -> Vec<u8> fails { j2k.Failed } {
+    let w = j2k_wire.BitWriter.with_capacity(data.len() + data.len() / 16)
+    write_file(data, precincts, profile, mut w) catch {
+        j2k.Rejected { reason, at } => fail j2k.Rejected { reason, at }.to_failed(),
+        j2k.Failed { message } => fail j2k.Failed { message },
+        _ => fail j2k.Failed { message: "the output cannot be encoded" },
+    }
+    if w.byte_pos() > j2k.FILE_LIMIT {
+        fail j2k.Failed { message: "file.size-limit: output larger than INT_MAX bytes" }
+    }
+    w.into_bytes()
+}
+
+priv fn write_file(
+    data: [u8], precincts: Precincts, profile: j2k.Profile, mut w: j2k_wire.BitWriter,
+) fails { j2k.Failed, j2k.Rejected, j2k_wire.CodecError } {
+    let jp2c = j2k.read_jp2(data, profile)?
+    j2k.check_jp2_header(data, jp2c)?
+    let boxes = j2k.Siblings.top_level(data.len())
+    while boxes.next(data)? is .Some(b) {
+        let start = w.byte_pos()
+        match b.kind {
+            j2k.BOX_JP2C => {
+                let _ = j2k.begin_box(mut w, b.kind)?
+                transcode_codestream(data, b.contents(), precincts, profile, mut w)?
+                j2k.end_box(mut w, start)?
+            }
+            j2k.BOX_XML => write_xml(data, b, mut w)?,
+            j2k.BOX_FTYP => {
+                w.write_bytes(b.whole().of(data))
+                // MinV (T.800 I.5.2), after BR.
+                w.patch_uint_be(start + b.payload - b.start + 4, 0, 4)?
+            }
+            j2k.BOX_JP2H => {
+                w.write_bytes(b.whole().of(data))
+                let children = j2k.Siblings.inside(b, 0)
+                while children.next(data)? is .Some(child) {
+                    // PREC and APPROX (I.5.3.3), after METH.
+                    if child.kind == j2k.BOX_COLR {
+                        w.patch_uint_be(start + child.payload - b.start + 1, 0, 2)?
+                    }
+                }
+            }
+            _ => w.write_bytes(b.whole().of(data)),
+        }
+    }
+}
+
+/// Copies an XML box up to its first NUL: XML has none, but old versions of
+/// Kakadu wrote one at the end.
+priv fn write_xml(data: [u8], b: j2k.BoxSpan, mut w: j2k_wire.BitWriter) fails { j2k_wire.CodecError } {
+    let nul = data.find_byte(b.payload, b.end, 0)
+    if nul == b.end {
+        w.write_bytes(b.whole().of(data))
+        return
+    }
+    j2k.write_box_header(mut w, b.kind, nul - b.payload)?
+    w.write_bytes(data[b.payload..nul])
+}

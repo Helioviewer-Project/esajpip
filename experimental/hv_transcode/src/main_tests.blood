@@ -1,0 +1,21 @@
+/// The arguments of `hv_transcode`.
+namespace hv_transcode
+
+test "the options come before the two names" {
+    let plain = parse(["in", "out"])?
+    assert plain.input == "in" && plain.output == "out" && plain.precincts == transcode.DEFAULT_PRECINCTS
+    let sized = parse(["-p", "64,64", "-p", "256,512", "-", "-p"])?
+    assert sized.input == "-" && sized.output == "-p"
+    assert transcode.Precincts.parse("256,512") is .Some(p) && sized.precincts == p
+}
+
+test "other command lines are refused" {
+    let none: Vec<str> = []
+    let wrong = [none, ["in"], ["in", "out", "more"], ["-p"], ["-x", "in", "out"], ["-p", "128,128", "in"], ["in", "-p", "128,128", "out"]]
+    for words in wrong {
+        let r = try parse(words)
+        assert r is .Err(e) && e.message == USAGE
+    }
+    let r = try parse(["-p", "100,128", "in", "out"])
+    assert r is .Err(e) && e.message == "hv_transcode: -p takes W,H: powers of 2 from 2 to 32,768"
+}

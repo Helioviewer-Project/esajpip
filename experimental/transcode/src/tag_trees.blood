@@ -1,0 +1,116 @@
+/// The tag trees of the packet headers (T.800 B.10.2): one for each band of a
+/// precinct that has code-blocks.
+namespace transcode
+
+/// The value of a node that no layer or bit-plane reaches.
+priv const UNKNOWN: u32 = 1 << 30
+
+/// The shape of all trees of a tile. The nodes of a tree follow one another,
+/// the leaves first, along the rows of the precinct.
+pub struct Forest {
+    /// The first leaf of each precinct and band.
+    priv roots: Vec<u32>
+    /// The parent of each node, or the node itself for a root.
+    priv parents: Vec<u32>
+}
+
+/// The bands a precinct can have.
+priv const BANDS: u64 = 3
+
+pub fn Forest.plant(g: j2k.Geometry) -> Forest {
+    let f = Forest { roots: Vec.filled(g.precincts * BANDS, 0), parents: [] }
+    for r in g.resolutions {
+        for i in 0..r.precincts.count() {
+            for k in 0..r.bands.len() {
+                f.roots[(r.first_precinct + i) * BANDS + k] = f.parents.len().to_u32()
+                let blocks = r.precinct_blocks(r.bands[k], i)
+                f.add_tree(blocks.across, blocks.down)
+            }
+        }
+    }
+    f
+}
+
+priv fn Forest.add_tree(mut f: Forest, width: u64, height: u64) {
+    if width == 0 || height == 0 { return }
+    let across = width
+    let down = height
+    let level = f.parents.len()
+    while across * down != 1 {
+        let next = level + across * down
+        let half = j2k.div_ceil(across, 2)
+        for y in 0..down {
+            for x in 0..across { f.parents.push((next + y / 2 * half + x / 2).to_u32()) }
+        }
+        level = next
+        across = half
+        down = j2k.div_ceil(down, 2)
+    }
+    f.parents.push(level.to_u32())
+}
+
+/// The first leaf of the tree of a precinct in the tile and one of its bands.
+pub fn Forest.leaves(f: Forest, precinct: u64, band: u64) -> u64 {
+    f.roots[precinct * BANDS + band].to_u64()
+}
+
+/// What is known of the values in the trees.
+pub struct TagTrees {
+    priv values: Vec<u32>
+    /// What each value was compared with last.
+    priv lows: Vec<u32>
+    /// Whether the header writer has given a value away.
+    priv told: Vec<bool>
+}
+
+pub fn TagTrees.new(f: Forest) -> TagTrees {
+    let nodes = f.parents.len()
+    TagTrees {
+        values: Vec.filled(nodes, UNKNOWN),
+        lows: Vec.filled(nodes, 0),
+        told: Vec.filled(nodes, false),
+    }
+}
+
+/// Gives every node the least value of its children, once the leaves have theirs.
+pub fn TagTrees.fill(mut t: TagTrees, f: Forest) {
+    // A parent comes after its children.
+    for i in 0..t.values.len() {
+        let parent = f.parents[i].to_u64()
+        if t.values[i] < t.values[parent] { t.values[parent] = t.values[i] }
+    }
+}
+
+/// Reads what tells whether the value of `node` is below `threshold`, for the
+/// node and those above it. Returns the least value it can have.
+pub fn TagTrees.read(
+    mut t: TagTrees, f: Forest, node: u64, threshold: u32, mut bits: HeaderReader,
+) -> u32 fails { HeaderFault } {
+    let parent = f.parents[node].to_u64()
+    let above = if parent == node { 0 } else { t.read(f, parent, threshold, mut bits)? }
+    let low = std.num.max(above, t.lows[node])
+    while low < threshold && low < t.values[node] {
+        if bits.bit()? { t.values[node] = low } else { low += 1 }
+    }
+    t.lows[node] = low
+    low
+}
+
+/// Writes what `read` reads.
+pub fn TagTrees.write(
+    mut t: TagTrees, f: Forest, node: u64, threshold: u32, mut bits: HeaderWriter,
+) -> u32 {
+    let parent = f.parents[node].to_u64()
+    let above = if parent == node { 0 } else { t.write(f, parent, threshold, mut bits) }
+    let low = std.num.max(above, t.lows[node])
+    while low < threshold && low < t.values[node] {
+        bits.bit(false)
+        low += 1
+    }
+    if low < threshold && !t.told[node] {
+        bits.bit(true)
+        t.told[node] = true
+    }
+    t.lows[node] = low
+    low
+}

@@ -1,0 +1,375 @@
+/// Packets (T.800 B.9 and B.10), read and written without touching the data
+/// of the code-blocks.
+namespace transcode
+
+/// The most contributions of code-blocks to layers in a tile: a packet header
+/// can declare one in a few bits.
+priv const CONTRIBUTION_LIMIT: u64 = 8_000_000
+
+/// An SOP marker segment (A.8.1).
+priv const SOP_BYTES: u64 = 6
+
+/// No contribution.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// The bytes a code-block has in one layer.
+@derive(Copy)
+priv struct Contribution {
+    start: u64
+    length: u64
+    /// The code-block's contribution to a later layer, or `NONE`.
+    next: u32
+    layer: u32
+    passes: u32
+}
+
+@derive(Copy)
+priv struct Block {
+    /// The layer of its first contribution, or `UNKNOWN`.
+    first_layer: u32
+    /// The missing most significant bit-planes (B.10.5).
+    zero_planes: u32
+    /// The first contribution not written yet, and the last one, or `NONE`.
+    next: u32
+    last: u32
+}
+
+/// The code-blocks of a tile.
+pub struct Blocks {
+    priv blocks: Vec<Block>
+    priv contributions: Vec<Contribution>
+}
+
+/// The data of the tile-parts of a tile.
+priv struct TileData {
+    parts: Vec<j2k.Extent>
+    /// Whether the last tile-part has Psot = 0.
+    open_ended: bool
+}
+
+/// The bits of `value`, 0 for 0.
+priv fn bit_length(value: u64) -> u64 { 64 - value.leading_zeros() }
+
+/// A length indicator of a code-block has this many bits more than Lblock (B.10.7.1).
+priv fn pass_bits(passes: u64) -> u64 { bit_length(passes) - 1 }
+
+priv fn Blocks.add(mut b: Blocks, block: u64, layer: u32, passes: u64, length: u64) fails { HeaderFault } {
+    let index = b.contributions.len()
+    if index == CONTRIBUTION_LIMIT { fail .Contributions }
+    b.contributions.push(Contribution {
+        start: 0,
+        length,
+        next: NONE,
+        layer,
+        passes: passes.to_u32(),
+    })
+    let last = b.blocks[block].last
+    if last == NONE {
+        b.blocks[block].next = index.to_u32()
+    } else { b.contributions[last.to_u64()].next = index.to_u32() }
+    b.blocks[block].last = index.to_u32()
+}
+
+/// The state of the packet headers read or written so far.
+priv struct Headers {
+    forest: Forest
+    inclusion: TagTrees
+    zero_planes: TagTrees
+    /// Lblock of each code-block.
+    lblocks: Vec<u64>
+}
+
+priv fn Headers.new(g: j2k.Geometry) -> Headers {
+    let forest = Forest.plant(g)
+    let inclusion = TagTrees.new(forest)
+    let zero_planes = TagTrees.new(forest)
+    Headers { forest, inclusion, zero_planes, lblocks: Vec.filled(g.blocks, 3) }
+}
+
+/// Reads the header of packet `p` and adds its contributions, whose data is
+/// still to be found.
+priv fn Headers.read(
+    mut h: Headers, g: j2k.Geometry, p: j2k.Packet, mut bits: HeaderReader, mut blocks: Blocks,
+) -> u64 fails { HeaderFault } {
+    if !bits.bit()? { return bits.finish()? }
+    let r = g.resolutions[p.resolution.to_u64()]
+    let precinct = p.precinct.to_u64()
+    for k in 0..r.bands.len() {
+        let band = r.bands[k]
+        let cells = r.precinct_blocks(band, precinct)
+        let leaf = h.forest.leaves(r.first_precinct + precinct, k)
+        for y in cells.y..cells.y + cells.down {
+            for x in cells.x..cells.x + cells.across {
+                h.read_block(band.block_number(x, y), leaf, p.layer, mut bits, mut blocks)?
+                leaf += 1
+            }
+        }
+    }
+    bits.finish()?
+}
+
+priv fn Headers.read_block(
+    mut h: Headers, block: u64, leaf: u64, layer: u32, mut bits: HeaderReader, mut blocks: Blocks,
+) fails { HeaderFault } {
+    if blocks.blocks[block].first_layer != UNKNOWN {
+        if !bits.bit()? { return }
+    } else {
+        let _ = h.inclusion.read(h.forest, leaf, layer + 1, mut bits)?
+        if h.inclusion.values[leaf] > layer { return }
+        blocks.blocks[block].zero_planes = h.zero_planes.read(h.forest, leaf, UNKNOWN, mut bits)?
+        blocks.blocks[block].first_layer = layer
+    }
+    let passes = bits.passes()?
+    while bits.bit()? { h.lblocks[block] += 1 }
+    let length = bits.bits(h.lblocks[block] + pass_bits(passes))?
+    blocks.add(block, layer, passes, length)?
+}
+
+/// Whether `data` has the marker `code` at `at`, before `end`.
+priv fn has_marker(data: [u8], at: u64, end: u64, code: u64) -> bool {
+    end - at >= j2k.MARKER_BYTES && data.load_u16_be(at).to_u64() == code
+}
+
+/// Whether a decoder would take bytes of a code-block for a marker (C.3.4).
+priv fn holds_marker(coded: [u8]) -> bool {
+    let at = coded.find_byte(0, coded.len(), 0xFF)
+    while at + 1 < coded.len() {
+        if coded[at + 1] > 0x8F { return true }
+        at = coded.find_byte(at + 1, coded.len(), 0xFF)
+    }
+    false
+}
+
+/// A position in the data of a tile.
+@derive(Copy)
+priv struct Position {
+    part: u64
+    at: u64
+}
+
+/// Moves over the tile-parts that end here: they end between packets (A.4.2).
+priv fn Position.skip_ended(mut p: Position, parts: [j2k.Extent]) {
+    while p.part < parts.len() && p.at == parts[p.part].end {
+        p.part += 1
+        if p.part < parts.len() { p.at = parts[p.part].start }
+    }
+}
+
+/// Finds the code-blocks of a tile in its `packets`, which are in order.
+priv fn read_packets(
+    data: [u8], g: j2k.Geometry, packets: [j2k.Packet], tile: TileData, style: j2k_wire.Scod,
+) -> Blocks fails { j2k.Failed } {
+    let blocks = Blocks {
+        blocks: Vec.filled(g.blocks, Block {
+            first_layer: UNKNOWN,
+            zero_planes: 0,
+            next: NONE,
+            last: NONE,
+        }),
+        contributions: [],
+    }
+    let headers = Headers.new(g)
+    let parts = tile.parts
+    let position = Position { part: 0, at: if parts.is_empty() { 0 } else { parts[0].start } }
+    for number in 0..packets.len() {
+        position.skip_ended(parts)
+        if position.part == parts.len() {
+            fail j2k.Failed { message: "truncated input is not supported: missing packets" }
+        }
+        let end = parts[position.part].end
+        let is_last = position.part + 1 == parts.len()
+        // With Psot = 0 the last tile-part runs to the EOC, over any tile-part
+        // after it. No packet starts with FF 90, as bits are stuffed after FF.
+        if tile.open_ended && has_marker(data, position.at, end, j2k.MARKER_SOT) {
+            fail j2k.Failed { message: "Psot=0 is only valid for the last tile-part" }
+        }
+        if style.sopMarkers { position.at = skip_sop(data, position.at, end, number)? }
+        let bits = HeaderReader.new(data, position.at, end)
+        let first = blocks.contributions.len()
+        position.at = headers.read(g, packets[number], mut bits, mut blocks) catch {
+            HeaderFault.Overrun => fail j2k.Failed { message: overrun(is_last, "incomplete packet header") },
+            HeaderFault.Stuffing => fail j2k.Failed {
+                message: "invalid bit stuffing in packet header $number",
+            },
+            HeaderFault.Contributions => fail j2k.Failed {
+                message: "code-block contribution count exceeds supported limit (8,000,000)",
+            },
+        }
+        if style.ephMarkers {
+            if !has_marker(data, position.at, end, j2k.MARKER_EPH) {
+                fail j2k.Failed { message: "missing EPH marker after packet header $number" }
+            }
+            position.at += j2k.MARKER_BYTES
+        }
+        for i in first..blocks.contributions.len() {
+            let length = blocks.contributions[i].length
+            if length > end - position.at {
+                fail j2k.Failed { message: overrun(is_last, "packet data overruns the tile") }
+            }
+            check_coded(data[position.at..position.at + length], number)?
+            blocks.contributions[i].start = position.at
+            position.at += length
+        }
+    }
+    position.skip_ended(parts)
+    if position.part == parts.len() { return blocks }
+    if tile.open_ended && has_marker(data, position.at, parts[position.part].end, j2k.MARKER_SOT) {
+        fail j2k.Failed { message: "Psot=0 is only valid for the last tile-part" }
+    }
+    let rest = parts[position.part].end - position.at
+    for part in parts[position.part + 1..] { rest += part.len() }
+    fail j2k.Failed { message: "$rest unparsed tile bytes" }
+}
+
+priv fn overrun(is_last: bool, what: str) -> str {
+    if is_last { "truncated input is not supported: $what" } else {
+        "packet crosses a tile-part boundary"
+    }
+}
+
+/// The position after the SOP marker segment of packet `number`, if there is
+/// one at `at`. Nsop numbers the packets modulo 65,536 (A.8.1).
+priv fn skip_sop(data: [u8], at: u64, end: u64, number: u64) -> u64 fails { j2k.Failed } {
+    if !has_marker(data, at, end, j2k.MARKER_SOP) { return at }
+    if end - at < SOP_BYTES
+        || data.load_u16_be(at + 2) != 4
+        || data.load_u16_be(at + 4).to_u64() != number % 65_536
+    {
+        fail j2k.Failed { message: "invalid SOP marker segment before packet $number" }
+    }
+    at + SOP_BYTES
+}
+
+/// Checks that the bytes of a code-block can stand next to any other.
+priv fn check_coded(coded: [u8], number: u64) fails { j2k.Failed } {
+    if !coded.is_empty() && coded[coded.len() - 1] == 0xFF {
+        fail j2k.Failed {
+            message: "a code-block's contribution to packet $number ends in 0xFF (T.800 B.10.7)",
+        }
+    }
+    if holds_marker(coded) {
+        fail j2k.Failed {
+            message: "a code-block's contribution to packet $number holds 0xFF and a byte above 0x8F, a marker (T.800 C.3.4)",
+        }
+    }
+}
+
+/// Packets ready to be written: their headers, and the contributions after each.
+pub struct Packed {
+    priv headers: Vec<u8>
+    priv contributions: Vec<Contribution>
+    priv order: Vec<u32>
+    /// Where the header and the contributions of each packet end.
+    priv ends: Vec<(u64, u64)>
+    /// The bytes of each packet.
+    priv lengths: Vec<u64>
+}
+
+/// Puts the code-blocks into `packets`, in their order. A packet always has a
+/// full header, never the one bit that stands for an empty packet.
+pub fn Blocks.pack(move b: Blocks, g: j2k.Geometry, packets: [j2k.Packet]) -> Packed {
+    let headers = Headers.new(g)
+    headers.fill(g, b.blocks)
+    let bits = HeaderWriter.new()
+    let order: Vec<u32> = Vec.with_capacity(b.contributions.len())
+    let ends: Vec<(u64, u64)> = Vec.with_capacity(packets.len())
+    let lengths: Vec<u64> = Vec.with_capacity(packets.len())
+    for p in packets {
+        let start = bits.bytes.len()
+        let first = order.len()
+        headers.write(g, p, mut bits, mut b, mut order)
+        let length = bits.bytes.len() - start
+        for i in order[first..] { length += b.contributions[i.to_u64()].length }
+        ends.push((bits.bytes.len(), order.len()))
+        lengths.push(length)
+    }
+    let Blocks { contributions, .. } = b
+    Packed { headers: bits.bytes, contributions, order, ends, lengths }
+}
+
+/// Sets the values in the tag trees from the code-blocks.
+priv fn Headers.fill(mut h: Headers, g: j2k.Geometry, blocks: [Block]) {
+    for r in g.resolutions {
+        for i in 0..r.precincts.count() {
+            for k in 0..r.bands.len() {
+                let band = r.bands[k]
+                let cells = r.precinct_blocks(band, i)
+                let leaf = h.forest.leaves(r.first_precinct + i, k)
+                for y in cells.y..cells.y + cells.down {
+                    for x in cells.x..cells.x + cells.across {
+                        let block = blocks[band.block_number(x, y)]
+                        h.inclusion.values[leaf] = std.num.min(block.first_layer, g.layers.to_u32())
+                        h.zero_planes.values[leaf] = block.zero_planes
+                        leaf += 1
+                    }
+                }
+            }
+        }
+    }
+    h.inclusion.fill(h.forest)
+    h.zero_planes.fill(h.forest)
+}
+
+/// Writes the header of packet `p`, and adds its contributions to `order`.
+priv fn Headers.write(
+    mut h: Headers, g: j2k.Geometry, p: j2k.Packet, mut bits: HeaderWriter, mut blocks: Blocks,
+    mut order: Vec<u32>,
+) {
+    bits.bit(true)
+    let r = g.resolutions[p.resolution.to_u64()]
+    let precinct = p.precinct.to_u64()
+    for k in 0..r.bands.len() {
+        let band = r.bands[k]
+        let cells = r.precinct_blocks(band, precinct)
+        let leaf = h.forest.leaves(r.first_precinct + precinct, k)
+        for y in cells.y..cells.y + cells.down {
+            for x in cells.x..cells.x + cells.across {
+                h.write_block(band.block_number(x, y), leaf, p.layer, mut bits, mut blocks, mut order)
+                leaf += 1
+            }
+        }
+    }
+    bits.finish()
+}
+
+priv fn Headers.write_block(
+    mut h: Headers, block: u64, leaf: u64, layer: u32, mut bits: HeaderWriter, mut blocks: Blocks,
+    mut order: Vec<u32>,
+) {
+    let b = blocks.blocks[block]
+    let is_included = b.next != NONE && blocks.contributions[b.next.to_u64()].layer == layer
+    if b.first_layer < layer {
+        bits.bit(is_included)
+    } else {
+        let _ = h.inclusion.write(h.forest, leaf, layer + 1, mut bits)
+        if is_included { let _ = h.zero_planes.write(h.forest, leaf, UNKNOWN, mut bits) }
+    }
+    if !is_included { return }
+    let c = blocks.contributions[b.next.to_u64()]
+    bits.passes(c.passes.to_u64())
+    // Lblock grows until the length fits (B.10.7.1).
+    let extra = pass_bits(c.passes.to_u64())
+    while h.lblocks[block] + extra < bit_length(c.length) {
+        bits.bit(true)
+        h.lblocks[block] += 1
+    }
+    bits.bit(false)
+    bits.bits(c.length, h.lblocks[block] + extra)
+    order.push(b.next)
+    blocks.blocks[block].next = c.next
+}
+
+/// Writes the packets, with the bytes of the code-blocks from `data`.
+pub fn Packed.write(p: Packed, data: [u8], mut w: j2k_wire.BitWriter) {
+    let header: u64 = 0
+    let first: u64 = 0
+    for (header_end, end) in p.ends {
+        w.write_bytes(p.headers[header..header_end])
+        for i in p.order[first..end] {
+            let c = p.contributions[i.to_u64()]
+            w.write_bytes(data[c.start..c.start + c.length])
+        }
+        header = header_end
+        first = end
+    }
+}

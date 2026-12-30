@@ -1,0 +1,151 @@
+/// Rewrites a codestream in RPCL order, with other precincts and PLT markers,
+/// without decoding it. Only the packets change.
+namespace transcode
+
+// What a header can declare with little data behind it.
+priv const BLOCK_LIMIT: u64 = 250_000
+priv const INPUT_PACKET_LIMIT: u64 = 16_000_000
+priv const OUTPUT_PACKET_LIMIT: u64 = 2_000_000
+
+/// The code-block styles whose passes end where the packet headers do not say:
+/// bypass and termination on each pass (T.800 Table A.19).
+priv const UNSUPPORTED_STYLES: u64 = 0x05
+
+@derive(Copy, Eq)
+priv enum Fate { Copied, Dropped, Rejected }
+
+/// What becomes of a marker of the main header other than COD. COC and POC
+/// change the packets, PPM moves their headers, and an unknown marker may do
+/// either.
+priv fn main_fate(code: u64) -> Fate {
+    match code {
+        j2k.MARKER_SIZ | j2k.MARKER_QCD | j2k.MARKER_QCC | j2k.MARKER_RGN | j2k.MARKER_CRG | j2k.MARKER_COM =>
+            .Copied,
+        j2k.MARKER_TLM | j2k.MARKER_PLM => .Dropped,
+        _ => .Rejected,
+    }
+}
+
+priv fn refuse_marker(place: str, code: u64) -> j2k.Failed {
+    j2k.Failed { message: "unsupported $place marker 0x${std.text.fmt_hex_u64_upper(code, 4)}" }
+}
+
+/// `cod` with the new precincts, in RPCL order, without SOP and EPH markers.
+priv fn new_cod(cod: j2k_wire.CodSegment, precincts: Precincts) -> j2k_wire.CodSegment {
+    let new = cod.clone()
+    new.body.scod.customPrecincts = true
+    new.body.scod.sopMarkers = false
+    new.body.scod.ephMarkers = false
+    new.body.sgcod.progression = j2k.RPCL
+    let size = j2k_wire.PrecinctSize { ppx: precincts.ppx, ppy: precincts.ppy }
+    new.body.spcod.precincts = Vec.filled(cod.body.spcod.levels + 1, size)
+    new
+}
+
+/// A codestream as read.
+priv struct Source {
+    siz: j2k.Siz
+    cod: j2k_wire.CodSegment
+    tile: TileData
+}
+
+/// Reads the codestream in `span`, writing its main header with the COD that
+/// has the new precincts.
+priv fn read_source(
+    data: [u8], span: j2k.Extent, precincts: Precincts, profile: j2k.Profile, mut w: j2k_wire.BitWriter,
+) -> Source fails { j2k.Failed, j2k.Rejected, j2k_wire.CodecError } {
+    let at = span.start + j2k.MARKER_BYTES
+    let c = j2k.Codestream.open(data, span, if profile == .Jpip { .PacketsJpip } else { .Packets })?
+    if profile == .Jpeg2000 { j2k.check_rsiz(c.siz.fixed.rsiz, at)? }
+    // T.800 B.12.1.3.
+    if !c.siz.is_dyadic() { fail j2k.Rejected { reason: "cod.progression-sampling", at } }
+    j2k.write_marker(mut w, j2k.MARKER_SOC)?
+    let tile = TileData { parts: [], open_ended: false }
+    loop {
+        match c.next(data)? {
+            .Segment(m) => {
+                if m.code == j2k.MARKER_COD && c.cod is .Some(cod) {
+                    j2k.write_cod(mut w, new_cod(cod, precincts))?
+                    continue
+                }
+                match main_fate(m.code) {
+                    .Copied => w.write_bytes(m.whole().of(data)),
+                    .Dropped => {}
+                    .Rejected => fail refuse_marker("main header", m.code),
+                }
+            }
+            .TilePart(open_ended) => {
+                if c.siz.tiles() != 1 {
+                    fail j2k.Failed { message: "only single-tile codestreams are supported" }
+                }
+                tile.open_ended = open_ended
+            }
+            .TileSegment(m) => {
+                if m.code != j2k.MARKER_PLT && m.code != j2k.MARKER_COM {
+                    fail refuse_marker("tile-part", m.code)
+                }
+            }
+            .TileData(part) => tile.parts.push(part),
+            .End => break,
+        }
+    }
+    let (siz, cod) = c.into_headers()
+    let .Some(cod) = cod else { fail j2k.Failed { message: "codestream.one-cod-before-sot" } }
+    Source { siz, cod, tile }
+}
+
+priv fn transcode_into(
+    data: [u8], span: j2k.Extent, precincts: Precincts, profile: j2k.Profile, mut w: j2k_wire.BitWriter,
+) fails { j2k.Failed, j2k.Rejected, j2k_wire.CodecError } {
+    let source = read_source(data, span, precincts, profile, mut w)?
+    let cod = source.cod.body
+    if cod.spcod.cbStyle & UNSUPPORTED_STYLES != 0 {
+        fail j2k.Failed { message: "code-block styles with bypass or termall are not supported" }
+    }
+    // A packet takes at least a byte (T.800 B.10.3).
+    let bytes: u64 = 0
+    for part in source.tile.parts { bytes += part.len() }
+    let old = if bytes > INPUT_PACKET_LIMIT {
+        j2k.Geometry.lay_out(source.siz, cod, INPUT_PACKET_LIMIT, "supported limit (16,000,000)")?
+    } else { j2k.Geometry.lay_out(source.siz, cod, bytes, "tile data")? }
+    if old.blocks > BLOCK_LIMIT {
+        fail j2k.Failed { message: "code-block count exceeds supported limit (250,000)" }
+    }
+    let blocks = read_packets(data, old, old.packets(), source.tile, cod.scod)?
+    let new = j2k.Geometry.lay_out(
+        source.siz, new_cod(source.cod, precincts).body, OUTPUT_PACKET_LIMIT,
+        "supported limit (2,000,000)",
+    )?
+    // Code-block numbers hold in both layouts.
+    if !old.has_same_blocks(new) {
+        let width: u64 = 1 << precincts.ppx
+        let height: u64 = 1 << precincts.ppy
+        fail j2k.Failed {
+            message: "${width}x$height precincts change the code-block partition",
+        }
+    }
+    let packed = blocks.pack(new, new.packets())
+    let start = j2k.begin_tile_part(mut w)?
+    j2k.write_plt(mut w, packed.lengths)?
+    j2k.write_marker(mut w, j2k.MARKER_SOD)?
+    packed.write(data, mut w)
+    j2k.end_tile_part(mut w, start)?
+    j2k.write_marker(mut w, j2k.MARKER_EOC)?
+}
+
+/// Transcodes the single-tile codestream in `span` and appends it to `w`,
+/// which is of no use after a failure.
+///
+/// The precincts must leave the code-blocks as they are. Of the main header,
+/// SIZ, QCD, QCC, RGN, CRG and COM are kept, TLM and PLM dropped, and other
+/// markers rejected; of the tile-part headers, PLT and COM are dropped and
+/// others rejected.
+pub fn transcode_codestream(
+    data: [u8], span: j2k.Extent, precincts: Precincts, profile: j2k.Profile, mut w: j2k_wire.BitWriter,
+) fails { j2k.Failed } {
+    transcode_into(data, span, precincts, profile, mut w) catch {
+        j2k.Rejected { reason, at } => fail j2k.Rejected { reason, at }.to_failed(),
+        j2k.Failed { message } => fail j2k.Failed { message },
+        _ => fail j2k.Failed { message: "the output cannot be encoded" },
+    }
+}

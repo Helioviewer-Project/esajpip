@@ -1,0 +1,119 @@
+/// The bits of packet headers: after a byte 0xFF the next one carries 7 bits,
+/// under a stuffed 0 (T.800 B.10.1).
+namespace transcode
+
+/// Why a packet header cannot be read.
+@derive(Copy, Eq)
+priv enum HeaderFault {
+    /// It runs past its tile-part.
+    Overrun
+    /// The bit after a byte 0xFF is not 0.
+    Stuffing
+    /// The tile has more contributions than are supported.
+    Contributions
+}
+
+/// Values stop growing here: no code-block has that many bytes.
+priv const HUGE: u64 = 1 << 62
+
+@derive(Copy)
+pub struct HeaderReader {
+    priv data: [u8]
+    /// The next byte, and the end of the tile-part.
+    priv at: u64
+    priv end: u64
+    priv current: u64
+    priv left: u64
+}
+
+pub fn HeaderReader.new(data: [u8], at: u64, end: u64) -> HeaderReader from { data } {
+    HeaderReader { data, at, end, current: 0, left: 0 }
+}
+
+priv fn HeaderReader.next_byte(mut r: HeaderReader) fails { HeaderFault } {
+    if r.at >= r.end { fail .Overrun }
+    let byte = r.data[r.at].to_u64()
+    let stuffed = r.current == 0xFF
+    if stuffed && byte >= 0x80 { fail .Stuffing }
+    r.at += 1
+    r.current = byte
+    r.left = if stuffed { 7 } else { 8 }
+}
+
+pub fn HeaderReader.bit(mut r: HeaderReader) -> bool fails { HeaderFault } {
+    if r.left == 0 { r.next_byte()? }
+    r.left -= 1
+    (r.current >> r.left) & 1 == 1
+}
+
+pub fn HeaderReader.bits(mut r: HeaderReader, count: u64) -> u64 fails { HeaderFault } {
+    let value: u64 = 0
+    for _ in 0..count {
+        let bit: u64 = if r.bit()? { 1 } else { 0 }
+        value = std.num.min(value * 2 + bit, HUGE)
+    }
+    value
+}
+
+/// The position after the header, whose last byte 0xFF a stuffed one follows.
+pub fn HeaderReader.finish(mut r: HeaderReader) -> u64 fails { HeaderFault } {
+    if r.current == 0xFF { r.next_byte()? }
+    r.at
+}
+
+/// Appends packet headers to a buffer.
+pub struct HeaderWriter {
+    priv bytes: Vec<u8>
+    priv current: u64
+    priv left: u64
+}
+
+pub fn HeaderWriter.new() -> HeaderWriter { HeaderWriter { bytes: [], current: 0, left: 8 } }
+
+pub fn HeaderWriter.bit(mut w: HeaderWriter, bit: bool) {
+    w.current = w.current << 1 | (if bit { 1 } else { 0 })
+    w.left -= 1
+    if w.left == 0 { w.end_byte() }
+}
+
+priv fn HeaderWriter.end_byte(mut w: HeaderWriter) {
+    w.bytes.push(w.current.to_u8())
+    w.left = if w.current == 0xFF { 7 } else { 8 }
+    w.current = 0
+}
+
+pub fn HeaderWriter.bits(mut w: HeaderWriter, value: u64, count: u64) {
+    for i in 0..count { w.bit((value >> (count - 1 - i)) & 1 == 1) }
+}
+
+/// Ends a header with zero bits, or with a stuffed byte after a byte 0xFF.
+pub fn HeaderWriter.finish(mut w: HeaderWriter) {
+    if w.left != 8 { w.bytes.push((w.current << w.left).to_u8()) }
+    w.current = 0
+    w.left = 8
+}
+
+/// The coding passes of a contribution, 1 to 164 (T.800 Table B.4).
+pub fn HeaderReader.passes(mut r: HeaderReader) -> u64 fails { HeaderFault } {
+    if !r.bit()? { return 1 }
+    if !r.bit()? { return 2 }
+    let few = r.bits(2)?
+    if few != 3 { return 3 + few }
+    let more = r.bits(5)?
+    if more != 31 { return 6 + more }
+    37 + r.bits(7)?
+}
+
+pub fn HeaderWriter.passes(mut w: HeaderWriter, count: u64) {
+    if count == 1 {
+        w.bit(false)
+    } else if count == 2 {
+        w.bits(0b10, 2)
+    } else if count <= 5 {
+        w.bits(0b1100 | (count - 3), 4)
+    } else if count <= 36 {
+        w.bits(0b1_1110_0000 | (count - 6), 9)
+    } else {
+        w.bits(0b1111_1111_1000_0000 | (count - 37), 16)
+    }
+}

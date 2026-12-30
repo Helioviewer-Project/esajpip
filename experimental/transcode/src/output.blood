@@ -1,0 +1,236 @@
+/// Files that appear under their names only when they are complete.
+namespace transcode
+
+/// What `std` does not offer for an output file.
+pub shareable extern service FileCalls {
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+}
+
+/// The default handler, the one that ignores a signal, and an ID that stays as it is.
+priv const SIG_DFL: u64 = 0
+priv const SIG_IGN: u64 = 1
+priv const KEEP_ID: u32 = 0xFFFF_FFFF
+
+/// As many symbolic links as Linux follows.
+priv const LINK_LIMIT: u64 = 40
+
+// The kind of a file and its permissions in a mode.
+priv const FILE_KIND: u16 = 0o170000
+priv const REGULAR: u16 = 0o100000
+priv const PERMISSIONS: u32 = 0o777
+
+/// How much is written between two looks at the signals.
+priv const CHUNK_BYTES: u64 = 16 << 20
+
+/// An output file under a temporary name, next to the file it will replace.
+/// SIGINT, SIGTERM, SIGHUP and SIGQUIT remove it and end the program.
+pub linear struct Output {
+    priv name: str
+    priv target: str
+    priv temporary: str
+    priv file: std.os.Fd
+    priv signals: std.sys.SignalWatcher
+    /// The signals `signals` watches.
+    priv watched: Vec<std.sys.Signal>
+}
+
+/// Why `what` cannot be done with the file `name`.
+pub fn cannot(what: str, name: str, e: std.sys.IoError) -> j2k.Failed {
+    j2k.Failed { message: "cannot $what $name: ${e.kind.message()}" }
+}
+
+/// The file that opening `path` to write would write, which may not exist yet.
+priv fn destination(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    let at = path.clone()
+    for _ in 0..=LINK_LIMIT {
+        let file = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))
+        if file.is_ok() { return std.sys.Fs.resolve(at)? }
+        let status = try std.sys.Fs.lstat(at)
+        if !(status is .Ok(s) && s.kind == .Symlink) { return at }
+        let link = std.sys.Fs.read_link(at)?
+        let slash = try at.rfind("/")
+        // A relative link starts from its directory.
+        at = if slash is .Ok(i) && !link.starts_with("/") { "${at[..i + 1]}$link" } else { link }
+    }
+    fail std.sys.IoError { kind: .Other { code: std.os.ELOOP }, path: path.clone() }
+}
+
+/// The signals to clean up after: those the program does not ignore already.
+priv fn watched_signals() -> Vec<std.sys.Signal> needs { FileCalls } {
+    let watched: Vec<std.sys.Signal> = []
+    for s in [std.sys.Signal.Int, .Term, .Hup, .Quit] {
+        let before = FileCalls.signal(s.number(), SIG_IGN)
+        if before != SIG_IGN {
+            let _ = FileCalls.signal(s.number(), before)
+            watched.push(s)
+        }
+    }
+    watched
+}
+
+/// Starts a file that will be `name`, or what the symbolic link `name` points
+/// to. It gets the permissions `mode`, or else those of the file it replaces,
+/// and the owner and group of that file as far as they can be given.
+pub fn Output.create(name: str, mode: Option<u32>) -> Output
+    needs { FileCalls, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    let target = destination(name) catch { e => fail cannot("create", name, e) }
+    // The target is no symbolic link.
+    let found = try std.os.lstat(target)
+    let replaced: Option<std.sys.CStat> = if found is .Ok(s) && std.sys.stat_mode(s) & FILE_KIND == REGULAR {
+        .Some(s)
+    } else { .None }
+    let wanted: Option<u32> = if mode.is_none() && replaced is .Some(s) {
+        .Some(std.sys.stat_mode(s).to_u32() & PERMISSIONS)
+    } else { mode }
+    let watched = watched_signals()
+    let signals = std.sys.Signals.open(watched) catch { e => fail cannot("create", name, e) }
+    let (temporary, file) = create_beside(target, wanted) catch {
+        e => fail end_watch(move signals, watched, cannot("create", name, e))
+    }
+    let output = Output { name: name.clone(), target, temporary, file, signals, watched }
+    let fd = output.file.borrow().raw_fd()
+    if replaced is .Some(s) {
+        let gid = std.sys.stat_gid(s)
+        // Any user can give the file to a group of theirs.
+        if !give(fd, std.sys.stat_uid(s), gid) { let _ = give(fd, KEEP_ID, gid) }
+    }
+    // A change of owner may clear permissions.
+    if wanted is .Some(bits) {
+        std.os.fchmod(fd, bits) catch {
+            e => fail output.abort(
+                cannot("write", name, std.sys.IoError { kind: .Other { code: e.code }, path: "" }),
+            )
+        }
+    }
+    output
+}
+
+/// Whether the file could be given to this owner and group.
+priv fn give(fd: i32, uid: u32, gid: u32) -> bool needs { FileCalls } {
+    let given = try FileCalls.fchown(fd, uid, gid)
+    given.is_ok()
+}
+
+/// Creates a file next to `target`. A `mode` keeps it private until it has its owner.
+priv fn create_beside(target: str, mode: Option<u32>) -> (str, std.os.Fd)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let permissions: u32 = if mode.is_some() { 0o600 } else { 0o666 }
+    let number = std.sys.Process.pid().to_u64()
+    loop {
+        // As long as the suffix of mkstemp.
+        let path = "$target.${std.text.fmt_hex_u64(number & 0xFF_FFFF, 6)}"
+        let made = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, permissions)
+        match made {
+            .Ok(file) => return (path, file),
+            .Err(e) => {
+                if e.kind != .Exists { fail e }
+            }
+        }
+        number += 1
+    }
+}
+
+/// Removes the file and ends the program if a signal asks for it.
+priv fn Output.check_signals(o: Output)
+    needs { FileCalls, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    let received = try std.sys.Signals.try_recv(o.signals)
+    if received is .Ok(.Some(s)) {
+        obey(s, remove(o.temporary, j2k.Failed { message: "interrupted" }))?
+    }
+}
+
+/// Ends the program with a signal it has received. Fails with `why` only if
+/// that signal cannot end it.
+priv fn obey(s: std.sys.Signal, why: j2k.Failed) needs { FileCalls, std.sys.Process } fails { j2k.Failed } {
+    let _ = FileCalls.signal(s.number(), SIG_DFL)
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), s.number()) catch {
+        e => fail j2k.Failed { message: "${why.message}; cannot end the program: $e" }
+    }
+    fail j2k.Failed { message: why.message.clone() }
+}
+
+/// Lets signals end the program at once again, once there is no temporary file,
+/// and obeys one that has come before.
+priv fn unwatch(move signals: std.sys.SignalWatcher, watched: [std.sys.Signal])
+    needs { FileCalls, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    // First this, so that none is lost after the last look.
+    for s in watched { let _ = FileCalls.signal(s.number(), SIG_DFL) }
+    let received = try std.sys.Signals.try_recv(signals)
+    signals.close() catch { e => fail cannot("end", "the watch for signals", e) }
+    if received is .Ok(.Some(s)) { obey(s, j2k.Failed { message: "interrupted" })? }
+}
+
+/// As `unwatch`. Returns `why`, with what goes wrong.
+priv fn end_watch(move signals: std.sys.SignalWatcher, watched: [std.sys.Signal], why: j2k.Failed) -> j2k.Failed
+    needs { FileCalls, std.sys.Process, std.sys.Signals }
+{
+    let ended = try unwatch(move signals, watched)
+    if ended is .Err(e) { return j2k.Failed { message: "${why.message}; ${e.message}" } }
+    j2k.Failed { message: why.message.clone() }
+}
+
+/// Appends `bytes`.
+pub fn Output.write(o: Output, bytes: [u8])
+    needs { FileCalls, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    let at: u64 = 0
+    while at < bytes.len() {
+        o.check_signals()?
+        let end = std.num.min(at + CHUNK_BYTES, bytes.len())
+        std.sys.Fs.write_all(o.file, bytes[at..end]) catch { e => fail cannot("write", o.name, e) }
+        at = end
+    }
+}
+
+/// Replaces the bytes at `at`, which have been written already.
+pub fn Output.patch(o: Output, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { j2k.Failed } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        done += std.sys.Fs.write_at(o.file, at + done, bytes[done..]) catch {
+            e => fail cannot("write", o.name, e)
+        }
+    }
+}
+
+/// Gives the complete file its name.
+pub fn Output.commit(move o: Output)
+    needs { FileCalls, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { j2k.Failed }
+{
+    let checked = try o.check_signals()
+    if checked is .Err(e) { fail o.abort(e) }
+    let Output { name, target, temporary, file, signals, watched } = o
+    let result = try finish(temporary, target, move file)
+    if result is .Err(e) {
+        fail end_watch(move signals, watched, remove(temporary, cannot("write", name, e)))
+    }
+    unwatch(move signals, watched)?
+}
+
+priv fn finish(temporary: str, target: str, move file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move file)?
+    std.sys.Fs.rename(temporary, target)?
+}
+
+/// Removes the unfinished file at `path`. Returns `why`, with what goes wrong.
+priv fn remove(path: str, why: j2k.Failed) -> j2k.Failed needs { std.sys.Fs } {
+    let removed = try std.sys.Fs.remove(path)
+    if removed is .Err(e) && e.kind != .NotFound {
+        return j2k.Failed { message: "${why.message}; ${cannot("remove", path, e).message}" }
+    }
+    j2k.Failed { message: why.message.clone() }
+}
+
+/// Drops the file. Returns `why`, the reason to do so, with what goes wrong.
+pub fn Output.abort(move o: Output, why: j2k.Failed) -> j2k.Failed
+    needs { FileCalls, std.sys.Fs, std.sys.Process, std.sys.Signals }
+{
+    let Output { temporary, file, signals, watched, .. } = o
+    std.sys.Fs.close_quiet(move file)
+    end_watch(move signals, watched, remove(temporary, why))
+}

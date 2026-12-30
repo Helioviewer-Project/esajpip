@@ -1,0 +1,11 @@
+/// Rewrites JPEG 2000 files with other precincts and PLT markers.
+Package {
+    name: "transcode"
+    caps: [.Env, .Fs, .Process]
+    test_caps: [.Env, .Fs, .Process]
+    ffi: Ffi { symbols: ["fchown", "signal"] }
+    deps: [
+        Dep { name: "j2k_wire", source: .Path { path: "../j2k_wire" } }
+        Dep { name: "j2k", source: .Path { path: "../j2k" } }
+    ]
+}

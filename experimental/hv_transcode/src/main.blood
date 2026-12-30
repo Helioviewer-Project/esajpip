@@ -1,0 +1,89 @@
+/// The command line of `hv_transcode`. The input is read whole, and the output
+/// replaces the file of its name when it is complete, so both can be the same.
+namespace hv_transcode
+
+priv const USAGE: str = "usage: hv_transcode [-p W,H] input output"
+
+/// What to do, from the command line.
+priv struct Job {
+    input: str
+    output: str
+    precincts: transcode.Precincts
+}
+
+/// The job the `words` of the command line give, or why there is none.
+priv fn parse(words: [str]) -> Job fails { j2k.Failed } {
+    let precincts = transcode.DEFAULT_PRECINCTS
+    let i: u64 = 0
+    while i < words.len() && words[i].starts_with("-") && words[i] != "-" {
+        if words[i] != "-p" || i + 1 == words.len() { fail j2k.Failed { message: USAGE } }
+        let .Some(size) = transcode.Precincts.parse(words[i + 1]) else {
+            fail j2k.Failed {
+                message: "hv_transcode: -p takes W,H: powers of 2 from 2 to 32,768",
+            }
+        }
+        precincts = size
+        i += 2
+    }
+    if words.len() - i != 2 { fail j2k.Failed { message: USAGE } }
+    Job { input: words[i].clone(), output: words[i + 1].clone(), precincts }
+}
+
+/// The bytes of a regular file and its permissions.
+priv fn read_input(path: str) -> (std.bytes.Bytes, u32) needs { std.sys.Fs } fails { j2k.Failed, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let status = std.sys.Fs.stat_fd(file)?
+    if status.kind != .File { fail j2k.Failed { message: "$path: not a regular file" } }
+    if status.len > j2k.FILE_LIMIT {
+        fail j2k.Failed { message: "$path: file.size-limit: larger than INT_MAX bytes" }
+    }
+    (std.sys.Fs.read_regular_bounded_fd(file, j2k.FILE_LIMIT)?, status.mode.to_u32() & 0o777)
+}
+
+priv fn run(job: Job)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Signals, transcode.FileCalls }
+    fails { j2k.Failed }
+{
+    let Job { input, output, precincts } = job
+    let (data, mode) = read_input(input) catch {
+        j2k.Failed { message } => fail j2k.Failed { message },
+        std.sys.IoError { kind, .. } => fail j2k.Failed {
+            message: "cannot open $input: ${kind.message()}",
+        },
+    }
+    try {
+        let transcoded = transcode.transcode_file(data.view_of(), precincts, .Jpip)?
+        let file = transcode.Output.create(output, .Some(mode))?
+        let written = try file.write(transcoded)
+        if written is .Err(e) { fail file.abort(e) }
+        file.commit()?
+    } catch {
+        j2k.Failed { message } => fail j2k.Failed { message: "$input: $message" },
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let words = transcode.arguments() catch {
+        e => {
+            std.sys.Stdio.eprintln("hv_transcode: ${e.message}")
+            std.sys.Process.exit(1)
+            return
+        }
+    }
+    let job = parse(words) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    provide { std.os.Libc, transcode.FileCalls } {
+        run(job) catch {
+            e => {
+                std.sys.Stdio.eprintln("hv_transcode: ${e.message}")
+                std.sys.Process.exit(1)
+            }
+        }
+    }
+}
