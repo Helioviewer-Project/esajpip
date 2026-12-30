@@ -76,9 +76,9 @@ Run these here:
 blood check
 blood lint
 blood test --release
-blood build --release esajpip -o /path/to/esajpip
-blood build --release hv_transcode -o /path/to/hv_transcode
-blood build --release merge -o /path/to/hv_merge
+blood build --release --lto full esajpip -o /path/to/esajpip
+blood build --release --lto full hv_transcode -o /path/to/hv_transcode
+blood build --release --lto full merge -o /path/to/hv_merge
 ```
 
 The command tests of the C programs also run on these. They delete `WORK_DIR` first:
