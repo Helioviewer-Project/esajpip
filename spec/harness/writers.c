@@ -14,8 +14,8 @@
  *   - hv_transcode_file, where it accepts a .jp2 (64 x 64 and 128 x 128
  *     precincts): the output is valid at layer 2, and at layer 1 where the
  *     vector is (the transcoder keeps the header boxes and main-header
- *     segments it does not rewrite), and in the writer's form: hv_rewrite
- *     gives it back byte for byte.
+ *     segments it does not rewrite), and there in the writer's form:
+ *     hv_rewrite gives it back byte for byte.
  *   - hv_merge_buffers of jp2.jp2 and the vector, where it accepts a .jp2,
  *     with the codestreams embedded and linked: the output is valid at each
  *     layer where the vector is (hv_merge copies the codestreams; the
@@ -80,14 +80,16 @@ static void check_own_form(const char *name, const char *what, const uint8_t *bu
 }
 
 /* A written file: valid at layer 1 where its input is, and at layer 2
- * always, or with `as_input` where its input is. */
-static void check_valid(const char *name, const char *what, const uint8_t *buf, size_t size,
+ * always, or with `as_input` where its input is. Nonzero when the file is
+ * valid at layer 1. */
+static int check_valid(const char *name, const char *what, const uint8_t *buf, size_t size,
                         cf_kind kind, Label input, int as_input) {
     char detail[512];
     Label l = label(buf, size, kind);
     checked++;
     if ((input.std_ok && !l.std_ok) || (!l.prof_ok && (!as_input || input.prof_ok)))
         fail(name, what, describe(l, detail, sizeof detail));
+    return l.std_ok;
 }
 
 /* Nonzero when the input is in the writer's form. */
@@ -138,8 +140,10 @@ static void check_transcode(const char *name, const uint8_t *buf, size_t size, L
                               sizeof error) == 0) {
             transcoded++;
             snprintf(what, sizeof what, "transcode %d", 1 << precincts[i]);
-            check_valid(name, what, out.data, out.size, CF_JP2, input, 0);
-            check_own_form(name, what, out.data, out.size, 0);
+            /* hv_rewrite reads at layer 1: it takes no file that keeps a
+             * segment of its input that is invalid there. */
+            if (check_valid(name, what, out.data, out.size, CF_JP2, input, 0))
+                check_own_form(name, what, out.data, out.size, 0);
         }
         hv_out_free(&out);
     }
