@@ -1,0 +1,208 @@
+/// Packet lengths from the PLT marker segments (T.800 A.7.3), read as far as
+/// the requested packets need. Only a mark every few packets is kept, and the
+/// entries after a mark are read again.
+namespace jpip
+
+/// Packets between two marks.
+priv const MARK_PACKETS: u64 = 64
+
+/// The Iplt entries of a PLT marker segment, and the packets of its tile-part.
+@derive(Copy)
+pub struct PacketLengths {
+    pub entries: Extent
+    pub data: Extent
+}
+
+/// A place between two packets: where the packet before `packet` and its entry
+/// in PLT marker segment `segment` end.
+@derive(Copy)
+priv struct Place {
+    packet: u64
+    segment: u64
+    entry: u64
+    data: u64
+}
+
+/// The entry and data of a place whose packet is a multiple of `MARK_PACKETS`.
+@derive(Copy)
+priv struct Mark {
+    entry: u32
+    data: u32
+}
+
+pub struct PacketIndex {
+    /// From the second multiple on: the first place needs no mark.
+    priv marks: Vec<Mark>
+    /// How far the entries are read and checked.
+    priv front: Place
+    /// The place after the last packet looked up again.
+    priv recent: Place
+    /// Whether the zero entries that may only follow the last packet began.
+    priv padded: bool
+}
+
+/// The index of the packets of `lengths`, which has a marker segment.
+pub fn PacketIndex.new(lengths: [PacketLengths]) -> PacketIndex {
+    let start = first_place(lengths)
+    PacketIndex { marks: [], front: start, recent: start, padded: false }
+}
+
+priv fn first_place(lengths: [PacketLengths]) -> Place {
+    Place { packet: 0, segment: 0, entry: lengths[0].entries.start, data: lengths[0].data.start }
+}
+
+/// Whether the PLT marker segment `segment` is the last one of its tile-part.
+priv fn closes_part(lengths: [PacketLengths], segment: u64) -> bool {
+    segment + 1 == lengths.len() || lengths[segment + 1].data != lengths[segment].data
+}
+
+/// Goes from the end of a PLT marker segment to the start of the next one.
+priv fn Place.enter_next(mut p: Place, lengths: [PacketLengths]) {
+    let closes = closes_part(lengths, p.segment)
+    p.segment += 1
+    if p.segment == lengths.len() { return }
+    p.entry = lengths[p.segment].entries.start
+    if closes { p.data = lengths[p.segment].data.start }
+}
+
+/// The packet length at `at`, moving `at` past it.
+priv fn read_length(data: [u8], mut at: u64, end: u64) -> u64 fails { Rejected } {
+    let (entry, next) = try {
+        let r = reader(data, at, end)?
+        let entry = j2k_wire.Iplt_decode(mut r)?
+        (entry, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "invalid PLT", at }
+    }
+    let value = entry.b0.bits
+    let groups = [
+        entry.b1, entry.b2, entry.b3, entry.b4, entry.b5, entry.b6, entry.b7, entry.b8,
+    ]
+    for group in groups {
+        if group is .Some(g) { value = (value << 7) | g.bits }
+    }
+    if entry.b9 is .Some(g) {
+        if value > std.u64.MAX >> 7 { fail Rejected { reason: "plt.value-overflow", at: end } }
+        value = (value << 7) | g.bits
+    }
+    at = next
+    value
+}
+
+/// The next packet, or `.None` after the last one.
+priv fn PacketIndex.read(
+    mut x: PacketIndex,
+    data: [u8],
+    lengths: [PacketLengths],
+    total: u64,
+) -> Option<Extent> fails { Rejected } {
+    while x.front.segment < lengths.len() {
+        let PacketLengths { entries, data: part } = lengths[x.front.segment]
+        let closes = closes_part(lengths, x.front.segment)
+        while x.front.entry < entries.end {
+            let length = read_length(data, mut x.front.entry, entries.end)?
+            if length == 0 {
+                x.padded = true
+                continue
+            }
+            if x.padded { fail Rejected { reason: "plt.padding-position", at: entries.end } }
+            let start = x.front.data
+            if length > part.end - start { fail Rejected { reason: "plt.coverage", at: x.front.entry } }
+            let end = start + length
+            // The entries and the data of a tile-part end together. Only
+            // the last packet may be followed by zero entries.
+            let ends = x.front.entry == entries.end && closes
+            if x.front.packet + 1 < total && ends != (end == part.end) {
+                fail Rejected { reason: "plt.coverage", at: x.front.entry }
+            }
+            x.front.data = end
+            x.front.packet += 1
+            return .Some(Extent { start, end })
+        }
+        if closes && x.front.data != part.end { fail Rejected { reason: "plt.coverage", at: part.start } }
+        x.front.enter_next(lengths)
+    }
+    .None
+}
+
+/// Packet `n` of `total`.
+pub fn PacketIndex.find(
+    mut x: PacketIndex,
+    data: [u8],
+    lengths: [PacketLengths],
+    total: u64,
+    n: u64,
+) -> Extent fails { Rejected } {
+    if n < x.front.packet { return x.find_again(data, lengths, n)? }
+    loop {
+        let .Some(found) = x.read(data, lengths, total)? else {
+            let reason = if x.padded { "plt.zero-length" } else { "plt.packet-count" }
+            fail Rejected { reason, at: data.len() }
+        }
+        let count = x.front.packet
+        if count % MARK_PACKETS == 0 {
+            x.marks.push(Mark { entry: x.front.entry.to_u32(), data: x.front.data.to_u32() })
+        }
+        if count == total && x.read(data, lengths, total)? is .Some(extra) {
+            fail Rejected { reason: "plt.packet-count", at: extra.start }
+        }
+        if count > n { return found }
+    }
+}
+
+/// Packet `n`, whose entry has been read and checked.
+priv fn PacketIndex.find_again(
+    mut x: PacketIndex,
+    data: [u8],
+    lengths: [PacketLengths],
+    n: u64,
+) -> Extent fails { Rejected } {
+    let p = x.recent
+    if n < p.packet || n / MARK_PACKETS > p.packet / MARK_PACKETS { p = x.place_before(lengths, n) }
+    loop {
+        let PacketLengths { entries, data: part } = lengths[p.segment]
+        // The file may have changed since.
+        if entries.end > data.len() { fail Rejected { reason: "invalid PLT", at: p.entry } }
+        pass_entries(data, entries.end, n, mut p)
+        if p.entry < entries.end {
+            let start = p.data
+            pass_entries(data, entries.end, n + 1, mut p)
+            if p.data > part.end { fail Rejected { reason: "plt.coverage", at: p.entry } }
+            x.recent = p
+            return Extent { start, end: p.data }
+        }
+        p.enter_next(lengths)
+        if p.segment == lengths.len() { fail Rejected { reason: "plt.packet-count", at: data.len() } }
+    }
+}
+
+/// The last place with a mark that is not after packet `n`.
+priv fn PacketIndex.place_before(x: PacketIndex, lengths: [PacketLengths], n: u64) -> Place {
+    let index = n / MARK_PACKETS
+    if index == 0 { return first_place(lengths) }
+    let mark = x.marks[index - 1]
+    let entry = mark.entry.to_u64()
+    let low: u64 = 0
+    let high = lengths.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if lengths[mid].entries.end < entry { low = mid + 1 } else { high = mid }
+    }
+    Place { packet: index * MARK_PACKETS, segment: low, entry, data: mark.data.to_u64() }
+}
+
+/// Moves `p` on to packet `n`, or to `end`.
+priv fn pass_entries(data: [u8], end: u64, n: u64, mut p: Place) {
+    while p.packet < n && p.entry < end {
+        let length: u64 = 0
+        let more = true
+        while more && p.entry < end {
+            let byte = data[p.entry].to_u64()
+            length = ((length & 0xFFFF_FFFF) << 7) | (byte & 0x7F)
+            more = byte >= 0x80
+            p.entry += 1
+        }
+        p.data += length
+        p.packet += 1
+    }
+}

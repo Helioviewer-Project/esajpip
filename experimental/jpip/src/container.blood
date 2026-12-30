@@ -1,0 +1,235 @@
+/// The served profile of a JP2 or JPX file (T.800 Annex I, T.801 Annex M):
+/// where its codestreams are, and which boxes a metadata-bin replaces.
+namespace jpip
+
+priv const BRAND_JP2: u64 = 0x6A70_3220
+priv const BRAND_JPX: u64 = 0x6A70_7820
+priv const SIGNATURE: [u8; 4] = b"\x0D\x0A\x87\x0A"
+priv const FRAGMENT_BYTES: u64 = 14
+priv const FILE_SCHEME: str = "file://"
+
+@derive(Copy)
+pub enum Kind { Jp2, Jpx }
+
+@derive(Copy)
+pub enum StreamSource {
+    /// The contents of a `jp2c` box.
+    Embedded { bytes: Extent }
+    /// `length` bytes at `offset` of the file the data reference `reference` names.
+    Linked { offset: u64, length: u64, reference: u64 }
+}
+
+/// A box that metadata-bin 0 shows as a placeholder (T.808 A.3.6.3).
+@derive(Copy)
+pub enum Replaced {
+    /// Codestream `id`, delivered as its own data-bins.
+    Codestream { id: u64 }
+    /// A box whose contents are metadata-bin `bin`.
+    Metadata { bin: u64 }
+}
+
+/// Bytes of the file that metadata-bin 0 repeats, then a replaced box.
+@derive(Copy)
+pub struct Part {
+    pub literal: Extent
+    pub header: Extent
+    pub replaced: Replaced
+}
+
+/// The metadata-bins of a file: bin 0 is `parts` and `tail`, bin `i + 1` is `bins[i]`.
+pub struct Metadata {
+    pub parts: Vec<Part>
+    pub tail: Extent
+    pub bins: Vec<Extent>
+}
+
+pub struct Container {
+    pub streams: Vec<StreamSource>
+    /// The data references of a linked JPX, without the scheme and terminator.
+    pub references: Vec<Extent>
+    pub metadata: Metadata
+}
+
+/// Percent-decodes `text` once, or `.None` if an escape is malformed or the result has a NUL.
+pub fn percent_decode(text: [u8]) -> Option<Vec<u8>> {
+    let out = (try std.enc.percent_decode_bytes(text)).ok()?
+    if out.contains(0) { return .None }
+    .Some(out)
+}
+
+priv fn check_ftyp(data: [u8], b: BoxSpan, brand: u64) fails { Rejected } {
+    if b.kind != BOX_FTYP { fail Rejected { reason: "file.ftyp-second", at: b.start } }
+    let (main, listed) = try {
+        let r = reader(data, b.payload, b.end)?
+        let header = j2k_wire.FtypHeader_decode(mut r)?
+        let listed = false
+        while r.byte_pos() < b.end {
+            if j2k_wire.Brand_decode(mut r)? == brand { listed = true }
+        }
+        (header.brand == brand, listed)
+    } catch {
+        _ => fail Rejected { reason: "invalid ftyp", at: b.start }
+    }
+    if !main { fail Rejected { reason: "file.ftyp-brand", at: b.start } }
+    if !listed { fail Rejected { reason: "file.ftyp-compatibility", at: b.start } }
+}
+
+/// The fragment of an `flst` box: the profile allows one.
+priv fn read_flst(data: [u8], b: BoxSpan) -> j2k_wire.Fragment fails { Rejected } {
+    try {
+        let r = reader(data, b.payload, b.end)?
+        let count = j2k_wire.FragmentCount_decode(mut r)?
+        if count != 1 || b.end - r.byte_pos() != FRAGMENT_BYTES {
+            fail Rejected { reason: "flst.one-fragment", at: b.start }
+        }
+        j2k_wire.Fragment_decode(mut r)?
+    } catch {
+        Rejected { reason, at } => fail Rejected { reason, at },
+        _ => fail Rejected { reason: "invalid flst", at: b.start },
+    }
+}
+
+/// The path of a `url ` box, still percent-encoded.
+priv fn read_url(data: [u8], b: BoxSpan) -> Extent fails { Rejected } {
+    let text = try {
+        let r = reader(data, b.payload, b.end)?
+        let header = j2k_wire.UrlHeader_decode(mut r)?
+        if header.vers != 0 || header.flag != 0 { fail j2k_wire.CodecError.InvalidValue }
+        r.byte_pos()
+    } catch {
+        _ => fail Rejected { reason: "url.version-flags", at: b.start }
+    }
+    let location = data[text..b.end]
+    let length = location.find_byte(0, location.len(), 0)
+    if length + 1 != location.len() { fail Rejected { reason: "url.terminator", at: b.start } }
+    let url = location[..length]
+    if !url.starts_with(FILE_SCHEME) { fail Rejected { reason: "url.file-scheme", at: b.start } }
+    let path = Extent { start: text + FILE_SCHEME.len(), end: text + length }
+    if path.len() == 0 { fail Rejected { reason: "url.length", at: b.start } }
+    if percent_decode(data[path.start..path.end]).is_none() {
+        fail Rejected { reason: "url.percent-encoding", at: b.start }
+    }
+    if !url.ends_with(".jp2") { fail Rejected { reason: "url.jp2-target", at: b.start } }
+    path
+}
+
+priv fn read_dtbl(data: [u8], b: BoxSpan) -> Vec<Extent> fails { Rejected } {
+    let (count, first) = try {
+        let r = reader(data, b.payload, b.end)?
+        let count = j2k_wire.DataReferenceCount_decode(mut r)?
+        (count, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "invalid dtbl", at: b.start }
+    }
+    let references: Vec<Extent> = []
+    let children = Siblings.inside(b, first - b.payload)
+    while children.next(data)? is .Some(child) {
+        if child.kind != BOX_URL { fail Rejected { reason: "dtbl.non-url", at: child.start } }
+        references.push(read_url(data, child)?)
+    }
+    if references.len() != count { fail Rejected { reason: "dtbl.ndr-count", at: b.start } }
+    references
+}
+
+/// The children of a `jpch` or `ftbl` box: the fragment of an `ftbl`.
+priv fn read_children(data: [u8], b: BoxSpan) -> Option<j2k_wire.Fragment> fails { Rejected } {
+    let fragment: Option<j2k_wire.Fragment> = .None
+    let children = Siblings.inside(b, 0)
+    while children.next(data)? is .Some(child) {
+        match child.kind {
+            BOX_FLST if b.kind == BOX_FTBL && fragment.is_none() => {
+                fragment = .Some(read_flst(data, child)?)
+            }
+            BOX_FLST | BOX_JP2C | BOX_JPCH | BOX_FTBL | BOX_DTBL | BOX_URL => {
+                fail Rejected { reason: "box out of place", at: child.start }
+            }
+            _ => {}
+        }
+    }
+    fragment
+}
+
+/// Reads the box structure of a file. The contents of other boxes stay opaque.
+pub fn Container.read(data: [u8], kind: Kind) -> Container fails { Rejected } {
+    let jpx = kind is .Jpx
+    let streams: Vec<StreamSource> = []
+    let references: Option<Vec<Extent>> = .None
+    let metadata = Metadata { parts: [], tail: Extent { start: 0, end: 0 }, bins: [] }
+    let headers: u64 = 0
+    let copied: u64 = 0
+    let count: u64 = 0
+    let boxes = Siblings.top_level(data.len())
+    while boxes.next(data)? is .Some(b) {
+        count += 1
+        if count == 1 {
+            if b.kind != BOX_SIGNATURE || b.header().len() != 8
+                || !data[b.payload..b.end].eq(SIGNATURE) {
+                fail Rejected { reason: "file.signature", at: b.start }
+            }
+            continue
+        }
+        if count == 2 { check_ftyp(data, b, if jpx { BRAND_JPX } else { BRAND_JP2 })? }
+        let replaced = match b.kind {
+            BOX_JP2C => {
+                streams.push(.Embedded(b.contents()))
+                Replaced.Codestream(streams.len() - 1)
+            }
+            BOX_FTBL if jpx => {
+                let .Some(f) = read_children(data, b)? else {
+                    fail Rejected { reason: "ftbl.one-flst", at: b.start }
+                }
+                streams.push(.Linked { offset: f.off, length: f.len, reference: f.dr })
+                Replaced.Codestream(streams.len() - 1)
+            }
+            BOX_ASOC if jpx => {
+                metadata.bins.push(b.contents())
+                Replaced.Metadata(metadata.bins.len())
+            }
+            BOX_JPCH if jpx => {
+                let _ = read_children(data, b)?
+                headers += 1
+                continue
+            }
+            BOX_DTBL if jpx => {
+                if references.is_some() { fail Rejected { reason: "jpx.one-dtbl", at: b.start } }
+                references = .Some(read_dtbl(data, b)?)
+                continue
+            }
+            BOX_FLST | BOX_URL if jpx => {
+                fail Rejected { reason: "box out of place", at: b.start }
+            }
+            _ => continue,
+        }
+        metadata.parts.push(Part {
+            literal: Extent { start: copied, end: b.start },
+            header: b.header(),
+            replaced,
+        })
+        copied = b.end
+    }
+    if count < 2 { fail Rejected { reason: "file.two-boxes", at: data.len() } }
+    metadata.tail = Extent { start: copied, end: data.len() }
+    let references = references ?? []
+    if jpx { check_jpx(streams, references.len(), headers)? }
+    else if streams.len() != 1 { fail Rejected { reason: "jp2.one-codestream", at: 0 } }
+    Container { streams, references, metadata }
+}
+
+/// A JPX has a codestream header for each codestream, and either embeds them
+/// all or links them all.
+priv fn check_jpx(streams: [StreamSource], references: u64, headers: u64) fails { Rejected } {
+    if headers == 0 { fail Rejected { reason: "jpx.no-jpch", at: 0 } }
+    if headers != streams.len() { fail Rejected { reason: "jpx.codestream-count", at: 0 } }
+    let embedded: u64 = 0
+    for s in streams {
+        match s {
+            .Embedded(_) => embedded += 1,
+            .Linked { reference, .. } => if reference == 0 || reference > references {
+                fail Rejected { reason: "flst.dr-range", at: 0 }
+            }
+        }
+    }
+    if embedded != 0 && embedded != streams.len() {
+        fail Rejected { reason: "jpx.mixed-sources", at: 0 }
+    }
+}

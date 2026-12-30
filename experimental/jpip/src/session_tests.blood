@@ -1,0 +1,456 @@
+/// Responses for a generated image whose packets have known contents, and for
+/// the corpus of JPEG 2000 files.
+namespace jpip
+
+priv const WIDTH: u64 = 512
+priv const LAYERS: u64 = 2
+/// Precincts of 128 samples at 128, 256 and 512 samples.
+priv const PRECINCTS: u64 = 21
+priv const CORPUS: str = "../tests/vectors/j2k"
+
+priv fn push_be(mut out: std.bytes.Bytes, value: u64, count: u64) {
+    for i in 0..count { out.push_byte((value >> (8 * (count - 1 - i))).to_u8()) }
+}
+
+/// Appends numbers with their sizes in bytes.
+priv fn push_fields(mut out: std.bytes.Bytes, fields: [(u64, u64)]) {
+    for f in fields { push_be(mut out, f.0, f.1) }
+}
+
+/// Packet `n`: 5 to 200 bytes of value `n`.
+priv fn packet_len(n: u64) -> u64 { 5 + (n * 37) % 196 }
+
+/// The main header: one component, two decompositions, LRCP order.
+priv fn main_header() -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.new()
+    push_fields(mut h, [
+        (0xFF4F, 2), (0xFF51, 2), (41, 2), (0, 2), (WIDTH, 4), (WIDTH, 4), (0, 4), (0, 4), (WIDTH, 4),
+        (WIDTH, 4), (0, 4), (0, 4), (1, 2), (7, 1), (1, 1), (1, 1),
+        (0xFF52, 2), (15, 2), (1, 1), (0, 1), (LAYERS, 2), (0, 1), (2, 1), (4, 1), (4, 1), (0, 1), (1, 1),
+        (0x77, 1), (0x77, 1), (0x77, 1),
+        (0xFF5C, 2), (10, 2), (0, 1), (8, 1), (8, 1), (8, 1), (8, 1), (8, 1), (8, 1), (8, 1),
+    ])
+    h
+}
+
+/// A JP2 file with the packets of every precinct and layer.
+priv fn fixture() -> std.bytes.Bytes {
+    let lengths = std.bytes.Bytes.new()
+    let packets = std.bytes.Bytes.new()
+    for n in 0..PRECINCTS * LAYERS {
+        let length = packet_len(n)
+        if length >= 128 { lengths.push_byte(0x81) }
+        lengths.push_byte((length % 128).to_u8())
+        for _ in 0..length { packets.push_byte(n.to_u8()) }
+    }
+    let stream = main_header()
+    let part = 12 + 5 + lengths.len() + 2 + packets.len()
+    push_fields(mut stream, [
+        (0xFF90, 2), (10, 2), (0, 2), (part, 4), (0, 1), (1, 1), (0xFF58, 2), (3 + lengths.len(), 2), (0, 1),
+    ])
+    stream.push_bytes(lengths.view_of())
+    push_be(mut stream, 0xFF93, 2)
+    stream.push_bytes(packets.view_of())
+    push_be(mut stream, 0xFFD9, 2)
+    let file = std.bytes.Bytes.new()
+    push_be(mut file, 12, 4)
+    file.push_str("jP  ")
+    push_be(mut file, 0x0D0A_870A, 4)
+    push_be(mut file, 20, 4)
+    file.push_str("ftypjp2 ")
+    push_be(mut file, 0, 4)
+    file.push_str("jp2 ")
+    push_be(mut file, 45, 4)
+    file.push_str("jp2h")
+    push_be(mut file, 22, 4)
+    file.push_str("ihdr")
+    push_fields(mut file, [(WIDTH, 4), (WIDTH, 4), (1, 2), (7, 1), (7, 1), (0, 1), (0, 1)])
+    push_be(mut file, 15, 4)
+    file.push_str("colr")
+    push_fields(mut file, [(1, 1), (0, 1), (0, 1), (17, 4)])
+    push_be(mut file, stream.len() + 8, 4)
+    file.push_str("jp2c")
+    file.push_bytes(stream.view_of())
+    file
+}
+
+/// The complete bytes of precinct `p`.
+priv fn precinct_bytes(p: u64, layers: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for l in 0..layers {
+        let n = l * PRECINCTS + p
+        for _ in 0..packet_len(n) { bytes.push(n.to_u8()) }
+    }
+    bytes
+}
+
+/// What a client puts together from responses.
+priv struct Received {
+    bins: Vec<(Bin, Vec<u8>, bool)>
+    class: u64
+    stream: u64
+    /// The reason in the last message, once received.
+    reason: Option<u8>
+    bytes: u64
+}
+
+priv fn Received.new() -> Received {
+    Received { bins: [], class: 0, stream: 0, reason: .None, bytes: 0 }
+}
+
+priv fn read_vbas(data: [u8], mut at: u64) -> u64 {
+    let value: u64 = 0
+    loop {
+        let byte = data[at].to_u64()
+        at += 1
+        value = (value << 7) | (byte & 0x7F)
+        if byte < 0x80 { return value }
+    }
+}
+
+/// Reads the messages of `data`, each of which must continue its bin.
+priv fn Received.take(mut r: Received, data: [u8]) {
+    let at: u64 = 0
+    r.bytes += data.len()
+    while at < data.len() {
+        assert r.reason.is_none()
+        let first = data[at].to_u64()
+        if first == 0 {
+            r.reason = .Some(data[at + 1])
+            assert data[at + 2] == 0
+            at += 3
+            continue
+        }
+        at += 1
+        let id = first & 0x0F
+        while data[at - 1] >= 0x80 {
+            id = (id << 7) | (data[at].to_u64() & 0x7F)
+            at += 1
+        }
+        let form = (first >> 5) & 3
+        if form >= 2 { r.class = read_vbas(data, mut at) }
+        if form == 3 { r.stream = read_vbas(data, mut at) }
+        let offset = read_vbas(data, mut at)
+        let length = read_vbas(data, mut at)
+        let class: BinClass = match r.class {
+            0 => .Precinct,
+            2 => .TileHeader,
+            6 => .MainHeader,
+            _ => .Metadata,
+        }
+        r.add(Bin { class, stream: r.stream, id }, offset, data[at..at + length], first & 0x10 != 0)
+        at += length
+    }
+}
+
+priv fn Received.add(mut r: Received, bin: Bin, offset: u64, bytes: [u8], last: bool) {
+    for i in 0..r.bins.len() {
+        if r.bins[i].0 == bin {
+            assert r.bins[i].1.len() == offset && !r.bins[i].2
+            for byte in bytes { r.bins[i].1.push(byte) }
+            r.bins[i].2 = last
+            return
+        }
+    }
+    assert offset == 0
+    r.bins.push((bin, bytes.to_vec(), last))
+}
+
+/// Whether the client holds exactly `bytes` of `bin`.
+priv fn Received.has(r: Received, bin: Bin, bytes: [u8], complete: bool) -> bool {
+    for b in r.bins { if b.0 == bin { return b.1.view_of().eq(bytes) && b.2 == complete } }
+    false
+}
+
+priv fn Received.count(r: Received, class: BinClass) -> u64 {
+    let count: u64 = 0
+    for b in r.bins { if b.0.class == class { count += 1 } }
+    count
+}
+
+priv fn view_of_query(query: str) -> View {
+    let r = Request.parse("/jpip?cid=0&$query")
+    assert r.fault.is_none()
+    r.view
+}
+
+/// Receives the response to `query` in chunks of `room` bytes, and returns its size.
+priv fn Received.request(mut r: Received, mut s: Session, query: str, room: u64) -> u64 needs {
+    std.sys.Fs,
+} fails { Refused, ResponseFault } {
+    s.begin(view_of_query(query))?
+    let response = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let before = response.len()
+        done = s.next_chunk(mut response, room)?
+        assert response.len() - before <= room
+    }
+    r.reason = .None
+    r.take(response.view_of())
+    response.len()
+}
+
+/// A session of the generated image, in a directory of its own.
+priv linear struct Fixture {
+    directory: std.r#test.TempDir
+    session: Session
+}
+
+priv fn Fixture.path(directory: std.r#test.TempDir) -> str { "${directory.path()}/image.jp2" }
+
+priv fn Fixture.open(name: str) -> Fixture needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, OpenFault } {
+    let directory = std.r#test.TempDir.with_prefix("esajpip-$name")?
+    errdefer directory.close_quiet()
+    std.sys.Fs.write(Fixture.path(directory), fixture().view_of().to_vec())?
+    let session = Session.open(std.path.OsPath.from_str(Fixture.path(directory)))?
+    Fixture { directory: move directory, session: move session }
+}
+
+priv fn Fixture.close(move f: Fixture) needs { std.sys.Fs } {
+    let Fixture { directory, session } = move f
+    session.close()
+    directory.close() ?? ()
+}
+
+/// Whether `r` has all of the precincts in `whole` and of no others.
+priv fn Received.has_precincts(r: Received, whole: [u64]) -> bool {
+    for p in whole {
+        if !r.has(Bin { class: .Precinct, id: p }, precinct_bytes(p, LAYERS), true) { return false }
+    }
+    r.count(.Precinct) == whole.len()
+}
+
+priv fn all_precincts() -> Vec<u64> { Vec.from_fn(PRECINCTS) { p => p } }
+
+test "a full window has every data-bin, whatever the chunks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for room in [128u64, 1000, 100_000] {
+            let f = Fixture.open("full")?
+            defer f.close()
+            let r = Received.new()
+            r.request(mut f.session, "fsiz=512,512", room)?
+            assert r.reason == .Some(2)
+            assert r.has(Bin { class: .MainHeader }, main_header().view_of(), true)
+            assert r.has(Bin { class: .TileHeader }, [], true)
+            assert r.has_precincts(all_precincts())
+        }
+    }
+}
+
+test "a byte limit holds, and later requests go on from there" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("limit")?
+        defer f.close()
+        let r = Received.new()
+        let responses: u64 = 0
+        loop {
+            // The end-of-response message does not count.
+            assert r.request(mut f.session, "fsiz=512,512&len=400", 1000)? <= 400 + END_BYTES
+            responses += 1
+            if r.reason == .Some(2) { break }
+            assert r.reason == .Some(4) && responses < 40
+        }
+        assert responses > 5 && r.has_precincts(all_precincts())
+        assert r.request(mut f.session, "fsiz=512,512", 1000)? == END_BYTES
+    }
+}
+
+test "a limit too small for progress still ends the response" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("tiny")?
+        defer f.close()
+        let r = Received.new()
+        for limit in [0u64, 1, 60] { assert r.request(mut f.session, "fsiz=512,512&len=$limit", 1000)? == END_BYTES }
+        assert r.reason == .Some(4)
+    }
+}
+
+test "more quality layers add only what is missing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("layers")?
+        defer f.close()
+        let r = Received.new()
+        r.request(mut f.session, "fsiz=512,512&layers=1", 1000)?
+        assert r.reason == .Some(2) && r.count(.Precinct) == PRECINCTS
+        for p in 0..PRECINCTS { assert r.has(Bin { class: .Precinct, id: p }, precinct_bytes(p, 1), false) }
+        r.request(mut f.session, "fsiz=512,512&layers=9", 1000)?
+        assert r.has_precincts(all_precincts())
+    }
+}
+
+test "a window selects a resolution and its precincts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("window")?
+        defer f.close()
+        let r = Received.new()
+        r.request(mut f.session, "fsiz=300,300", 1000)?
+        assert r.has_precincts([0, 1, 2, 3, 4])
+        // The third column of the second row, and what it needs below.
+        r.request(mut f.session, "fsiz=512,512&roff=256,128&rsiz=128,128", 1000)?
+        assert r.has_precincts([0, 1, 2, 3, 4, 5 + 4 + 2])
+        r.request(mut f.session, "fsiz=300,300,round-up&roff=-10,-10&rsiz=11,11", 1000)?
+        assert r.has_precincts([0, 1, 2, 3, 4, 5, 5 + 4 + 2])
+    }
+}
+
+test "a window without samples has no data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("empty")?
+        defer f.close()
+        let r = Received.new()
+        for query in ["fsiz=512,512&rsiz=0,9", "fsiz=512,512&roff=512,0", "fsiz=512,512&roff=-9,0&rsiz=9,9"] {
+            assert r.request(mut f.session, query, 1000)? == END_BYTES
+            assert r.reason == .Some(2)
+        }
+    }
+}
+
+test "a request without a window has the metadata and headers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("headers")?
+        defer f.close()
+        let r = Received.new()
+        r.request(mut f.session, "metareq=[*]!!", 1000)?
+        assert r.count(.Metadata) == 1 && r.count(.MainHeader) == 1 && r.count(.TileHeader) == 1
+        assert r.count(.Precinct) == 0 && r.reason == .Some(2)
+        r.request(mut f.session, "fsiz=512,512&layers=0", 1000)?
+        assert r.count(.Precinct) == 0
+    }
+}
+
+test "the client's cache model counts as sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("model")?
+        defer f.close()
+        let r = Received.new()
+        let held = precinct_bytes(1, LAYERS)
+        r.add(Bin { class: .Precinct, id: 1 }, 0, held[..9], false)
+        r.request(mut f.session, "fsiz=512,512&model=Hm,H0,M0,P0,P1:9", 1000)?
+        assert r.count(.Metadata) == 0 && r.count(.MainHeader) == 0 && r.count(.TileHeader) == 0
+        assert r.has_precincts(all_precincts()[1..])
+    }
+}
+
+priv fn refusal(mut s: Session, query: str) -> str {
+    s.begin(view_of_query(query)) catch { Refused { reason } => return reason }
+    ""
+}
+
+test "a refused request changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("refused")?
+        defer f.close()
+        let mismatch = "JPIP cache model does not match the selected image"
+        for model in ["P0,P21", "H1", "M1", "P0,[1]Hm", "P0,[0-3]Hm"] {
+            assert refusal(mut f.session, "fsiz=512,512&model=$model") == mismatch
+        }
+        assert refusal(mut f.session, "fsiz=0,512") == "Invalid JPIP window dimensions"
+        assert refusal(mut f.session, "fsiz=9,9&rsiz=-1,2") == "Invalid JPIP window dimensions"
+        let r = Received.new()
+        r.request(mut f.session, "fsiz=512,512", 1000)?
+        assert r.has_precincts(all_precincts())
+    }
+}
+
+test "a session keeps no file open between responses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("lifetime")?
+        defer f.close()
+        assert f.session.sources.loaded.is_empty()
+        let r = Received.new()
+        r.request(mut f.session, "fsiz=100,100", 1000)?
+        assert f.session.sources.loaded.is_empty()
+        std.sys.Fs.remove(Fixture.path(f.directory))?
+        f.session.begin(view_of_query("fsiz=512,512"))?
+        let out = std.bytes.Bytes.new()
+        assert (try f.session.next_chunk(mut out, 1000)) is .Err(.Missing)
+    }
+}
+
+/// Serves all of a file, and returns why it is refused, if it is.
+priv fn fault_of_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    match move (try Session.open(std.path.OsPath.from_str(path))) {
+        .Err(.Invalid { reason, .. }) => .Some(reason),
+        .Err(.NotFound) => .Some("not found"),
+        .Err(.Unsupported) => .Some("unsupported"),
+        .Err(.Unreadable) => .Some("unreadable"),
+        .Ok(session) => {
+            defer session.close()
+            session.begin(view_of_query("fsiz=99999,99999&stream=0-"))?
+            let out = std.bytes.Bytes.new()
+            loop {
+                let done = session.next_chunk(mut out, 1000) catch {
+                    ResponseFault.Invalid { reason, .. } => return .Some(reason),
+                    fault => return .Some(std.text.from_utf8_lossy(fault.text().view_of())),
+                }
+                if done { break }
+            }
+            let r = Received.new()
+            r.take(out.view_of())
+            assert r.reason == .Some(2)
+            .None
+        }
+    }
+}
+
+test "the corpus is served or refused as its manifest says" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rows: u64 = 0
+        for line in std.sys.Fs.read_text("$CORPUS/manifest.tsv")?.lines() {
+            let fields = line.split("\t")
+            if fields[0] == "file" { continue }
+            rows += 1
+            let fault = fault_of_file("$CORPUS/${fields[0]}")?
+            assert fault.is_none() == (fields[3] == "valid")
+            // The client learns only of faults in packet lengths.
+            if fault is .Some(reason) && fields[8].starts_with("plt.") { assert reason == fields[8] }
+        }
+        assert rows > 500
+    }
+}
+
+test "an unloaded source is not kept as loaded" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let f = Fixture.open("unload")?
+        defer f.close()
+        let path = std.path.OsPath.from_str(Fixture.path(f.directory))
+        let sources = Sources.new()
+        defer sources.close()
+        sources.load(0, path)?
+        for _ in 0..3u64 {
+            sources.load(1, path)?
+            assert sources.loaded == [0, 1]
+            sources.unload(1)
+        }
+        assert sources.loaded == [0] && sources.bytes(1).is_empty() && !sources.bytes(0).is_empty()
+        sources.release()
+        assert sources.loaded.is_empty() && sources.bytes(0).is_empty()
+    }
+}
+
+test "a file outside the profile has a reason" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert fault_of_file("$CORPUS/none.jp2")? == .Some("not found")
+        assert fault_of_file("$CORPUS/jp2.jp2/none.jp2")? == .Some("not found")
+        assert fault_of_file("$CORPUS/manifest.tsv")? == .Some("unsupported")
+        assert fault_of_file("$CORPUS/jp2.JP2")? == .Some("unsupported")
+        let directory = std.r#test.TempDir.with_prefix("esajpip-kind")?
+        defer directory.close() ?? ()
+        let path = "${directory.path()}/directory.jp2"
+        std.sys.Fs.make_dir_all(path)?
+        assert fault_of_file(path)? == .Some("file.unsupported")
+        let oversized = "${directory.path()}/oversized.jp2"
+        let fd = std.sys.Fs.open(oversized, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, FILE_LIMIT + 1)?
+        assert fault_of_file(oversized)? == .Some("file.unsupported")
+        assert map_fault(.File, 0) == .Unfit
+        assert map_fault(.File, 1) == .Unreadable
+        assert map_fault(.File, FILE_LIMIT) == .Unreadable
+        assert map_fault(.File, FILE_LIMIT + 1) == .Unfit
+        assert map_fault(.File, 1u64 << 48) == .Unfit
+        assert map_fault(.Dir, 4096) == .Unfit
+        assert map_fault(.Other, 1024) == .Unfit
+    }
+}

@@ -1,0 +1,355 @@
+/// The state of one JPIP channel: an image, what its client holds, and the
+/// response in progress. One user at a time holds it.
+namespace jpip
+
+/// Free bytes no contribution uses, for its header and the end of the response.
+priv const MESSAGE_RESERVE: u64 = 60
+/// A response ends when fewer bytes than this remain of its limit.
+priv const LIMIT_RESERVE: u64 = 160
+priv const NO_LIMIT: u64 = 2_147_483_647
+
+/// Why a request does not fit the image.
+pub struct Refused { pub reason: str }
+
+/// Why a response cannot go on.
+pub enum ResponseFault {
+    Missing { path: std.path.OsPath }
+    Invalid { path: std.path.OsPath, reason: str, at: u64 }
+    Truncated
+}
+
+pub fn ResponseFault.text(f: ResponseFault) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match f {
+        .Missing(path) => {
+            out.push_str("Cannot open source '")
+            out.push_bytes(path.view_of())
+            out.push_str("'")
+        }
+        .Invalid { path, reason, at } => {
+            out.push_bytes(path.view_of())
+            out.push_str(": $reason at $at")
+        }
+        .Truncated => out.push_str("Could not read or encode data-bin contribution"),
+    }
+    out
+}
+
+pub linear struct Session {
+    priv image: Image
+    priv sources: Sources
+    priv cache: CacheModel
+    priv writer: MessageWriter
+    priv streams: Vec<StreamView>
+    /// Places in `streams` with packets left, in turn.
+    priv turns: std.VecDeque<u64>
+    priv windowed: bool
+    /// Codestreams of this response whose headers are done.
+    priv headers_done: u64
+    /// Parts of metadata-bin 0 that are done, their bytes, and bins done after it.
+    priv parts_done: u64
+    priv parts_bytes: u64
+    priv bins_done: u64
+    /// What the response may still take.
+    priv remaining: u64
+    priv reason: EndReason
+}
+
+/// The bytes of a contribution: from an image file or a placeholder box.
+@derive(Copy)
+priv enum Content {
+    File { source: u64, start: u64 }
+    Placeholder { part: u64 }
+}
+
+pub fn Session.open(move path: std.path.OsPath) -> Session needs { std.sys.Fs } fails { OpenFault } {
+    let sources = Sources.new()
+    errdefer sources.close()
+    let image = Image.open(move path, mut sources)?
+    sources.release()
+    let cache = CacheModel.new(image.metadata.bins.len() + 1, image.streams.len())
+    Session {
+        image,
+        sources: move sources,
+        cache,
+        writer: MessageWriter.new(),
+        streams: [],
+        turns: std.VecDeque.new(),
+        windowed: false,
+        headers_done: 0,
+        parts_done: 0,
+        parts_bytes: 0,
+        bins_done: 0,
+        remaining: 0,
+        reason: .ResponseLimit,
+    }
+}
+
+pub fn Session.close(move s: Session) {
+    let Session { sources, .. } = move s
+    sources.close()
+}
+
+/// Starts a response. A refused request changes nothing.
+pub fn Session.begin(mut s: Session, view: View) fails { Refused } {
+    let model = s.image.resolve_model(view)?
+    let selected = s.image.select(view.selections)?
+    if view.fsiz.is_some() && !view.has_window_sizes() {
+        fail Refused { reason: "Invalid JPIP window dimensions" }
+    }
+    s.follow(selected, view)
+    for update in model {
+        let streams = update.streams ?? Selection { first: 0, last: 0, step: 1 }
+        for stream in streams.first..=streams.last {
+            s.cache.raise(Bin { class: update.class, stream, id: update.id }, update.prefix)
+        }
+    }
+    s.writer.begin_response()
+    s.headers_done = 0
+    s.remaining = std.num.max(view.limit ?? NO_LIMIT, END_BYTES)
+    s.reason = if view.limit.is_some() { .ByteLimit } else { .ResponseLimit }
+}
+
+/// The updates of `v` with the codestreams they apply to.
+priv fn Image.resolve_model(m: Image, v: View) -> Vec<ModelUpdate> fails { Refused } {
+    let mismatch = "JPIP cache model does not match the selected image"
+    let count = m.streams.len()
+    let resolved: Vec<ModelUpdate> = Vec.with_capacity(v.model.len())
+    for u in v.model {
+        if u.class is .Metadata {
+            if u.id > m.metadata.bins.len() { fail Refused { reason: mismatch } }
+            resolved.push(ModelUpdate { class: u.class, streams: .None, id: u.id, prefix: u.prefix })
+            continue
+        }
+        let first = v.first_stream ?? 0
+        let streams = u.streams ?? Selection { first, last: first, step: 1 }
+        if streams.last == std.u64.MAX { streams.last = count - 1 }
+        if streams.last < streams.first || streams.last >= count { fail Refused { reason: mismatch } }
+        for i in streams.first..=streams.last {
+            let bins = if u.class is .Precinct { m.codings[m.streams[i].coding].bins() } else { 1 }
+            if u.id >= bins { fail Refused { reason: mismatch } }
+        }
+        resolved.push(ModelUpdate { class: u.class, streams: .Some(streams), id: u.id, prefix: u.prefix })
+    }
+    resolved
+}
+
+/// The codestreams of the image that `selections` name, each once.
+priv fn Image.select(m: Image, selections: [Selection]) -> Vec<u64> fails { Refused } {
+    let count = m.streams.len()
+    if selections.is_empty() { return [0] }
+    let selected: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(count, false)
+    for s in selections {
+        let id = s.first
+        while id < count && id <= s.last {
+            if !seen[id] {
+                if selected.len() > STREAM_LIMIT {
+                    fail Refused { reason: "Invalid or oversized JPIP codestream selection" }
+                }
+                seen[id] = true
+                selected.push(id)
+            }
+            if s.step >= count - id { break }
+            id += s.step
+        }
+    }
+    selected
+}
+
+/// Takes up the codestreams and window of a request. A traversal goes on where
+/// the previous response left it if neither changed.
+priv fn Session.follow(mut s: Session, selected: [u64], view: View) {
+    let changed = s.streams.len() != selected.len()
+    for i in 0..selected.len() {
+        if changed { break }
+        changed = s.streams[i].id != selected[i]
+    }
+    if changed {
+        s.streams.clear()
+        s.streams.reserve(selected.len())
+        for id in selected { s.streams.push(StreamView.new(id)) }
+    }
+    let resumed = s.windowed && !changed
+    s.windowed = view.fsiz.is_some()
+    if !s.windowed {
+        s.turns.clear()
+        return
+    }
+    for i in 0..s.streams.len() {
+        let id = s.streams[i].id
+        let coding = s.image.streams[id].coding
+        let window = view.window(s.image.codings[coding])
+        if s.streams[i].show(s.image.codings[coding], window) { resumed = false }
+    }
+    if resumed { return }
+    s.turns.clear()
+    for i in 0..s.streams.len() {
+        if s.streams[i].next().is_some() { s.turns.push_back(i) }
+    }
+}
+
+/// Appends the next chunk of the response to `out`, at most `room` bytes, and
+/// returns whether the response is complete.
+pub fn Session.next_chunk(
+    mut s: Session,
+    mut out: std.bytes.Bytes,
+    room: u64,
+) -> bool needs { std.sys.Fs } fails { ResponseFault } {
+    s.writer.begin_chunk(std.num.min(s.remaining, room))
+    let vacant = s.windowed && !s.has_samples()
+    let done = vacant || (s.send_metadata(mut out)? && s.send_headers(mut out)? && s.send_packets(mut out)?)
+    if done && s.writer.end_response(mut out, .WindowDone) {
+        s.sources.release()
+        return true
+    }
+    s.writer.finish(mut out)
+    s.remaining -= s.writer.written()
+    if s.remaining <= LIMIT_RESERVE && s.writer.end_response(mut out, s.reason) {
+        s.sources.release()
+        return true
+    }
+    if s.writer.written() == 0 { fail .Truncated }
+    false
+}
+
+priv fn Session.has_samples(s: Session) -> bool {
+    for v in s.streams { if v.has_samples() { return true } }
+    false
+}
+
+/// Sends what the client lacks of `length` bytes at `offset` of `bin`, which
+/// they complete if `last`. It holds `held` bytes. Returns `false` once the
+/// chunk is full.
+priv fn Session.contribute(
+    mut s: Session,
+    mut out: std.bytes.Bytes,
+    bin: Bin,
+    held: u64,
+    offset: u64,
+    length: u64,
+    last: bool,
+    content: Content,
+) -> bool fails { ResponseFault } {
+    let skip = if held > offset { held - offset } else { 0 }
+    if held == COMPLETE || skip > length || (skip == length && !last) { return true }
+    let free = s.writer.free()
+    if free <= MESSAGE_RESERVE { return false }
+    let count = std.num.min(length - skip, free - MESSAGE_RESERVE)
+    let whole = count == length - skip
+    if !s.writer.reserve(mut out, bin, offset + skip, count, last && whole) { return false }
+    match content {
+        .File { source, start } => {
+            let from = start + skip
+            let data = s.sources.bytes(source)
+            if from + count > data.len() { fail .Truncated }
+            out.push_bytes(data[from..from + count])
+        }
+        .Placeholder(part) => {
+            let encoded = std.bytes.Bytes.new()
+            s.image.metadata.parts[part].push_placeholder(s.sources.bytes(0), mut encoded)
+            out.push_bytes(encoded.view_range(skip, skip + count))
+        }
+    }
+    s.cache.set(bin, if last && whole { COMPLETE } else { offset + skip + count })
+    whole
+}
+
+priv fn Session.load(mut s: Session, file: u64) needs { std.sys.Fs } fails { ResponseFault } {
+    s.sources.load(file, s.image.files[file]) catch {
+        _ => fail .Missing(s.image.files[file].clone()),
+    }
+}
+
+priv fn Session.send_metadata(mut s: Session, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { ResponseFault } {
+    if s.cache.has_all_metadata() { return true }
+    s.load(0)?
+    let bin = Bin { class: .Metadata }
+    while s.parts_done < s.image.metadata.parts.len() {
+        let part = s.image.metadata.parts[s.parts_done]
+        let literal = part.literal
+        if !s.contribute(mut out, bin, s.cache.held(bin), s.parts_bytes, literal.len(), false, .File { source: 0, start: literal.start })? {
+            return false
+        }
+        let offset = s.parts_bytes + literal.len()
+        let length = part.placeholder_len()
+        if !s.contribute(mut out, bin, s.cache.held(bin), offset, length, false, .Placeholder(s.parts_done))? { return false }
+        s.parts_bytes = offset + length
+        s.parts_done += 1
+    }
+    let tail = s.image.metadata.tail
+    if !s.contribute(mut out, bin, s.cache.held(bin), s.parts_bytes, tail.len(), true, .File { source: 0, start: tail.start })? {
+        return false
+    }
+    while s.bins_done < s.image.metadata.bins.len() {
+        let box = s.image.metadata.bins[s.bins_done]
+        let bin = Bin { class: .Metadata, id: s.bins_done + 1 }
+        if !s.contribute(mut out, bin, s.cache.held(bin), 0, box.len(), true, .File { source: 0, start: box.start })? { return false }
+        s.bins_done += 1
+    }
+    s.cache.complete_metadata()
+    true
+}
+
+/// Sends the main header and the empty tile header of each codestream.
+priv fn Session.send_headers(mut s: Session, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { ResponseFault } {
+    while s.headers_done < s.streams.len() {
+        let id = s.streams[s.headers_done].id
+        let main = Bin { class: .MainHeader, stream: id }
+        let tile = Bin { class: .TileHeader, stream: id }
+        let wanted = !s.windowed || s.streams[s.headers_done].has_samples()
+        if wanted && (s.cache.held(main) != COMPLETE || s.cache.held(tile) != COMPLETE) {
+            let source = s.image.streams[id].file
+            let header = s.image.streams[id].codestream.header
+            s.load(source)?
+            if !s.contribute(mut out, main, s.cache.held(main), 0, header.len(), true, .File { source, start: header.start })? {
+                return false
+            }
+            if !s.contribute(mut out, tile, s.cache.held(tile), 0, 0, true, .File { source, start: 0 })? { return false }
+        }
+        s.headers_done += 1
+    }
+    true
+}
+
+/// Sends the packets of the window, one from each codestream in turn.
+priv fn Session.send_packets(mut s: Session, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { ResponseFault } {
+    while s.turns.pop_front() is .Some(turn) {
+        if !s.send_packet(mut out, turn)? {
+            s.turns.push_front(turn)
+            return false
+        }
+        if s.streams[turn].next().is_some() { s.turns.push_back(turn) }
+    }
+    true
+}
+
+/// Sends the next packet of the codestream at `turn`, and moves on from it.
+priv fn Session.send_packet(
+    mut s: Session,
+    mut out: std.bytes.Bytes,
+    turn: u64,
+) -> bool needs { std.sys.Fs } fails { ResponseFault } {
+    let id = s.streams[turn].id
+    let .Some(packet) = s.streams[turn].next() else { return true }
+    let offset = s.streams[turn].offset()
+    let coding = s.image.streams[id].coding
+    let bin = Bin { class: .Precinct, stream: id, id: s.image.codings[coding].bin_of(packet) }
+    let end: u64 = 0
+    // A complete bin needs neither its file nor its packet index.
+    let held = s.cache.held(bin)
+    if held != COMPLETE {
+        let source = s.image.streams[id].file
+        s.load(source)?
+        let bytes = s.image.streams[id].codestream.packet(s.sources.bytes(source), s.image.codings[coding], packet) catch {
+            Rejected { reason, at } => fail .Invalid { path: s.image.files[source].clone(), reason, at },
+        }
+        let last = packet.layer + 1 == s.image.codings[coding].layers
+        if !s.contribute(mut out, bin, held, offset, bytes.len(), last, .File { source, start: bytes.start })? {
+            return false
+        }
+        end = offset + bytes.len()
+    }
+    s.streams[turn].advance(s.image.codings[coding], end)
+    true
+}

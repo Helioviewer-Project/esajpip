@@ -1,0 +1,31 @@
+/// The counts of precinct data-bins, short and long.
+namespace jpip
+
+test "a precinct is held in part, whatever its length, until it is complete" {
+    let model = CacheModel.new(1, 1)
+    let counts = [1u64, 65534, 65535, 65536, 2_147_483_646]
+    for i in 0..counts.len() {
+        let bin = Bin { class: .Precinct, id: i * 3 }
+        assert model.held(bin) == 0
+        model.raise(bin, counts[i])
+        for k in 0..=i { assert model.held(Bin { class: .Precinct, id: k * 3 }) == counts[k] }
+        assert model.held(Bin { class: .Precinct, id: i * 3 + 1 }) == 0
+    }
+}
+
+test "a complete precinct stays complete, beside short counts and long ones" {
+    for part in [1000u64, 100_000] {
+        let model = CacheModel.new(1, 1)
+        for id in 0..600 { model.raise(Bin { class: .Precinct, id }, if id % 2 == 0 { COMPLETE } else { part }) }
+        for id in 0..600 {
+            let held = model.held(Bin { class: .Precinct, id })
+            assert held == (if id % 2 == 0 { COMPLETE } else { part })
+        }
+        for id in 0..600 { model.raise(Bin { class: .Precinct, id }, COMPLETE) }
+        for id in 0..600 {
+            model.raise(Bin { class: .Precinct, id }, part)
+            assert model.held(Bin { class: .Precinct, id }) == COMPLETE
+        }
+        assert model.held(Bin { class: .Precinct, id: 600 }) == 0
+    }
+}

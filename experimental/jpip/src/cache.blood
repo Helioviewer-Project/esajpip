@@ -1,0 +1,140 @@
+/// What the client holds of each data-bin: a prefix, counted in bytes.
+namespace jpip
+
+@derive(Copy, Eq)
+pub enum BinClass { Precinct, TileHeader, MainHeader, Metadata }
+
+/// The class identifier in a JPP-stream message (T.808 Table A.2).
+pub fn BinClass.code(c: BinClass) -> u64 {
+    match c {
+        .Precinct => 0,
+        .TileHeader => 2,
+        .MainHeader => 6,
+        .Metadata => 8,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Bin {
+    pub class: BinClass
+    pub stream: u64 = 0
+    pub id: u64 = 0
+}
+
+/// The count that stands for a complete data-bin.
+pub const COMPLETE: u64 = 2_147_483_647
+
+priv const PAGE_BINS: u64 = 256
+
+/// `COMPLETE` in `Page.short`.
+priv const SHORT_COMPLETE: u16 = std.u16.MAX
+
+/// The counts of consecutive precinct data-bins. It has none before the first
+/// count and once every bin is complete.
+priv struct Page {
+    short: Vec<u16>
+    /// Replaces `short` once a bin is held in part, but too much of it to count there.
+    long: Vec<u32>
+    complete: u64
+}
+
+priv fn Page.held(p: Page, at: u64) -> u64 {
+    if p.complete == PAGE_BINS { return COMPLETE }
+    if !p.short.is_empty() {
+        let count = p.short[at]
+        return if count == SHORT_COMPLETE { COMPLETE } else { count.to_u64() }
+    }
+    if p.long.is_empty() { 0 } else { p.long[at].to_u64() }
+}
+
+priv fn Page.set(mut p: Page, at: u64, count: u64) {
+    let long = count != COMPLETE && count >= SHORT_COMPLETE.to_u64()
+    if long && p.long.is_empty() {
+        let counts: Vec<u32> = Vec.with_capacity(PAGE_BINS)
+        for i in 0..PAGE_BINS { counts.push(p.held(i).to_u32()) }
+        p.long = counts
+        p.short = []
+    }
+    if !p.long.is_empty() {
+        p.long[at] = count.to_u32()
+    } else {
+        if p.short.is_empty() { p.short = Vec.filled(PAGE_BINS, 0) }
+        p.short[at] = if count == COMPLETE { SHORT_COMPLETE } else { count.to_u16() }
+    }
+    if count != COMPLETE { return }
+    p.complete += 1
+    if p.complete == PAGE_BINS {
+        p.short = []
+        p.long = []
+    }
+}
+
+priv struct StreamCache {
+    main_header: u64
+    tile_header: u64
+    precincts: Vec<Page>
+}
+
+pub struct CacheModel {
+    priv metadata: Vec<u64>
+    priv metadata_complete: bool
+    priv streams: Vec<StreamCache>
+}
+
+/// The model of a client that holds nothing of an image with `metadata_bins`
+/// metadata-bins and `streams` codestreams.
+pub fn CacheModel.new(metadata_bins: u64, streams: u64) -> CacheModel {
+    let caches: Vec<StreamCache> = Vec.with_capacity(streams)
+    for _ in 0..streams {
+        caches.push(StreamCache { main_header: 0, tile_header: 0, precincts: [] })
+    }
+    CacheModel { metadata: Vec.filled(metadata_bins, 0), metadata_complete: false, streams: caches }
+}
+
+pub fn CacheModel.held(m: CacheModel, bin: Bin) -> u64 {
+    match bin.class {
+        .Metadata => if m.metadata_complete { COMPLETE } else { m.metadata[bin.id] },
+        .MainHeader => m.streams[bin.stream].main_header,
+        .TileHeader => m.streams[bin.stream].tile_header,
+        .Precinct => held_precinct(m.streams[bin.stream].precincts, bin.id),
+    }
+}
+
+priv fn held_precinct(pages: [Page], id: u64) -> u64 {
+    let at = id / PAGE_BINS
+    if at >= pages.len() { 0 } else { pages[at].held(id % PAGE_BINS) }
+}
+
+/// Records that the client holds at least the first `prefix` bytes of `bin`.
+pub fn CacheModel.raise(mut m: CacheModel, bin: Bin, prefix: u64) {
+    let count = std.num.min(prefix, COMPLETE)
+    if count > m.held(bin) { m.set(bin, count) }
+}
+
+/// Records that the client holds the first `count` bytes of `bin`, which are
+/// more than it did.
+pub fn CacheModel.set(mut m: CacheModel, bin: Bin, count: u64) {
+    match bin.class {
+        .Metadata => m.metadata[bin.id] = count,
+        .MainHeader => m.streams[bin.stream].main_header = count,
+        .TileHeader => m.streams[bin.stream].tile_header = count,
+        .Precinct => raise_precinct(mut m.streams[bin.stream].precincts, bin.id, count),
+    }
+}
+
+priv fn raise_precinct(mut pages: Vec<Page>, id: u64, count: u64) {
+    let at = id / PAGE_BINS
+    if pages.len() <= at {
+        pages.reserve(at + 1 - pages.len())
+        for _ in pages.len()..=at { pages.push(Page { short: [], long: [], complete: 0 }) }
+    }
+    pages[at].set(id % PAGE_BINS, count)
+}
+
+pub fn CacheModel.has_all_metadata(m: CacheModel) -> bool { m.metadata_complete }
+
+/// Records that the client holds every metadata-bin.
+pub fn CacheModel.complete_metadata(mut m: CacheModel) {
+    m.metadata = []
+    m.metadata_complete = true
+}

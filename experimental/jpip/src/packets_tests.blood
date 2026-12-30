@@ -1,0 +1,112 @@
+/// Packets looked up in any order, of a codestream with several tile-parts and
+/// PLT marker segments.
+namespace jpip
+
+priv const PACKETS: u64 = 1000
+priv const DATA: u64 = 100_000
+
+/// The size of packet `n`: its entry takes one to three bytes.
+priv fn packet_size(n: u64) -> u64 {
+    match n % 5 {
+        0 => 1 + n % 127,
+        1 => 128 + n,
+        2 => 16_384 + n,
+        _ => 1 + n % 90,
+    }
+}
+
+/// Entries of 7 packets for each segment, and 3 segments for each tile-part.
+priv fn entries_and_packets() -> (std.bytes.Bytes, Vec<PacketLengths>, Vec<Extent>) {
+    let bytes = std.bytes.Bytes.new()
+    let lengths: Vec<PacketLengths> = []
+    let packets: Vec<Extent> = []
+    let at = DATA
+    let part: u64 = 0
+    for n in 0..PACKETS {
+        if n % 21 == 0 {
+            at += 50
+            part = at
+        }
+        if n % 7 == 0 {
+            // A marker segment header is between them.
+            bytes.push_u32_be(0xFFFF_FFFF)
+            let start = bytes.len()
+            lengths.push(PacketLengths {
+                entries: Extent { start, end: start },
+                data: Extent { start: part, end: part },
+            })
+        }
+        push_vbas(mut bytes, packet_size(n))
+        packets.push(Extent { start: at, end: at + packet_size(n) })
+        at += packet_size(n)
+        lengths[lengths.len() - 1].entries.end = bytes.len()
+        for s in 0..lengths.len() { if lengths[s].data.start == part { lengths[s].data.end = at } }
+    }
+    (bytes, lengths, packets)
+}
+
+test "packets are found again in any order" {
+    let (bytes, lengths, packets) = entries_and_packets()
+    let data = bytes.view_of()
+    for step in [1u64, 7, 64, 333, 999] {
+        let index = PacketIndex.new(lengths)
+        for i in 0..2 * PACKETS {
+            let n = i * step % PACKETS
+            assert index.find(data, lengths, PACKETS, n)? == packets[n]
+        }
+        assert index.marks.len() <= PACKETS / MARK_PACKETS
+    }
+}
+
+test "packets of a file that has been cut are not found again" {
+    let (bytes, lengths, _) = entries_and_packets()
+    let data = bytes.view_of()
+    let index = PacketIndex.new(lengths)
+    let _ = index.find(data, lengths, PACKETS, PACKETS - 1)?
+    assert (try index.find(data[..data.len() - 9], lengths, PACKETS, PACKETS - 2)) is .Err(_)
+}
+
+test "mark lookups across many PLT segments match every packet" {
+    let segments: u64 = 512
+    let per_segment: u64 = 8
+    let total = segments * per_segment
+    let bytes = std.bytes.Bytes.new()
+    let lengths: Vec<PacketLengths> = []
+    let packets: Vec<Extent> = []
+    let at = DATA
+    let part = at
+    for s in 0..segments {
+        if s % 16 == 0 {
+            at += 32
+            part = at
+        }
+        bytes.push_u32_be(0xFFFF_FFFF)
+        let start = bytes.len()
+        for j in 0..per_segment {
+            let n = s * per_segment + j
+            let size = 1 + n % 37
+            push_vbas(mut bytes, size)
+            packets.push(Extent { start: at, end: at + size })
+            at += size
+        }
+        let end = bytes.len()
+        lengths.push(PacketLengths {
+            entries: Extent { start, end },
+            data: Extent { start: part, end: at },
+        })
+        if s % 16 == 15 {
+            for k in (s - 15)..=s { lengths[k].data.end = at }
+        }
+    }
+    let data = bytes.view_of()
+    let index = PacketIndex.new(lengths)
+    assert index.find(data, lengths, total, total - 1)? == packets[total - 1]
+    // Jump across marks on every lookup, including marks that land on segment ends.
+    for offset in 0..MARK_PACKETS {
+        let n = offset
+        while n < total {
+            assert index.find(data, lengths, total, n)? == packets[n]
+            n += MARK_PACKETS
+        }
+    }
+}

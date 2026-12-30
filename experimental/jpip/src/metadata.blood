@@ -1,0 +1,45 @@
+/// Placeholder boxes (T.808 A.3.6.3) for the boxes metadata-bin 0 leaves out.
+namespace jpip
+
+/// Placeholder flags: an equivalent box, or an equivalent codestream.
+priv const FLAG_ORIGINAL: u32 = 1
+priv const FLAG_CODESTREAM: u32 = 4
+
+/// LBox, TBox, Flags and OrigID.
+priv const PLACEHOLDER_FIXED: u64 = 20
+/// EquivID, EquivBH and CSID.
+priv const PLACEHOLDER_STREAM: u64 = 24
+
+pub fn Part.placeholder_len(p: Part) -> u64 {
+    let tail = if p.replaced is .Codestream(_) { PLACEHOLDER_STREAM } else { 0 }
+    PLACEHOLDER_FIXED + p.header.len() + tail
+}
+
+/// Appends the placeholder box of `p`, a part of the file `data`.
+pub fn Part.push_placeholder(p: Part, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_be(p.placeholder_len().to_u32())
+    out.push_u32_be(BOX_PHLD.to_u32())
+    match p.replaced {
+        .Codestream(_) => {
+            out.push_u32_be(FLAG_CODESTREAM)
+            out.push_u64_be(0)
+        }
+        .Metadata(bin) => {
+            out.push_u32_be(FLAG_ORIGINAL)
+            out.push_u64_be(bin)
+        }
+    }
+    out.push_bytes(data[p.header.start..p.header.end])
+    if p.replaced is .Codestream(id) {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u64_be(id)
+    }
+}
+
+/// The length of metadata-bin 0.
+pub fn Metadata.len(m: Metadata) -> u64 {
+    let total = m.tail.len()
+    for p in m.parts { total += p.literal.len() + p.placeholder_len() }
+    total
+}

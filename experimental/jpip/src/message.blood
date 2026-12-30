@@ -1,0 +1,195 @@
+/// JPP-stream messages (T.808 Annex A). Contributions that continue a data-bin
+/// join the last message, whose header is corrected once its length is known.
+namespace jpip
+
+/// The end-of-response message.
+priv const END_BYTES: u64 = 3
+/// The most bytes a message header has: 5 each for the data-bin, its offset and
+/// its length, 4 for the class and the codestream.
+priv const HEADER_LIMIT: u64 = 24
+/// Set in the first byte of a header if the message completes its data-bin.
+priv const LAST_FLAG: u8 = 0x10
+
+/// Why a response ended (T.808 Table D.2).
+@derive(Copy)
+pub enum EndReason { WindowDone, ByteLimit, ResponseLimit }
+
+priv fn EndReason.code(r: EndReason) -> u8 {
+    match r {
+        .WindowDone => 2,
+        .ByteLimit => 4,
+        .ResponseLimit => 7,
+    }
+}
+
+pub struct MessageWriter {
+    /// The size of the chunk, and the bytes its messages take.
+    priv room: u64
+    priv used: u64
+    /// Class and codestream of the previous message, which a header omits.
+    priv previous: Option<(BinClass, u64)>
+    /// Whether contributions may join the last message, which has the fields below.
+    priv open: bool
+    priv bin: Bin
+    priv offset: u64
+    priv length: u64
+    priv last: bool
+    /// Where its header starts, and where that states the length, which was `stated`.
+    priv start: u64
+    priv length_at: u64
+    priv stated: u64
+}
+
+pub fn MessageWriter.new() -> MessageWriter {
+    MessageWriter {
+        room: 0,
+        used: 0,
+        previous: .None,
+        open: false,
+        bin: Bin { class: .Metadata },
+        offset: 0,
+        length: 0,
+        last: false,
+        start: 0,
+        length_at: 0,
+        stated: 0,
+    }
+}
+
+pub fn MessageWriter.begin_response(mut w: MessageWriter) { w.previous = .None }
+
+pub fn MessageWriter.begin_chunk(mut w: MessageWriter, room: u64) {
+    w.room = room
+    w.used = 0
+}
+
+/// The bytes of the chunk's messages.
+pub fn MessageWriter.written(w: MessageWriter) -> u64 { w.used }
+
+/// The room left in the chunk.
+pub fn MessageWriter.free(w: MessageWriter) -> u64 { w.room - w.used }
+
+/// Makes room for `length` bytes of `bin` at `offset`, which the caller then
+/// appends to `out`. If the chunk cannot take them it is finished and `false`
+/// returned.
+pub fn MessageWriter.reserve(
+    mut w: MessageWriter,
+    mut out: std.bytes.Bytes,
+    bin: Bin,
+    offset: u64,
+    length: u64,
+    last: bool,
+) -> bool {
+    if w.open && w.bin == bin && !w.last && w.offset + w.length == offset {
+        let total = w.length + length
+        let added = length + vbas_len(total) - vbas_len(w.length)
+        if added > w.free() {
+            w.finish(mut out)
+            return false
+        }
+        w.used += added
+        w.length = total
+        w.last = last
+        return true
+    }
+    w.finish(mut out)
+    // Most headers fit without counting.
+    if length + HEADER_LIMIT > w.free() && w.header_len(bin, offset, length) + length > w.free() { return false }
+    w.open = true
+    w.bin = bin
+    w.offset = offset
+    w.length = length
+    w.last = last
+    w.push_header(mut out)
+    w.used += out.len() - w.start + length
+    true
+}
+
+/// Ends the last message, whose header does not have the bytes joined to it yet.
+pub fn MessageWriter.finish(mut w: MessageWriter, mut out: std.bytes.Bytes) {
+    if !w.open { return }
+    w.open = false
+    if w.last { out.set(w.start, out.byte(w.start) | LAST_FLAG) }
+    if w.length == w.stated { return }
+    let before = vbas_len(w.stated)
+    let after = vbas_len(w.length)
+    if after != before {
+        let end = out.len()
+        let bytes = w.length_at + before
+        for _ in before..after { out.push_byte(0) }
+        out.copy_within(w.length_at + after, bytes, end - bytes)
+    }
+    for i in 0..after { out.set(w.length_at + i, vbas_byte(w.length, after - 1 - i)) }
+}
+
+/// Ends the response, or returns `false` if the chunk has no room for that.
+pub fn MessageWriter.end_response(
+    mut w: MessageWriter,
+    mut out: std.bytes.Bytes,
+    reason: EndReason,
+) -> bool {
+    w.finish(mut out)
+    if w.free() < END_BYTES { return false }
+    out.push_byte(0)
+    out.push_byte(reason.code())
+    out.push_byte(0)
+    w.used += END_BYTES
+    true
+}
+
+/// Which of class and codestream a header must state (T.808 A.2.1).
+priv fn MessageWriter.states(w: MessageWriter, bin: Bin) -> (bool, bool) {
+    let .Some((class, stream)) = w.previous else { return (true, true) }
+    (class != bin.class || stream != bin.stream, stream != bin.stream)
+}
+
+priv fn MessageWriter.header_len(w: MessageWriter, bin: Bin, offset: u64, length: u64) -> u64 {
+    let (class, stream) = w.states(bin)
+    let total = vbas_len(offset) + vbas_len(length)
+    // The first byte of the identifier has four bits of it.
+    total += if bin.id < 16 { 1 } else { 1 + vbas_len(bin.id >> 4) }
+    if class { total += vbas_len(bin.class.code()) }
+    if stream { total += vbas_len(bin.stream) }
+    total
+}
+
+priv fn MessageWriter.push_header(mut w: MessageWriter, mut out: std.bytes.Bytes) {
+    let (class, stream) = w.states(w.bin)
+    let id = w.bin.id
+    let groups: u64 = 0
+    while id >> (7 * groups) >= 16 { groups += 1 }
+    let indicator: u64 = if stream { 3 } else if class { 2 } else { 1 }
+    let more: u64 = if groups != 0 { 0x80 } else { 0 }
+    w.start = out.len()
+    out.push_byte((more | (indicator << 5) | (id >> (7 * groups))).to_u8())
+    push_groups(mut out, id, groups)
+    if class { push_vbas(mut out, w.bin.class.code()) }
+    if stream { push_vbas(mut out, w.bin.stream) }
+    push_vbas(mut out, w.offset)
+    w.length_at = out.len()
+    w.stated = w.length
+    push_vbas(mut out, w.length)
+    w.previous = .Some((w.bin.class, w.bin.stream))
+}
+
+priv fn vbas_len(value: u64) -> u64 {
+    let length: u64 = 1
+    while value >> (7 * length) != 0 { length += 1 }
+    length
+}
+
+/// Appends a variable-length byte-aligned segment (T.808 A.2.1.2).
+priv fn push_vbas(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x80 { out.push_byte(value.to_u8()) } else { push_groups(mut out, value, vbas_len(value)) }
+}
+
+/// Appends the lowest `count` groups of seven bits of `value`.
+priv fn push_groups(mut out: std.bytes.Bytes, value: u64, count: u64) {
+    for i in 0..count { out.push_byte(vbas_byte(value, count - 1 - i)) }
+}
+
+/// The byte of a segment that `left` more follow.
+priv fn vbas_byte(value: u64, left: u64) -> u8 {
+    let more: u64 = if left != 0 { 0x80 } else { 0 }
+    (more | ((value >> (7 * left)) & 0x7F)).to_u8()
+}

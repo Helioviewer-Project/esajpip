@@ -1,0 +1,170 @@
+/// The window of a request on one codestream, and its packets in the order
+/// they are sent: by quality layer, resolution, component, row and column.
+namespace jpip
+
+/// A non-empty area of resolution `resolution`.
+@derive(Copy, Eq)
+pub struct Window {
+    pub resolution: u64
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub layers: u64
+}
+
+@derive(Copy)
+priv struct Span {
+    start: i64
+    end: i64
+}
+
+/// The part of a region of the frame within it, in one direction. Without a
+/// size the region reaches the frame's edge.
+priv fn crop(offset: i64, size: Option<i64>, frame: i64) -> Span {
+    let end = if size is .Some(n) { std.num.min(frame, offset + n) } else { frame }
+    Span { start: std.num.max(offset, 0), end }
+}
+
+/// `s` of a frame as the samples it covers of `length`, or `.None` if none.
+priv fn Span.scale(s: Span, frame: i64, length: i64) -> Option<(u64, u64)> {
+    if s.end <= s.start { return .None }
+    let start = s.start * length / frame
+    let end = std.num.min(length, (s.end * length + frame - 1) / frame)
+    if end <= start { return .None }
+    .Some((start.to_u64(), (end - start).to_u64()))
+}
+
+/// Whether the frame and region of `v` have sizes a window can have.
+pub fn View.has_window_sizes(v: View) -> bool {
+    let .Some(frame) = v.fsiz else { return false }
+    let size = v.rsiz ?? frame
+    frame.x > 0 && frame.y > 0 && size.x >= 0 && size.y >= 0
+}
+
+/// The window of `v`, which has valid sizes, or `.None` where it has no samples.
+pub fn View.window(v: View, coding: Coding) -> Option<Window> {
+    let frame = v.fsiz?
+    let origin = v.roff ?? Pair { x: 0, y: 0 }
+    let across = crop(origin.x, if v.rsiz is .Some(size) { .Some(size.x) } else { .None }, frame.x)
+    let down = crop(origin.y, if v.rsiz is .Some(size) { .Some(size.y) } else { .None }, frame.y)
+    let resolution = coding.resolution_for(
+        Size { width: frame.x.to_u64(), height: frame.y.to_u64() },
+        v.rounding,
+    )
+    let size = coding.size_at(resolution)
+    let (x, width) = across.scale(frame.x, size.width.to_i64())?
+    let (y, height) = down.scale(frame.y, size.height.to_i64())?
+    .Some(Window { resolution, x, y, width, height, layers: std.num.min(v.layers, coding.layers) })
+}
+
+/// The resolution that a frame size selects (T.808 C.4.2.1).
+priv fn Coding.resolution_for(c: Coding, frame: Size, rounding: Rounding) -> u64 {
+    let top = c.top()
+    match rounding {
+        .Down => {
+            for reduction in 0..top {
+                let size = c.size_at(top - reduction)
+                if size.width <= frame.width && size.height <= frame.height { return top - reduction }
+            }
+            0
+        }
+        .Up => {
+            for r in 0..top {
+                let size = c.size_at(r)
+                if size.width >= frame.width && size.height >= frame.height { return r }
+            }
+            top
+        }
+        .Closest => {
+            let best = top
+            for reduction in 1..=top {
+                let r = top - reduction
+                if c.distance(r, frame) < c.distance(best, frame) { best = r }
+            }
+            best
+        }
+    }
+}
+
+priv fn Coding.distance(c: Coding, r: u64, frame: Size) -> u64 {
+    let own = c.size_at(r).area()
+    let wanted = frame.area()
+    if own > wanted { own - wanted } else { wanted - own }
+}
+
+/// The progress of a channel through one codestream.
+pub struct StreamView {
+    pub id: u64
+    /// `.None` where the request shows no samples of the codestream.
+    priv window: Option<Window>
+    priv next: Option<Packet>
+    /// The precincts of the window at the resolution of `next`.
+    priv low: (u64, u64)
+    priv high: (u64, u64)
+    /// The place of the precinct of `next` within its layer, and the bytes of
+    /// each precinct data-bin in the layers before.
+    priv at: u64
+    priv offsets: Vec<u32>
+}
+
+pub fn StreamView.new(id: u64) -> StreamView {
+    StreamView { id, window: .None, next: .None, low: (0, 0), high: (0, 0), at: 0, offsets: [] }
+}
+
+/// Turns to `window` and returns whether that starts over.
+pub fn StreamView.show(mut v: StreamView, coding: Coding, window: Option<Window>) -> bool {
+    if window == v.window { return false }
+    v.window = window
+    v.next = .None
+    v.at = 0
+    v.offsets = []
+    if window is .Some(w) && w.layers > 0 { v.enter(coding, w, Packet {}) }
+    true
+}
+
+pub fn StreamView.has_samples(v: StreamView) -> bool { v.window.is_some() }
+
+/// The packet to send next.
+pub fn StreamView.next(v: StreamView) -> Option<Packet> { v.next }
+
+/// Where the next packet starts in its data-bin.
+pub fn StreamView.offset(v: StreamView) -> u64 {
+    if v.at < v.offsets.len() { v.offsets[v.at].to_u64() } else { 0 }
+}
+
+/// Moves on from the next packet, which ends at `end` in its data-bin.
+pub fn StreamView.advance(mut v: StreamView, coding: Coding, end: u64) {
+    let .Some(p) = v.next else { return }
+    let .Some(w) = v.window else { return }
+    if v.at == v.offsets.len() { v.offsets.push(end.to_u32()) } else { v.offsets[v.at] = end.to_u32() }
+    v.at += 1
+    if p.x < v.high.0 {
+        p.x += 1
+        v.next = .Some(p)
+    } else if p.y < v.high.1 {
+        p.x = v.low.0
+        p.y += 1
+        v.next = .Some(p)
+    } else if p.component + 1 < coding.components {
+        v.enter(coding, w, Packet { layer: p.layer, resolution: p.resolution, component: p.component + 1 })
+    } else if p.resolution < w.resolution {
+        v.enter(coding, w, Packet { layer: p.layer, resolution: p.resolution + 1 })
+    } else if p.layer + 1 < w.layers {
+        v.at = 0
+        v.enter(coding, w, Packet { layer: p.layer + 1 })
+    } else {
+        v.next = .None
+        v.offsets = []
+    }
+}
+
+/// Goes to the first precinct for the component and resolution of `p`.
+priv fn StreamView.enter(mut v: StreamView, coding: Coding, w: Window, p: Packet) {
+    v.low = coding.precinct_at(p.resolution, w.resolution, w.x, w.y)
+    v.high = coding.precinct_at(p.resolution, w.resolution, w.x + w.width - 1, w.y + w.height - 1)
+    let first = p
+    first.x = v.low.0
+    first.y = v.low.1
+    v.next = .Some(first)
+}

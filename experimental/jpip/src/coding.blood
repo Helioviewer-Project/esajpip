@@ -1,0 +1,155 @@
+/// Precinct geometry and packet order of a served codestream (T.800 Annex B).
+/// The profile fixes one tile, zero origins and unit sampling, so every
+/// component has the geometry of the image.
+namespace jpip
+
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: u64
+    pub height: u64
+}
+
+pub fn Size.area(s: Size) -> u64 { s.width * s.height }
+
+@derive(Copy, Eq)
+pub struct Resolution {
+    /// Precinct width and height, as exponents of two.
+    pub ppx: u64
+    pub ppy: u64
+    /// Precincts across and down.
+    pub across: u64
+    pub down: u64
+    /// Precincts of the lower resolutions.
+    pub first: u64
+}
+
+@derive(Copy, Eq)
+pub enum Progression { Lrcp, Rlcp, Rpcl, Pcrl, Cprl }
+
+/// One packet: a quality layer of one precinct.
+@derive(Copy, Eq)
+pub struct Packet {
+    pub layer: u64 = 0
+    pub resolution: u64 = 0
+    pub component: u64 = 0
+    pub x: u64 = 0
+    pub y: u64 = 0
+}
+
+@derive(Eq)
+pub struct Coding {
+    pub size: Size
+    pub components: u64
+    pub layers: u64
+    pub progression: Progression
+    /// From the lowest to full size.
+    pub resolutions: Vec<Resolution>
+    /// Precincts of one component.
+    pub precincts: u64
+}
+
+/// Packet counts and data-bin identifiers stay within a C `int`.
+priv const COUNT_LIMIT: u64 = 2_147_483_647
+
+priv fn ceil_shift(n: u64, bits: u64) -> u64 {
+    let low: u64 = (1 << bits) - 1
+    (n + low) >> bits
+}
+
+/// The geometry of an image with the precinct exponents `(ppx, ppy)` of each
+/// resolution, or `.None` when it has no packets or too many.
+pub fn Coding.new(
+    size: Size,
+    components: u64,
+    layers: u64,
+    progression: Progression,
+    exponents: [(u64, u64)],
+) -> Option<Coding> {
+    let resolutions: Vec<Resolution> = Vec.with_capacity(exponents.len())
+    let total: u64 = 0
+    for r in 0..exponents.len() {
+        let (ppx, ppy) = exponents[r]
+        let reduction = exponents.len() - 1 - r
+        let across = ceil_shift(size.width, reduction + ppx)
+        let down = ceil_shift(size.height, reduction + ppy)
+        resolutions.push(Resolution { ppx, ppy, across, down, first: total })
+        total += across * down
+        if total > COUNT_LIMIT { return .None }
+    }
+    let bins = total * components
+    if bins == 0 || bins > COUNT_LIMIT { return .None }
+    let packets = bins * layers
+    if packets == 0 || packets > COUNT_LIMIT { return .None }
+    .Some(Coding { size, components, layers, progression, resolutions, precincts: total })
+}
+
+pub fn Coding.top(c: Coding) -> u64 { c.resolutions.len() - 1 }
+
+/// Precinct data-bins, one for each precinct of each component.
+pub fn Coding.bins(c: Coding) -> u64 { c.precincts * c.components }
+
+pub fn Coding.packets(c: Coding) -> u64 { c.bins() * c.layers }
+
+/// The image size at resolution `r` (T.808 Equation C-1).
+pub fn Coding.size_at(c: Coding, r: u64) -> Size {
+    let reduction = c.top() - r
+    Size { width: ceil_shift(c.size.width, reduction), height: ceil_shift(c.size.height, reduction) }
+}
+
+/// The precinct column and row holding `(x, y)`, a point of resolution `at`,
+/// in the lower or equal resolution `r`.
+pub fn Coding.precinct_at(c: Coding, r: u64, at: u64, x: u64, y: u64) -> (u64, u64) {
+    let res = c.resolutions[r]
+    (x >> (at - r + res.ppx), y >> (at - r + res.ppy))
+}
+
+/// The precinct data-bin identifier of a packet (T.808 A.3.2.1).
+pub fn Coding.bin_of(c: Coding, p: Packet) -> u64 {
+    let res = c.resolutions[p.resolution]
+    p.component + (res.first + p.y * res.across + p.x) * c.components
+}
+
+/// The place of a packet in the codestream (T.800 B.12).
+pub fn Coding.index_of(c: Coding, p: Packet) -> u64 {
+    let res = c.resolutions[p.resolution]
+    let within = p.y * res.across + p.x
+    match c.progression {
+        .Lrcp => (p.layer * c.precincts + res.first) * c.components
+            + p.component * res.across * res.down + within,
+        .Rlcp => res.first * c.components * c.layers
+            + (p.layer * c.components + p.component) * res.across * res.down + within,
+        .Rpcl => c.bin_of(p) * c.layers + p.layer,
+        .Pcrl => {
+            let (before, here, lower) = c.position_of(p)
+            (before * c.components + p.component * here + lower) * c.layers + p.layer
+        }
+        .Cprl => {
+            let (before, _, lower) = c.position_of(p)
+            (p.component * c.precincts + before + lower) * c.layers + p.layer
+        }
+    }
+}
+
+/// For the position-first orders: the precincts at earlier positions, those at
+/// the position of `p`, and those at that position of lower resolutions.
+priv fn Coding.position_of(c: Coding, p: Packet) -> (u64, u64, u64) {
+    let top = c.top()
+    let own = c.resolutions[p.resolution]
+    let x = p.x << (own.ppx + top - p.resolution)
+    let y = p.y << (own.ppy + top - p.resolution)
+    let before: u64 = 0
+    let here: u64 = 0
+    let lower: u64 = 0
+    for r in 0..=top {
+        let res = c.resolutions[r]
+        let column = ceil_shift(x, res.ppx + top - r)
+        let row = ceil_shift(y, res.ppy + top - r)
+        before += row * res.across
+        if row << (res.ppy + top - r) != y { continue }
+        before += column
+        if column << (res.ppx + top - r) != x { continue }
+        here += 1
+        if r < p.resolution { lower += 1 }
+    }
+    (before, here, lower)
+}

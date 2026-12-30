@@ -1,0 +1,140 @@
+namespace jpip
+
+priv fn fault_of(query: str) -> str {
+    let r = Request.parse("/jpip?$query")
+    if r.fault is .Some(text) { text.clone().into_str_lossy() } else { "" }
+}
+
+test "a routing field makes a target routable" {
+    assert routes("/a.jp2?cnew=http")
+    assert routes("/jpip?stream=0&cid=0")
+    assert routes("/jpip?cclose=0")
+    assert !routes("/a.jp2?cnewer=http&acid=1")
+    assert !routes("/cnew=http")
+    assert !routes("/a.jp2")
+}
+
+test "a cclose of every channel is not routable alone" {
+    assert !routes("/jpip?cclose=*") && !routes("/jpip?cclose=%2A&len=1")
+    assert routes("/jpip?cclose=*&cid=0") && routes("/jpip?cclose=**")
+}
+
+test "the last value of a repeated routing field counts" {
+    assert routes("/jpip?cclose=*&cclose=1") && !routes("/jpip?cclose=1&cclose=*")
+    let closing = Request.parse("/jpip?cclose=*&len=1&cclose=1")
+    assert closing.fault.is_none() && closing.route.cclose && closing.route.channel.view_of().eq("1")
+    let every = Request.parse("/jpip?cclose=1&cclose=*")
+    assert !every.route.cclose && every.route.channel.is_empty()
+    assert fault_of("cclose=1&cclose=*") == "Closing every JPIP channel is not supported"
+    let created = Request.parse("/a.jp2?cnew=&cnew=http")
+    assert created.fault.is_none() && created.route.cnew && created.route.http
+    assert !Request.parse("/a.jp2?cnew=http&cnew=").route.cnew && fault_of("cnew=http&cnew=") == "Invalid JPIP cnew parameter"
+    assert !Request.parse("/a.jp2?cnew=http&cnew=http-tcp").route.http
+    let named = Request.parse("/jpip?target=%zz&target=b.jp2&cid=%&cid=2&tid=x&tid=0&model=Hm")
+    assert named.fault.is_none() && named.route.name().eq("b.jp2") && named.route.channel.view_of().eq("2")
+    assert named.view.model.len() == 1
+    // Different fields do not replace one another.
+    assert fault_of("cnew=http&cclose=1&cclose=2") == "JPIP cnew and cclose can not be combined"
+}
+
+test "the target names the image, or else the decoded path" {
+    let by_path = Request.parse("/movies/a%20b.jpx?cnew=http")
+    assert by_path.route.name().eq("/movies/a b.jpx")
+    assert by_path.route.cnew && by_path.route.http && by_path.fault.is_none()
+    let by_field = Request.parse("/jpip?target=c%2Fd.jp2&cnew=http-tcp,http")
+    assert by_field.route.name().eq("c/d.jp2")
+    assert Request.parse("http://host:80/a.jp2?cnew=http").route.name().eq("/a.jp2")
+}
+
+test "escapes are decoded once and must be complete" {
+    assert Request.parse("/a%2541.jp2?cnew=http").route.name().eq("/a%41.jp2")
+    for path in ["/a%4.jp2", "/a%zz.jp2", "/a%", "/a%00.jp2"] {
+        assert Request.parse("$path?cnew=http").fault.is_some()
+    }
+    assert fault_of("cnew=http&len=%zz") == "Invalid escaped JPIP parameter: len"
+}
+
+test "cnew without the http transport is valid" {
+    let r = Request.parse("/a.jp2?cnew=http-tcp")
+    assert r.fault.is_none() && r.route.cnew && !r.route.http
+    assert fault_of("cnew=") == "Invalid JPIP cnew parameter"
+    assert fault_of("cnew=http,") == "Invalid JPIP cnew parameter"
+}
+
+test "cid and cclose name a channel" {
+    let last = Request.parse("/jpip?cid=1&cid=2")
+    assert last.route.cid && last.route.channel.view_of().eq("2")
+    let closing = Request.parse("/jpip?cid=1&cclose=3")
+    assert closing.route.cclose && closing.route.channel.view_of().eq("3")
+    assert fault_of("cclose=*") == "Closing every JPIP channel is not supported"
+    assert fault_of("cnew=http&cclose=1") == "JPIP cnew and cclose can not be combined"
+}
+
+test "window fields" {
+    let v = Request.parse("/jpip?cid=0&fsiz=1024,512,closest&roff=-3,4&rsiz=5,6&layers=2&len=100").view
+    assert v.fsiz == .Some(Pair { x: 1024, y: 512 }) && v.rounding is .Closest
+    assert v.roff == .Some(Pair { x: -3, y: 4 }) && v.rsiz == .Some(Pair { x: 5, y: 6 })
+    assert v.layers == 2 && v.limit == .Some(100)
+    assert Request.parse("/jpip?cid=0&fsiz=1,1").view.rounding is .Down
+    assert fault_of("cid=0&roff=1,1") == "JPIP fsiz is required with roff or rsiz"
+    assert fault_of("cid=0&fsiz=1") == "Invalid JPIP fsiz parameter"
+    assert fault_of("cid=0&fsiz=1,1,nearest") == "Invalid JPIP fsiz parameter"
+    assert fault_of("cid=0&len=-1") == "Invalid JPIP len parameter"
+    assert fault_of("cid=0&len=2147483648") == "Invalid JPIP len parameter"
+    assert fault_of("cid=0&layers=x") == "Invalid JPIP layers parameter"
+}
+
+test "codestream selections" {
+    let v = Request.parse("/jpip?cid=0&stream=3,5-9:2,20-&context=jpxl%3C1-2%3E").view
+    assert v.first_stream == .Some(3)
+    let expected = [
+        Selection { first: 3, last: 3, step: 1 },
+        Selection { first: 5, last: 9, step: 2 },
+        Selection { first: 20, last: std.u64.MAX, step: 1 },
+        Selection { first: 1, last: 2, step: 1 },
+    ]
+    assert v.selections == expected
+    for bad in ["", "1,", "4-2", "1:0", "-1", "99999999999999999999"] {
+        assert fault_of("cid=0&stream=$bad") == "Invalid JPIP stream parameter"
+    }
+    for bad in ["jpxl<>", "jpxl<1", "jpxl<1>[s0]", "jpxl<1:2>", "mj2t<1>"] {
+        assert fault_of("cid=0&context=$bad") == "Invalid JPIP context parameter"
+    }
+}
+
+test "additive cache models" {
+    let model = Request.parse("/jpip?cid=0&model=M0:7,Hm,%5B1-2%5DH0,P12:30").view.model
+    assert model.len() == 4
+    assert model[0].class is .Metadata && model[0].prefix == 7 && model[0].streams.is_none()
+    assert model[1].class is .MainHeader && model[1].prefix == COMPLETE
+    assert model[2].class is .TileHeader && model[2].streams == .Some(Selection { first: 1, last: 2, step: 1 })
+    assert model[3].class is .Precinct && model[3].id == 12 && model[3].prefix == 30
+    let invalid = "Invalid or unsupported JPIP model parameter"
+    for bad in [
+        "", "P", "P*", "[1", "[x]P1", "Hm,", "HmP0", "Hm:3P0", "Hm,,P0", ",Hm", ",", "Hm,[1]", "Hm,[1],", "[1]",
+        "[1],,Hm", "Hm[1]P0",
+    ] { assert fault_of("cid=0&model=$bad") == invalid }
+    assert fault_of("cid=0&model=-P1") == "Subtractive bin-descriptors are not supported for model updating"
+    assert fault_of("cid=0&model=P1:L2") == "Number of layers can not be used for model updating"
+    assert fault_of("cid=0&model=T0") == "The bin-descriptor 'T' is not supported for model updating"
+}
+
+test "a codestream qualifier applies until the next one" {
+    let first = Selection { first: 0, last: 0, step: 1 }
+    for text in ["[0]Hm,P0", "[0],Hm,P0"] {
+        let model = Request.parse("/jpip?cid=0&model=$text").view.model
+        assert model.len() == 2 && model[0].class is .MainHeader && model[1].class is .Precinct
+        assert model[0].streams == .Some(first) && model[1].streams == .Some(first)
+    }
+}
+
+test "a cache model for another target is disregarded" {
+    let r = Request.parse("/jpip?cid=0&model=-bad&tid=other")
+    assert r.fault.is_none() && r.route.tid && r.view.model.is_empty()
+    assert Request.parse("/jpip?cid=0&tid=0&model=Hm").view.model.len() == 1
+}
+
+test "fields without an implementation have no effect" {
+    let r = Request.parse("/jpip?cid=0&type=jpt-stream&wait=yes&qid=x&pref=/r&handled&metareq=[*]!!")
+    assert r.fault.is_none() && r.route.handled && r.route.metareq
+}

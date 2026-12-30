@@ -1,0 +1,422 @@
+/// JPIP requests (T.808 Annex C): the supported query fields of a target.
+namespace jpip
+
+/// How a request reaches its channel. Usable even if the request has a fault.
+pub struct Route {
+    /// The decoded URI path.
+    pub path: Vec<u8> = []
+    pub target: Option<Vec<u8>> = .None
+    pub cnew: bool = false
+    /// Whether `cnew` lists the `http` transport.
+    pub http: bool = false
+    pub cid: bool = false
+    pub cclose: bool = false
+    /// The channel that `cid` or `cclose` names.
+    pub channel: Vec<u8> = []
+    pub tid: bool = false
+    pub handled: bool = false
+    pub metareq: bool = false
+}
+
+/// The image: the field `target`, or else the path.
+pub fn Route.name(r: Route) -> [u8] {
+    if r.target is .Some(target) { target } else { r.path }
+}
+
+@derive(Copy, Eq)
+pub enum Rounding { Down, Up, Closest }
+
+@derive(Copy, Eq)
+pub struct Pair {
+    pub x: i64
+    pub y: i64
+}
+
+/// Codestreams `first`, `first + step`, ... up to `last`.
+@derive(Copy, Eq)
+pub struct Selection {
+    pub first: u64
+    pub last: u64
+    pub step: u64
+}
+
+/// A data-bin prefix that the client declares to hold (T.808 C.8.1).
+@derive(Copy)
+pub struct ModelUpdate {
+    pub class: BinClass
+    /// The codestreams of the qualifier.
+    pub streams: Option<Selection>
+    pub id: u64
+    pub prefix: u64
+}
+
+/// What a request asks of the image.
+pub struct View {
+    /// Frame size, region offset and region size (T.808 C.4).
+    pub fsiz: Option<Pair> = .None
+    pub rounding: Rounding = .Down
+    pub roff: Option<Pair> = .None
+    pub rsiz: Option<Pair> = .None
+    pub layers: u64 = std.u64.MAX
+    pub limit: Option<u64> = .None
+    pub selections: Vec<Selection> = []
+    /// The first codestream of `stream`, which an unqualified `model` means.
+    pub first_stream: Option<u64> = .None
+    pub model: Vec<ModelUpdate> = []
+}
+
+pub struct Request {
+    pub route: Route
+    pub view: View
+    /// Why the request is refused, for the client.
+    pub fault: Option<std.bytes.Bytes>
+}
+
+priv const INT_LIMIT: u64 = 2_147_483_647
+/// The highest codestream of a selection, and of a `model` qualifier.
+priv const STREAM_LIMIT: u64 = 100_000
+
+/// Whether the query of `target` has a routing field. A `cclose` of every channel
+/// is not one, as it has no effect.
+pub fn routes(target: [u8]) -> bool {
+    let at = query_start(target)
+    while next_field(target, mut at) is .Some((name, value)) {
+        if is_replaced(target, name, at) { continue }
+        let name = target[name.start..name.end]
+        if name.eq("cnew") || name.eq("cid") { return true }
+        if name.eq("cclose") && !closes_all(target[value.start..value.end]) { return true }
+    }
+    false
+}
+
+/// Whether the raw value of a `cclose` means every channel.
+priv fn closes_all(raw: [u8]) -> bool {
+    if percent_decode(raw) is .Some(value) { value.view_of().eq("*") } else { false }
+}
+
+pub fn Request.parse(target: [u8]) -> Request {
+    let r = Request { route: Route {}, view: View {}, fault: .None }
+    let query = query_start(target)
+    let path = object_of(target[..(if query == 0 { target.len() } else { query - 1 })])
+    match percent_decode(path) {
+        .Some(decoded) => r.route.path = decoded,
+        .None => r.refuse("Invalid escaped target path"),
+    }
+    let fields: Vec<(Extent, Vec<u8>)> = []
+    let at = query
+    while next_field(target, mut at) is .Some((name, value)) {
+        if is_replaced(target, name, at) { continue }
+        let raw = target[value.start..value.end]
+        if percent_decode(raw) is .Some(decoded) {
+            fields.push((name, decoded))
+        } else {
+            r.refuse_with("Invalid escaped JPIP parameter: ", target[name.start..name.end], "")
+            fields.push((name, raw.to_vec()))
+        }
+    }
+    let known_target = true
+    for i in 0..fields.len() {
+        if target[fields[i].0.start..fields[i].0.end].eq("tid") {
+            known_target = fields[i].1.view_of().eq("0")
+        }
+    }
+    for i in 0..fields.len() {
+        let name = target[fields[i].0.start..fields[i].0.end]
+        let value = fields[i].1.view_of()
+        // A cache model is only for a target known to be the same.
+        if name.eq("model") && !known_target { continue }
+        if !r.apply_route(name, value) { r.apply_view(name, value) }
+    }
+    let selector = if r.route.cclose { "cclose" } else { "cid" }
+    for i in 0..fields.len() {
+        if target[fields[i].0.start..fields[i].0.end].eq(selector) {
+            r.route.channel = fields[i].1.clone()
+        }
+    }
+    if r.route.cnew && r.route.cclose { r.refuse("JPIP cnew and cclose can not be combined") }
+    if (r.view.roff.is_some() || r.view.rsiz.is_some()) && r.view.fsiz.is_none() {
+        r.refuse("JPIP fsiz is required with roff or rsiz")
+    }
+    r
+}
+
+/// Records the first fault.
+priv fn Request.refuse(mut r: Request, text: str) { r.refuse_with(text, "", "") }
+
+priv fn Request.refuse_with(mut r: Request, before: str, quoted: [u8], after: str) {
+    if r.fault.is_some() { return }
+    let text = std.bytes.Bytes.new()
+    text.push_str(before)
+    text.push_bytes(quoted)
+    text.push_str(after)
+    r.fault = .Some(text)
+}
+
+/// Applies a field the server interprets, or returns `false`.
+priv fn Request.apply_route(mut r: Request, name: [u8], value: [u8]) -> bool {
+    if name.eq("target") { r.route.target = .Some(value.to_vec()) }
+    else if name.eq("cid") { r.route.cid = true }
+    else if name.eq("cnew") {
+        if lists_http(value) is .Some(http) {
+            r.route.cnew = true
+            r.route.http = http
+        } else {
+            r.refuse("Invalid JPIP cnew parameter")
+        }
+    }
+    else if name.eq("cclose") {
+        if value.eq("*") { r.refuse("Closing every JPIP channel is not supported") }
+        else { r.route.cclose = true }
+    }
+    else if name.eq("metareq") { r.route.metareq = true }
+    else if name.eq("tid") { r.route.tid = true }
+    else if name.eq("handled") { r.route.handled = true }
+    else { return false }
+    true
+}
+
+/// Applies a field of the view. Unknown fields have no effect.
+priv fn Request.apply_view(mut r: Request, name: [u8], value: [u8]) {
+    if name.eq("fsiz") {
+        if parse_frame(value) is .Some((frame, rounding)) {
+            r.view.fsiz = .Some(frame)
+            r.view.rounding = rounding
+        } else { r.refuse("Invalid JPIP fsiz parameter") }
+    } else if name.eq("roff") {
+        if parse_pair(value) is .Some(p) { r.view.roff = .Some(p) }
+        else { r.refuse("Invalid JPIP roff parameter") }
+    } else if name.eq("rsiz") {
+        if parse_pair(value) is .Some(p) { r.view.rsiz = .Some(p) }
+        else { r.refuse("Invalid JPIP rsiz parameter") }
+    } else if name.eq("len") {
+        if parse_number(value, INT_LIMIT) is .Some(n) { r.view.limit = .Some(n) }
+        else { r.refuse("Invalid JPIP len parameter") }
+    } else if name.eq("layers") {
+        if parse_number(value, std.u64.MAX) is .Some(n) { r.view.layers = n }
+        else { r.refuse("Invalid JPIP layers parameter") }
+    } else if name.eq("stream") {
+        if parse_streams(value) is .Some(found) {
+            if r.view.first_stream.is_none() { r.view.first_stream = .Some(found[0].first) }
+            r.view.selections.append_copy(found)
+        } else { r.refuse("Invalid JPIP stream parameter") }
+    } else if name.eq("context") {
+        if parse_context(value) is .Some(s) { r.view.selections.push(s) }
+        else { r.refuse("Invalid JPIP context parameter") }
+    } else if name.eq("model") {
+        r.apply_model(value)
+    }
+}
+
+/// The start of the query, or 0 without one.
+priv fn query_start(target: [u8]) -> u64 {
+    let mark = target.find_byte(0, target.len(), '?')
+    if mark == target.len() { 0 } else { mark + 1 }
+}
+
+/// The name and value of the field at `at`, 0 for an absent query.
+priv fn next_field(target: [u8], mut at: u64) -> Option<(Extent, Extent)> {
+    if at == 0 || at >= target.len() { return .None }
+    let start = at
+    let end = target.find_byte(start, target.len(), '&')
+    let equals = target.find_byte(start, end, '=')
+    at = end + 1
+    .Some((Extent { start, end: equals }, Extent { start: std.num.min(equals + 1, end), end }))
+}
+
+/// Whether a field from `at` on replaces the earlier one of `name`. Only the last
+/// value of a routing field counts, even if another is invalid.
+priv fn is_replaced(target: [u8], name: Extent, at: u64) -> bool {
+    let text = target[name.start..name.end]
+    let single = false
+    for field in ["cnew", "cid", "cclose", "target", "tid", "handled", "metareq"] { if text.eq(field) { single = true } }
+    if !single { return false }
+    let next = at
+    while next_field(target, mut next) is .Some((other, _)) {
+        if target[other.start..other.end].eq(text) { return true }
+    }
+    false
+}
+
+/// The path of a URI in absolute or origin form.
+priv fn object_of(uri: [u8]) -> [u8] {
+    if uri.is_empty() || uri[0] == '/' { return uri }
+    let colon = uri.find_byte(0, uri.len(), ':')
+    if colon == uri.len() || !is_scheme(uri[..colon]) { return uri }
+    let rest = uri[colon + 1..]
+    if !rest.starts_with("//") { return rest }
+    let slash = rest.find_byte(2, rest.len(), '/')
+    if slash == rest.len() { "/" } else { rest[slash..] }
+}
+
+
+/// RFC 3986 3.1.
+priv fn is_scheme(text: [u8]) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text[0]) { return false }
+    for c in text {
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// Whether a transport list has `http`, or `.None` if it is malformed.
+priv fn lists_http(text: [u8]) -> Option<bool> {
+    let http = false
+    let start: u64 = 0
+    loop {
+        let end = text.find_byte(start, text.len(), ',')
+        if end == start { return .None }
+        for c in text[start..end] {
+            if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return .None }
+        }
+        if std.bytes.eq_ignore_ascii_case(text, start, end, "http") { http = true }
+        if end == text.len() { return .Some(http) }
+        start = end + 1
+    }
+}
+
+priv fn is_digit_at(text: [u8], at: u64) -> bool {
+    at < text.len() && std.text.is_ascii_digit(text[at])
+}
+
+/// Moves `at` past `c` if it is there.
+priv fn take(text: [u8], mut at: u64, c: u8) -> bool {
+    if at >= text.len() || text[at] != c { return false }
+    at += 1
+    true
+}
+
+/// The decimal number at `at`, up to `limit`.
+priv fn take_number(text: [u8], mut at: u64, limit: u64) -> Option<u64> {
+    if !is_digit_at(text, at) { return .None }
+    let value: u64 = 0
+    while is_digit_at(text, at) {
+        let digit = (text[at] - '0').to_u64()
+        if digit > limit || value > (limit - digit) / 10 { return .None }
+        value = value * 10 + digit
+        at += 1
+    }
+    .Some(value)
+}
+
+priv fn take_integer(text: [u8], mut at: u64) -> Option<i64> {
+    if take(text, mut at, '-') { return .Some(-take_number(text, mut at, INT_LIMIT + 1)?.to_i64()) }
+    .Some(take_number(text, mut at, INT_LIMIT)?.to_i64())
+}
+
+priv fn take_pair(text: [u8], mut at: u64) -> Option<Pair> {
+    let x = take_integer(text, mut at)?
+    if !take(text, mut at, ',') { return .None }
+    let y = take_integer(text, mut at)?
+    .Some(Pair { x, y })
+}
+
+/// `first`, `first-last`, or `first-` for an open end.
+priv fn take_range(text: [u8], mut at: u64, limit: u64) -> Option<Selection> {
+    let first = take_number(text, mut at, limit)?
+    let last = first
+    if take(text, mut at, '-') {
+        last = if is_digit_at(text, at) { take_number(text, mut at, limit)? } else { std.u64.MAX }
+    }
+    if last < first { return .None }
+    .Some(Selection { first, last, step: 1 })
+}
+
+priv fn parse_number(text: [u8], limit: u64) -> Option<u64> {
+    let at: u64 = 0
+    let value = take_number(text, mut at, limit)?
+    if at == text.len() { .Some(value) } else { .None }
+}
+
+priv fn parse_pair(text: [u8]) -> Option<Pair> {
+    let at: u64 = 0
+    let pair = take_pair(text, mut at)?
+    if at == text.len() { .Some(pair) } else { .None }
+}
+
+/// T.808 C.4.2: `fx,fy` and an optional rounding.
+priv fn parse_frame(text: [u8]) -> Option<(Pair, Rounding)> {
+    let at: u64 = 0
+    let frame = take_pair(text, mut at)?
+    if at == text.len() { return .Some((frame, .Down)) }
+    if !take(text, mut at, ',') { return .None }
+    let word = text[at..]
+    if word.eq("round-down") { return .Some((frame, .Down)) }
+    if word.eq("round-up") { return .Some((frame, .Up)) }
+    if word.eq("closest") { return .Some((frame, .Closest)) }
+    .None
+}
+
+/// T.808 C.4.6: ranges of codestreams with an optional sampling factor.
+priv fn parse_streams(text: [u8]) -> Option<Vec<Selection>> {
+    let found: Vec<Selection> = []
+    let at: u64 = 0
+    loop {
+        let range = take_range(text, mut at, std.u64.MAX)?
+        if take(text, mut at, ':') {
+            range.step = take_number(text, mut at, std.u64.MAX)?
+            if range.step == 0 { return .None }
+        }
+        found.push(range)
+        if at == text.len() { return .Some(found) }
+        if !take(text, mut at, ',') { return .None }
+    }
+}
+
+/// T.808 C.4.7: `jpxl<first-last>`.
+priv fn parse_context(text: [u8]) -> Option<Selection> {
+    if !text.starts_with("jpxl<") { return .None }
+    let at = "jpxl<".len()
+    let range = take_range(text, mut at, std.u64.MAX)?
+    if take(text, mut at, '>') && at == text.len() { .Some(range) } else { .None }
+}
+
+/// T.808 C.8.1.1, restricted to additive descriptors of whole bins or byte
+/// prefixes. One comma separates items (5.1). The comma after a codestream
+/// qualifier may be missing, as many clients omit it.
+priv fn Request.apply_model(mut r: Request, text: [u8]) {
+    let invalid = "Invalid or unsupported JPIP model parameter"
+    let model: Vec<ModelUpdate> = []
+    let streams: Option<Selection> = .None
+    let at: u64 = 0
+    loop {
+        if take(text, mut at, '[') {
+            streams = take_range(text, mut at, STREAM_LIMIT)
+            if streams.is_none() || !take(text, mut at, ']') { return r.refuse(invalid) }
+            let _ = take(text, mut at, ',')
+        }
+        if at == text.len() { return r.refuse(invalid) }
+        if text[at] == '-' {
+            return r.refuse("Subtractive bin-descriptors are not supported for model updating")
+        }
+        let kind = at
+        at += 1
+        let main = text[kind] == 'H' && take(text, mut at, 'm')
+        let id: u64 = 0
+        if !main {
+            let .Some(n) = take_number(text, mut at, INT_LIMIT) else { return r.refuse(invalid) }
+            id = n
+        }
+        let prefix = COMPLETE
+        if take(text, mut at, ':') {
+            if at < text.len() && text[at] == 'L' {
+                return r.refuse("Number of layers can not be used for model updating")
+            }
+            let .Some(n) = take_number(text, mut at, INT_LIMIT) else { return r.refuse(invalid) }
+            prefix = n
+        }
+        let class: BinClass = match text[kind] {
+            'M' => .Metadata,
+            'H' => if main { .MainHeader } else { .TileHeader },
+            'P' => .Precinct,
+            _ => return r.refuse_with(
+                "The bin-descriptor '",
+                text[kind..kind + 1],
+                "' is not supported for model updating",
+            ),
+        }
+        model.push(ModelUpdate { class, streams, id, prefix })
+        if at == text.len() { break }
+        if !take(text, mut at, ',') { return r.refuse(invalid) }
+    }
+    r.view.model = model
+}

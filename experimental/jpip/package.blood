@@ -1,0 +1,8 @@
+Package {
+    name: "jpip"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "j2k_wire", source: .Path { path: "../j2k_wire" } }
+    ]
+}

@@ -1,0 +1,258 @@
+/// The served profile of a JPEG 2000 codestream (T.800 Annex A): its headers,
+/// tile-parts and PLT marker segments. Packet lengths are read on demand.
+namespace jpip
+
+priv const MARKER_SOC: u64 = 0xFF4F
+priv const MARKER_SIZ: u64 = 0xFF51
+priv const MARKER_COD: u64 = 0xFF52
+priv const MARKER_QCD: u64 = 0xFF5C
+priv const MARKER_SOT: u64 = 0xFF90
+priv const MARKER_SOP: u64 = 0xFF91
+priv const MARKER_EPH: u64 = 0xFF92
+priv const MARKER_SOD: u64 = 0xFF93
+priv const MARKER_EOC: u64 = 0xFFD9
+
+priv const MARKER_BYTES: u64 = 2
+priv const DEFAULT_PRECINCT: (u64, u64) = (15, 15)
+priv const TILE_PART_LIMIT: u64 = 64
+
+pub struct Codestream {
+    /// From SOC up to the first SOT: the main header data-bin.
+    pub header: Extent
+    /// The PLT marker segments, one tile-part after the other.
+    pub lengths: Vec<PacketLengths>
+    priv packets: PacketIndex
+}
+
+/// The bytes of a packet, indexing the packets before it if they are not yet.
+pub fn Codestream.packet(mut c: Codestream, data: [u8], coding: Coding, p: Packet) -> Extent fails { Rejected } {
+    c.packets.find(data, c.lengths, coding.packets(), coding.index_of(p))?
+}
+
+@derive(Copy)
+priv struct Segment {
+    code: u64
+    start: u64
+    /// The segment after its length, empty for a marker alone.
+    body: u64
+    end: u64
+}
+
+/// T.800 Table A.1: the markers no segment length follows.
+priv fn stands_alone(code: u64) -> bool {
+    (code >= 0xFF30 && code <= 0xFF3F)
+        || code == MARKER_SOC || code == MARKER_SOT || code == MARKER_SOD || code == MARKER_EOC
+        || code == MARKER_SOP || code == MARKER_EPH
+}
+
+priv fn segment_at(data: [u8], start: u64, limit: u64) -> Segment fails { Rejected } {
+    try {
+        let r = reader(data, start, limit)?
+        let code = j2k_wire.MarkerCode_decode(mut r)?
+        let after = r.byte_pos()
+        if stands_alone(code) { return Segment { code, start, body: after, end: after } }
+        let length = j2k_wire.SegmentLength_decode(mut r)?
+        if length > limit - after { fail j2k_wire.CodecError.InvalidLength }
+        Segment { code, start, body: r.byte_pos(), end: after + length }
+    } catch {
+        _ => fail Rejected { reason: "invalid marker segment", at: start }
+    }
+}
+
+priv struct MainHeader {
+    size: Size
+    components: Vec<j2k_wire.Component>
+    coding: Option<Coding>
+    has_qcd: bool
+}
+
+priv fn read_siz(data: [u8], s: Segment) -> MainHeader fails { Rejected, j2k_wire.CodecError } {
+    let r = reader(data, s.body, s.end)?
+    let siz = j2k_wire.SizFixed_decode(mut r)?
+    let components: Vec<j2k_wire.Component> = []
+    while r.byte_pos() < s.end { components.push(j2k_wire.Component_decode(mut r)?) }
+    if components.len() != siz.csiz { fail Rejected { reason: "siz.csiz-count", at: s.start } }
+    if !j2k_wire.SizFixed_Profile_is_valid(siz) {
+        fail Rejected { reason: "siz.zero-origin", at: s.start }
+    }
+    if siz.xtsiz < siz.xsiz || siz.ytsiz < siz.ysiz {
+        fail Rejected { reason: "siz.single-tile", at: s.start }
+    }
+    for c in components {
+        if c.xrsiz != 1 || c.yrsiz != 1 {
+            fail Rejected { reason: "siz.component-sampling", at: s.start }
+        }
+    }
+    MainHeader {
+        size: Size { width: siz.xsiz, height: siz.ysiz },
+        components,
+        coding: .None,
+        has_qcd: false,
+    }
+}
+
+priv fn progression_from(order: u64) -> Progression {
+    match order {
+        0 => .Lrcp,
+        1 => .Rlcp,
+        2 => .Rpcl,
+        3 => .Pcrl,
+        _ => .Cprl,
+    }
+}
+
+priv fn read_cod(data: [u8], s: Segment, main: MainHeader) -> Coding fails { Rejected, j2k_wire.CodecError } {
+    // The decoder starts at Lcod, which it checks against the parameters.
+    let r = reader(data, s.start + MARKER_BYTES, s.end)?
+    let cod = j2k_wire.CodSegment_decode(mut r)?.body
+    let style = cod.spcod
+    let count = style.levels + 1
+    if style.precincts.len() != (if cod.scod.customPrecincts { count } else { 0 }) {
+        fail Rejected { reason: "cod.precincts-count", at: s.start }
+    }
+    let exponents: Vec<(u64, u64)> = Vec.filled(count, DEFAULT_PRECINCT)
+    for r in 0..style.precincts.len() {
+        let p = style.precincts[r]
+        if r > 0 && (p.ppx == 0 || p.ppy == 0) {
+            fail Rejected { reason: "cod.precincts-higher-zero", at: s.start }
+        }
+        exponents[r] = (p.ppx, p.ppy)
+    }
+    if style.cbWidthExp + style.cbHeightExp > 8 {
+        fail Rejected { reason: "cod.codeblock-area", at: s.start }
+    }
+    if cod.scod.sopMarkers { fail Rejected { reason: "cod.sop-markers", at: s.start } }
+    if cod.sgcod.mct != 0 {
+        if main.components.len() < 3 { fail Rejected { reason: "siz.mct-components", at: s.start } }
+        let depth = main.components[0].depthMinus1
+        if main.components[1].depthMinus1 != depth || main.components[2].depthMinus1 != depth {
+            fail Rejected { reason: "siz.mct-geometry", at: s.start }
+        }
+    }
+    let coding = Coding.new(
+        main.size,
+        main.components.len(),
+        cod.sgcod.layers,
+        progression_from(cod.sgcod.progression),
+        exponents,
+    )
+    let .Some(coding) = coding else {
+        fail Rejected { reason: "codestream.packet-count", at: s.start }
+    }
+    coding
+}
+
+/// Reads SIZ, COD and QCD, and returns the header with the offset of the first SOT.
+priv fn read_main_header(data: [u8], span: Extent) -> (MainHeader, u64) fails { Rejected } {
+    let soc = segment_at(data, span.start, span.end)?
+    if soc.code != MARKER_SOC { fail Rejected { reason: "expected SOC", at: span.start } }
+    let s = segment_at(data, soc.end, span.end)?
+    if s.code != MARKER_SIZ { fail Rejected { reason: "expected SIZ after SOC", at: s.start } }
+    let main = read_siz(data, s) catch {
+        Rejected { reason, at } => fail Rejected { reason, at },
+        _ => fail Rejected { reason: "invalid SIZ", at: s.start },
+    }
+    loop {
+        s = segment_at(data, s.end, span.end)?
+        if s.code == MARKER_SOT { break }
+        if s.code == MARKER_EOC { fail Rejected { reason: "codestream.no-tile-part", at: s.start } }
+        if !j2k_wire.MainMarkerCode_Profile_is_valid(s.code) {
+            fail Rejected { reason: "main.marker-code", at: s.start }
+        }
+        if s.code == MARKER_COD {
+            if main.coding.is_some() {
+                fail Rejected { reason: "codestream.one-cod-before-sot", at: s.start }
+            }
+            main.coding = .Some(read_cod(data, s, main) catch {
+                Rejected { reason, at } => fail Rejected { reason, at },
+                _ => fail Rejected { reason: "invalid COD", at: s.start },
+            })
+        } else if s.code == MARKER_QCD {
+            if main.has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at: s.start } }
+            main.has_qcd = true
+        }
+    }
+    if !main.has_qcd { fail Rejected { reason: "codestream.one-qcd-before-sot", at: s.start } }
+    (main, s.start)
+}
+
+/// Appends the PLT marker segments of a tile-part in `span`, from its first
+/// marker segment after SOT to the end of its data.
+priv fn read_tile_part(data: [u8], span: Extent, mut lengths: Vec<PacketLengths>) fails { Rejected } {
+    let first = lengths.len()
+    let at = span.start
+    loop {
+        let s = segment_at(data, at, span.end)?
+        if s.code == MARKER_SOD {
+            if lengths.len() == first { fail Rejected { reason: "codestream.no-plt", at } }
+            for i in first..lengths.len() { lengths[i].data = Extent { start: s.end, end: span.end } }
+            return
+        }
+        if !j2k_wire.TileMarkerCode_Profile_is_valid(s.code) {
+            fail Rejected { reason: "tile.marker-code", at }
+        }
+        let (index, start) = try {
+            let r = reader(data, s.body, s.end)?
+            let index = j2k_wire.Zplt_decode(mut r)?
+            (index, r.byte_pos())
+        } catch {
+            _ => fail Rejected { reason: "invalid PLT", at }
+        }
+        if start == s.end { fail Rejected { reason: "invalid PLT", at } }
+        if index != lengths.len() - first { fail Rejected { reason: "plt.zplt-sequence", at } }
+        // The data starts after the header.
+        lengths.push(PacketLengths { entries: Extent { start, end: s.end }, data: span })
+        at = s.end
+    }
+}
+
+/// The codestream in `span`, and its geometry.
+pub fn Codestream.read(data: [u8], span: Extent) -> (Codestream, Coding) fails { Rejected } {
+    let (main, first) = read_main_header(data, span)?
+    let .Some(coding) = main.coding else {
+        fail Rejected { reason: "codestream.one-cod-before-sot", at: first }
+    }
+    let lengths: Vec<PacketLengths> = []
+    let parts: u64 = 0
+    let declared: u64 = 0
+    let at = first
+    loop {
+        if parts == TILE_PART_LIMIT { fail Rejected { reason: "sot.tile-part-count", at } }
+        let (sot, body) = try {
+            let r = reader(data, at + MARKER_BYTES, span.end)?
+            let sot = j2k_wire.SotSegment_decode(mut r)?
+            (sot, r.byte_pos())
+        } catch {
+            _ => fail Rejected { reason: "invalid SOT", at }
+        }
+        if sot.isot != 0 { fail Rejected { reason: "sot.isot-range", at } }
+        if sot.tpsot != parts { fail Rejected { reason: "sot.tpsot-sequence", at } }
+        if sot.tnsot != 0 {
+            if sot.tpsot >= sot.tnsot || (declared != 0 && declared != sot.tnsot) {
+                fail Rejected { reason: "sot.tnsot-inconsistent", at }
+            }
+            declared = sot.tnsot
+        }
+        // Psot = 0 runs up to the EOC, which ends the codestream (A.4.2).
+        let last = span.end - MARKER_BYTES
+        let end = if sot.psot == 0 { last } else { at + sot.psot }
+        if end > last || body > end {
+            fail Rejected { reason: "tile-part overruns the codestream", at }
+        }
+        read_tile_part(data, Extent { start: body, end }, mut lengths)?
+        parts += 1
+        let s = segment_at(data, end, span.end)?
+        at = end
+        if s.code == MARKER_SOT { continue }
+        if s.code != MARKER_EOC || s.end != span.end {
+            fail Rejected { reason: "codestream.extent", at }
+        }
+        break
+    }
+    if declared != 0 && declared != parts {
+        fail Rejected { reason: "sot.tnsot-count", at }
+    }
+    let packets = PacketIndex.new(lengths)
+    // The copy has no spare capacity.
+    (Codestream { header: Extent { start: span.start, end: first }, lengths: lengths.clone(), packets }, coding)
+}

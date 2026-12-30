@@ -1,0 +1,130 @@
+/// An opened image: the geometry, metadata layout and packet index of its
+/// codestreams. It keeps no file open.
+namespace jpip
+
+/// Why an image cannot be opened.
+pub enum OpenFault {
+    NotFound
+    Unsupported
+    Unreadable
+    /// The file at `path` is outside the served profile.
+    Invalid { path: std.path.OsPath, reason: str, at: u64 }
+}
+
+pub struct ImageStream {
+    /// The file with the codestream: an index into `Image.files`.
+    pub file: u64
+    /// Its geometry: an index into `Image.codings`.
+    pub coding: u64
+    pub codestream: Codestream
+}
+
+pub struct Image {
+    /// The target, then the files it links to.
+    pub files: Vec<std.path.OsPath>
+    pub streams: Vec<ImageStream>
+    /// The geometries, once for codestreams in a row that have the same.
+    pub codings: Vec<Coding>
+    pub metadata: Metadata
+}
+
+/// The limit of metadata-bin 0.
+priv const METADATA_LIMIT: u64 = 2_147_483_647
+
+priv fn kind_of(path: [u8]) -> Option<Kind> {
+    if path.ends_with(".jp2") { return .Some(.Jp2) }
+    if path.ends_with(".jpx") { return .Some(.Jpx) }
+    .None
+}
+
+/// Opens the image `path`, reading its files through `sources`.
+pub fn Image.open(
+    move path: std.path.OsPath,
+    mut sources: Sources,
+) -> Image needs { std.sys.Fs } fails { OpenFault } {
+    let .Some(kind) = kind_of(path.view_of()) else { fail .Unsupported }
+    sources.load(0, path) catch {
+        LoadFault.NotFound => fail .NotFound,
+        LoadFault.Unfit => fail .Invalid { path: move path, reason: "file.unsupported", at: 0 },
+        LoadFault.Unreadable => fail .Unreadable,
+    }
+    let image = Image {
+        files: [move path],
+        streams: [],
+        codings: [],
+        metadata: Metadata { parts: [], tail: Extent { start: 0, end: 0 }, bins: [] },
+    }
+    // The file at fault is the last one opened.
+    let current: u64 = 0
+    image.read(kind, mut sources, mut current) catch {
+        Rejected { reason, at } => fail .Invalid { path: image.files[current].clone(), reason, at },
+    }
+    image
+}
+
+priv fn Image.read(
+    mut m: Image,
+    kind: Kind,
+    mut sources: Sources,
+    mut current: u64,
+) needs { std.sys.Fs } fails { Rejected } {
+    let Container { streams, references, metadata } = Container.read(sources.bytes(0), kind)?
+    if metadata.len() > METADATA_LIMIT {
+        fail Rejected { reason: "metadata bin exceeds INT_MAX", at: sources.bytes(0).len() }
+    }
+    m.metadata = metadata
+    m.streams.reserve(streams.len())
+    // The file of each data reference, 0 until a codestream uses it.
+    let linked: Vec<u64> = Vec.filled(references.len(), 0)
+    for s in streams {
+        match s {
+            .Embedded(bytes) => m.add_stream(0, sources.bytes(0), bytes)?,
+            .Linked { offset, length, reference } => {
+                let r = reference - 1
+                if linked[r] == 0 {
+                    let text = references[r]
+                    let target = linked_path(m.files[0], sources.bytes(0)[text.start..text.end])
+                    linked[r] = m.files.len()
+                    m.files.push(move target)
+                }
+                current = linked[r]
+                sources.load(current, m.files[current]) catch {
+                    _ => fail Rejected { reason: "cannot open linked source", at: 0 }
+                }
+                let bytes = linked_codestream(sources.bytes(current), offset, length)?
+                m.add_stream(current, sources.bytes(current), bytes)?
+                sources.unload(current)
+            }
+        }
+    }
+}
+
+/// Adds the codestream in `bytes` of the file `file`, whose contents are `data`.
+priv fn Image.add_stream(mut m: Image, file: u64, data: [u8], bytes: Extent) fails { Rejected } {
+    let (codestream, coding) = Codestream.read(data, bytes)?
+    let count = m.codings.len()
+    if count == 0 || m.codings[count - 1] != coding { m.codings.push(coding) }
+    m.streams.push(ImageStream { file, coding: m.codings.len() - 1, codestream })
+}
+
+/// The file a data reference names, relative to the directory of `jpx`.
+priv fn linked_path(jpx: std.path.OsPath, reference: [u8]) -> std.path.OsPath {
+    let path = std.bytes.Bytes.new()
+    if reference.len() == 0 || reference[0] != '/' {
+        let own = jpx.view_of()
+        let directory = own.len()
+        while directory > 0 && own[directory - 1] != '/' { directory -= 1 }
+        path.push_bytes(own[..directory])
+    }
+    path.push_bytes(percent_decode(reference) ?? [])
+    std.path.OsPath.from_owned_bytes(move path)
+}
+
+/// The codestream of a linked JP2, which must be the fragment of the link.
+priv fn linked_codestream(data: [u8], offset: u64, length: u64) -> Extent fails { Rejected } {
+    let file = Container.read(data, .Jp2)?
+    if file.streams[0] is .Embedded(bytes) && bytes.start == offset && bytes.len() == length {
+        return bytes
+    }
+    fail Rejected { reason: "flst.source-extent", at: file.metadata.parts[0].header.start }
+}

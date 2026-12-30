@@ -1,0 +1,90 @@
+/// JPEG 2000 box framing (T.800 I.4) and byte spans within one file.
+namespace jpip
+
+/// Why a file cannot be served, and the offset of the fault.
+pub struct Rejected {
+    pub reason: str
+    pub at: u64
+}
+
+/// The bytes `start..end` of a file.
+@derive(Copy, Eq)
+pub struct Extent {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Extent.len(e: Extent) -> u64 { e.end - e.start }
+
+@derive(Copy)
+pub struct BoxSpan {
+    pub kind: u64
+    pub start: u64
+    pub payload: u64
+    pub end: u64
+    /// Whether the box is written with LBox = 0, up to the end of the file.
+    pub open_ended: bool
+}
+
+pub fn BoxSpan.header(b: BoxSpan) -> Extent { Extent { start: b.start, end: b.payload } }
+
+pub fn BoxSpan.contents(b: BoxSpan) -> Extent { Extent { start: b.payload, end: b.end } }
+
+priv const BOX_ASOC: u64 = 0x6173_6F63
+priv const BOX_DTBL: u64 = 0x6474_626C
+priv const BOX_FLST: u64 = 0x666C_7374
+priv const BOX_FTBL: u64 = 0x6674_626C
+priv const BOX_FTYP: u64 = 0x6674_7970
+priv const BOX_JP2C: u64 = 0x6A70_3263
+priv const BOX_JPCH: u64 = 0x6A70_6368
+priv const BOX_PHLD: u64 = 0x7068_6C64
+priv const BOX_SIGNATURE: u64 = 0x6A50_2020
+priv const BOX_URL: u64 = 0x7572_6C20
+
+/// A bit reader over `start..end` of `data`.
+priv fn reader(data: [u8], start: u64, end: u64) -> j2k_wire.BitReader from { data } fails { j2k_wire.CodecError } {
+    let r = j2k_wire.BitReader.from_slice(data)
+    r.set_window(start, end)?
+    r
+}
+
+/// The boxes that follow one another in a file or in a superbox.
+@derive(Copy)
+pub struct Siblings {
+    priv at: u64
+    priv end: u64
+    priv open_ended: bool
+}
+
+pub fn Siblings.top_level(size: u64) -> Siblings {
+    Siblings { at: 0, end: size, open_ended: true }
+}
+
+/// The children of `parent`, from `skip` bytes into its contents.
+pub fn Siblings.inside(parent: BoxSpan, skip: u64) -> Siblings {
+    Siblings { at: parent.payload + skip, end: parent.end, open_ended: parent.open_ended }
+}
+
+/// The next box, or `.None` where the container ends exactly.
+pub fn Siblings.next(mut s: Siblings, data: [u8]) -> Option<BoxSpan> fails { Rejected } {
+    if s.at == s.end { return .None }
+    let start = s.at
+    let room = s.end - start
+    let (header, payload) = try {
+        let r = reader(data, start, s.end)?
+        let header = j2k_wire.BoxHeader_decode(mut r)?
+        (header, r.byte_pos())
+    } catch {
+        _ => fail Rejected { reason: "invalid or truncated box header", at: start }
+    }
+    // I.4: only the last box of the file may leave its length open, and a box
+    // inside a superbox only if the superbox does too.
+    let open_ended = header.lbox == 0
+    if open_ended && !s.open_ended {
+        fail Rejected { reason: "LBox = 0 before the end of the file", at: start }
+    }
+    let length = if open_ended { room } else { header.xlbox ?? header.lbox }
+    if length > room { fail Rejected { reason: "box overruns its container", at: start } }
+    s.at = start + length
+    .Some(BoxSpan { kind: header.tbox, start, payload, end: s.at, open_ended })
+}

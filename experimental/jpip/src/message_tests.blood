@@ -1,0 +1,21 @@
+namespace jpip
+
+test "the room of a chunk counts the header of a joined message" {
+    let w = MessageWriter.new()
+    let out = std.bytes.Bytes.new()
+    let bin = Bin { class: .Precinct }
+    w.begin_chunk(1000)
+    assert w.reserve(mut out, bin, 0, 100, false)
+    out.push_str("a".repeat(100))
+    // The length takes another byte from 128.
+    assert w.reserve(mut out, bin, 100, 100, false)
+    out.push_str("b".repeat(100))
+    let free = w.free()
+    assert w.reserve(mut out, bin, 200, 1, true)
+    out.push_str("c")
+    assert w.free() == free - 1
+    w.finish(mut out)
+    assert w.free() == free - 1 && out.len() == 1000 - w.free() && out.len() == w.written()
+    // A header of the class, the codestream, the offset 0 and the length 201.
+    assert out.view_range(0, 7).eq(b"\x70\x00\x00\x00\x81\x49a") && out.byte(out.len() - 1) == 'c'
+}

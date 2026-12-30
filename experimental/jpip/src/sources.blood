@@ -1,0 +1,95 @@
+/// The mapped files of one image open or of one response. A mapping lasts no
+/// longer than that: `release` unmaps them all.
+namespace jpip
+
+/// The profile's file size limit.
+priv const FILE_LIMIT: u64 = 2_147_483_647
+
+@derive(Copy, Eq)
+pub enum LoadFault {
+    NotFound
+    /// Not a regular file, empty, or over the size limit.
+    Unfit
+    Unreadable
+}
+
+pub linear struct Sources {
+    /// By source; empty where the file is not mapped.
+    priv maps: Vec<std.ReadMap>
+    /// The mapped sources, each once.
+    priv loaded: Vec<u64>
+}
+
+pub fn Sources.new() -> Sources { Sources { maps: Vec.new_linear(), loaded: [] } }
+
+/// Maps the file `path` as source `index` unless it is mapped already.
+pub fn Sources.load(
+    mut s: Sources,
+    index: u64,
+    path: std.path.OsPath,
+) needs { std.sys.Fs } fails { LoadFault } {
+    while s.maps.len_linear() <= index { s.maps.push_linear(std.ReadMap.empty()) }
+    if s.maps[index].len() != 0 { return }
+    let map = map_file(path)?
+    let vacant = std.mem.replace(mut s.maps[index], move map)
+    close_map(move vacant)
+    s.loaded.push(index)
+}
+
+priv fn map_file(path: std.path.OsPath) -> std.ReadMap needs { std.sys.Fs } fails { LoadFault } {
+    // Opening a FIFO without a writer must not block.
+    let fd = std.sys.Fs.open_mode_os(path, .ReadNonBlock, 0) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => fail .NotFound,
+        _ => fail .Unreadable,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = std.sys.Fs.mmap_ro_fd(fd) catch {
+        _ => {
+            let status = std.sys.Fs.stat_fd(fd) catch { _ => fail .Unreadable }
+            fail map_fault(status.kind, status.len)
+        }
+    }
+    if map.len() == 0 || map.len() > FILE_LIMIT {
+        close_map(move map)
+        fail .Unfit
+    }
+    map
+}
+
+priv fn map_fault(kind: std.sys.FileKind, len: u64) -> LoadFault {
+    if kind is .File && len != 0 && len <= FILE_LIMIT { return .Unreadable }
+    .Unfit
+}
+
+priv fn close_map(move map: std.ReadMap) {
+    // Unmapping an intact mapping does not fail.
+    map.close() ?? ()
+}
+
+/// The bytes of source `index`, which must be loaded.
+pub fn Sources.bytes(s: Sources, index: u64) -> [u8] from { s } {
+    s.maps[index].view_of()
+}
+
+/// Unmaps source `index`.
+pub fn Sources.unload(mut s: Sources, index: u64) {
+    s.loaded.retain { i => i != index }
+    s.unmap(index)
+}
+
+priv fn Sources.unmap(mut s: Sources, index: u64) {
+    if index < s.maps.len_linear() {
+        close_map(std.mem.replace(mut s.maps[index], std.ReadMap.empty()))
+    }
+}
+
+/// Unmaps every source.
+pub fn Sources.release(mut s: Sources) {
+    for index in s.loaded { s.unmap(index) }
+    s.loaded.clear()
+}
+
+pub fn Sources.close(move s: Sources) {
+    let Sources { maps, .. } = move s
+    maps.drain_with { move map => close_map(move map) }
+}
