@@ -83,12 +83,23 @@ expect 0 "1 tile-parts, 1 zero PLT entries" "$exe" -p "$plt"
 
 # -P on a linked JPX file: its linked codestreams counted; outside -R, or
 # failing in the linked file, named with that file.
-expect 0 "15 boxes, 0 codestreams, 0 tile-parts, 2 linked codestreams" \
+expect 0 "13 boxes, 0 codestreams, 0 tile-parts, 2 linked codestreams" \
     "$exe" -P "$vectors/jpx-linked.jpx"
 expect 1 "linked file outside the root directory at 250 (linked file" \
     "$exe" -P -R "$work" "$vectors/jpx-linked.jpx"
 expect 1 "flst.source-extent at 85 of" \
     "$exe" -P "$vectors/jpx-linked-rule-flst.source-extent-12.jpx"
+
+# -P on every file of the corpus: the manifest's profile label. The server
+# skips the superboxes whose contents break only the standard layer.
+"$exe" -P "$vectors"/*.jp2 "$vectors"/*.jpx |
+    sed -n 's|^\([a-z]*\)  *.*/\([^/:]*\): .*|\2 \1|p' | sort >"$work/walked"
+awk -F '\t' '$1 ~ /\.jp[2x]$/ { print $1, $4 }' "$vectors/manifest.tsv" | sort >"$work/labels"
+[ "$(join "$work/walked" "$work/labels" | wc -l)" -eq "$(wc -l <"$work/labels")" ] ||
+    fail "-P on the corpus: not every file of the manifest"
+join "$work/walked" "$work/labels" | awk '$2 != $3' >"$work/differing"
+[ -s "$work/differing" ] && fail "-P against the manifest: $(cat "$work/differing")"
+expect 0 "jp2-len-28-21.jp2: 4 boxes" "$exe" -P "$vectors/jp2-len-28-21.jp2"
 
 # -w: rewritten identically, or not compared, with the reason.
 expect 0 "1 tile-parts; rewritten identically" "$exe" -w "$vectors/jp2.jp2"

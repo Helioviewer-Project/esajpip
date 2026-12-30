@@ -143,6 +143,7 @@ expectations, not that it conforms completely to JP2 or JPX.
   file-type box with the `jp2 ` brand and compatibility entry.
 - Exactly one embedded codestream is supported.
 - The codestream must contain one tile and use zero image and tile origins.
+  `Xsiz` and `Ysiz` are at most 2^31 - 1, where T.800 allows 2^32 - 1.
 - All five Part 1 progression orders are indexed. Components must use unit
   sampling because the packet index has one shared precinct geometry.
 - Explicit precinct dimensions and the Part 1 default of 32,768 by 32,768
@@ -177,8 +178,11 @@ expectations, not that it conforms completely to JP2 or JPX.
   tile-part count. After tile-part data, only the next `SOT` or the final `EOC`
   marker may follow. A tile-part with `Psot = 0` runs up to the `EOC` that
   ends the codestream, so it is the last tile-part; its packet data is not
-  scanned for markers. Each tile-part's `PLT` lengths must exactly cover its packet
-  data, and no packet data may follow the packet set derived from `COD`. Marker
+  scanned for markers. Every tile-part header must hold a `PLT` marker, even
+  when the tile-part has no packet data, and number its `PLT` markers 0, 1, 2,
+  ... (`Zplt`) in the order they appear, where T.800 allows any order. Each
+  tile-part's `PLT` lengths must exactly cover its packet data, and no packet
+  data may follow the packet set derived from `COD`. Marker
   structure is checked while opening the source; coverage and packet bounds are
   checked lazily as packets are indexed. As a compatibility exception for
   deployed JPEG 2000 files, zero `Iplt` entries after the logical packet list
@@ -212,8 +216,8 @@ subject to the transcoder's code-block partition restrictions.
   The fragment must describe the complete codestream indexed in the referenced
   file.
 - Codestream header, contiguous codestream, and fragment table boxes must be at
-  the JPX file's top level. Multiple Codestream (`j2cx`) boxes and other nested
-  codestream container forms are not supported.
+  the JPX file's top level. The codestreams of Multiple Codestream (`j2cx`) boxes
+  and other nested container forms are not served.
 - Data references use version-zero `file://` URL boxes. Remote HTTP URLs,
   multiple-fragment codestreams, and serving a mixture of embedded and linked
   codestreams are not supported. Relative paths are resolved from the directory
@@ -223,6 +227,12 @@ subject to the transcoder's code-block partition restrictions.
 - Top-level association boxes are exposed as separate metadata bins. Other box
   contents are preserved in metadata, but esajpip does not interpret the full
   JPX composition model.
+- The boxes inside a superbox other than a top-level `jpch`, `ftbl` or `dtbl`
+  (`jp2h`, `jplh`, `asoc`, `comp`, `uinf`, `j2cx`, `jclx`, ...) are skipped, not
+  parsed: neither their lengths nor their types are checked. A `jp2c`, `jpch`,
+  `ftbl` or `j2cx` in one is metadata. It is not served, not counted as a
+  codestream or header, and does not make the file unsupported. The same
+  holds for every superbox of a JP2 file.
 
 This linked profile matches the movies produced for JHelioviewer by
 `hv_merge` ([`merge/`](merge/README.md)) and hvJP2K's `hv_jpx_merge`, and

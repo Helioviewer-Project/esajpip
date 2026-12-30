@@ -9,7 +9,8 @@
  *       (HV_READ_PADDED), as deployed files carry them; not with -P,
  *       whose profile accepts them after the last packet only
  *   -P  check the served profile (hv_check_served): the file rules, and
- *       HV_READ_JPIP for every codestream, embedded or in a linked file
+ *       HV_READ_JPIP for every codestream, embedded or in a linked file;
+ *       the superboxes the server skips are opaque
  *   -H  check the box structure and the header boxes at the standard layer
  *       (hv_check_headers: hv_check_jpx_headers for the ftyp brand 'jpx ',
  *       hv_check_jp2h for any other), as the tools do for the files they
@@ -17,7 +18,8 @@
  *       codestream validation)
  *   -R  (-R dir, with -P) linked files must lie inside the directory dir
  *   -w  rewrite the whole file with hv_writer from what the reader decoded
- *       (hv_rewrite), and compare it with the input
+ *       (hv_rewrite), and compare it with the input; this reads the boxes
+ *       of every superbox, with -P too
  *
  * For -P, a file whose name ends in .jpx, in any case, is a JPX file, as
  * the server decides; any other is a JP2 file, or, if it starts with SOC,
@@ -85,7 +87,21 @@ static int walk_codestream(const uint8_t *buf, size_t start, size_t end, walk_re
     return status < 0 ? -1 : 0;
 }
 
-/* header_kind: 0 for codestream inspection, 1 for JP2 headers, 2 for JPX. */
+/* header_kind: 0 for codestream inspection, 1 for JP2 headers, 2 for JPX, or
+ * SERVED_JP2 and SERVED_JPX for the served profile, whose reader descends
+ * into the top-level jpch and ftbl of a JPX file only (and reads its dtbl,
+ * no superbox) and skips any other box (hv_served_jp2, hv_served_jpx). */
+enum { SERVED_JP2 = 3, SERVED_JPX = 4 };
+
+static int walk_descends(uint32_t type, int depth, int header_kind) {
+    switch (header_kind) {
+        case 1: return type == HV_BOX_JP2H || type == HV_BOX_RES || type == HV_BOX_UINF;
+        case SERVED_JP2: return 0;
+        case SERVED_JPX: return depth == 0 && (type == HV_BOX_JPCH || type == HV_BOX_FTBL);
+        default: return hv_is_superbox(type);
+    }
+}
+
 static int walk_boxes(const uint8_t *buf, hv_boxes *it, int depth, int header_kind,
                       walk_result *r) {
     hv_box box;
@@ -100,12 +116,10 @@ static int walk_boxes(const uint8_t *buf, hv_boxes *it, int depth, int header_ki
                    box.to_end ? " to end" : "");
         }
         if (box.type == HV_BOX_JP2C) {
-            if (header_kind) r->codestreams++;
+            if (header_kind == 1 || header_kind == 2) r->codestreams++;
             else if (walk_codestream(buf, box.payload, box.end, r) != 0)
                 return -1;
-        } else if (hv_is_superbox(box.type) &&
-                   (header_kind != 1 || box.type == HV_BOX_JP2H ||
-                    box.type == HV_BOX_RES || box.type == HV_BOX_UINF)) {
+        } else if (walk_descends(box.type, depth, header_kind)) {
             hv_boxes children;
             if (depth + 1 > HV_BOX_DEPTH_MAX) {       /* depth 0 is the top level */
                 snprintf(r->message, sizeof r->message, "superboxes nested deeper than %d",
@@ -167,7 +181,7 @@ static int walk_file(const char *path) {
         status = walk_codestream(buf, 0, size, &r);
     } else {
         hv_boxes it;
-        int header_kind = 0;
+        int header_kind = !profile ? 0 : jpx ? SERVED_JPX : SERVED_JP2;
         if (headers && !profile && !rewrite) {
             hv_ftyp type;
             r.error = hv_container_open(buf, size, &it, &type, &r.at);
