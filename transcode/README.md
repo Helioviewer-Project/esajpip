@@ -92,7 +92,9 @@ else rejected.
 
 Both `hv_transcode_codestream` and `hv_transcode_file` take the same
 `hv_output_profile` as merge. `HV_OUTPUT_JPEG2000` supports the transcoder's
-general geometry, including nonzero origins and subsampled components.
+general geometry, including nonzero origins and components subsampled by powers
+of two: the output is RPCL, which T.800 B.12.1.3 allows for no other sampling,
+so any other input is rejected as `cod.progression-sampling`.
 `HV_OUTPUT_JPIP` requires the serving geometry and container restrictions.
 The command-line tool selects `HV_OUTPUT_JPIP` as before.
 
@@ -112,12 +114,13 @@ The remaining restrictions have these owners:
 | New precincts leave nonempty code-block partitions unchanged | Output algorithm: reuses compressed code-block bytes without recompression. |
 | SOP/EPH correctness and complete bounded packet contributions | Tier-2 input: reads actual packets, independent of input PLT. The output regenerates headers without SOP/EPH. |
 | Memory, packet and resolution limits | Implementation bounds: control allocations for both layouts, packet lists and contribution state. |
+| XRsiz and YRsiz powers of two | Output algorithm: writes RPCL (T.800 B.12.1.3). |
 | Rsiz declaration support with `HV_OUTPUT_JPEG2000` | Raw output policy: retains the declaration while changing packet organization. |
 | Zero origins, unit sampling, serving coordinate range and allowed main-header markers | Serving output policy selected by `HV_OUTPUT_JPIP`; these are not general raw-transcode requirements. |
 | JP2 brand/compatibility, header consistency and copied JP2 tree bounds | File output policy: keeps a JP2 container for the server and preserves its header information. |
 | File input/output at most INT_MAX bytes | Current file implementation limit, separate from packet geometry. |
 
-General output accepts nonzero origins and component subsampling in both raw and JP2 file operations. The sampling
+General output accepts nonzero origins and component subsampling by powers of two in both raw and JP2 file operations. The sampling
 regression scales a fixture's reference grid and sampling together, preserving
 its component grid and compressed bytes. Its raw result differs only in those
 SIZ fields; file transcode rejects the same input as `siz.component-sampling`.

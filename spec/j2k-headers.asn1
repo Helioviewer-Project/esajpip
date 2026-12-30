@@ -413,7 +413,18 @@ END
 --   POC (A.6.6): at most one in a header (poc.once), RSpoc below REpoc and
 --         CSpoc below CEpoc (poc.resolution, poc.component), and in a
 --         later tile-part of a tile only if its first has one
---         (poc.first-tile-part).
+--         (poc.first-tile-part). The changes of a tile's POC segments, or
+--         of the main header's where it has none, cover every packet of
+--         the tile, whatever tile-parts of other tiles are between them
+--         (B.12.3; poc.coverage): each resolution with precincts of each
+--         component is in a change whose LYEpoc is at least the tile's
+--         layers. A header of so many tiles and components with so little
+--         data that this would take more than 2^24 steps beyond its bytes
+--         is poc.coverage-limit: validation is incomplete, not a verdict.
+--   Progression order (B.12.1.3, B.12.1.4): RPCL and PCRL, in a POC
+--         (poc.progression-sampling) or in the COD of a tile no POC covers
+--         (cod.progression-sampling), only with every XRsiz and YRsiz a
+--         power of two.
 --   TLM (A.7.1): unique Ztlm, gaps allowed (tlm.index), one entry per
 --         tile-part in codestream order, Ttlm its Isot (or ST 0: in tile
 --         order) and Ptlm its length (tlm.tile-parts).
@@ -438,13 +449,35 @@ END
 --         (codestream.profile-0, codestream.profile-1). Profile 1 LL sizes
 --         use the effective tile coding after its COD/COC overrides.
 --   SOP and EPH (A.8.1, A.8.2): SOP in the data only where COD signals it
---         (codestream.sop-unsignalled), with Lsop 4 (sop.length); EPH only
+--         (codestream.sop-unsignalled), with Lsop 4 (sop.length) and Nsop
+--         the index of its packet in the tile, mod 65,536 (sop.sequence).
+--         Packets may have no SOP. The PLT entries, and the EPH markers,
+--         count the packets before it, but with packed headers, which leave
+--         no trace of a packet without a body; where nothing counts them,
+--         the index is only known to be in the tile and above those of the
+--         packets known: the last SOP's, those of the PLTs, and one at the
+--         start of each tile-part whose data does not begin with an SOP.
+--         With a PLT, an SOP is in front of one of its packets, whose
+--         length may count the SOP or not (sop.position).
+--         EPH only
 --         where signalled (codestream.eph-unsignalled), and not in the data
 --         where the packet headers are packed (codestream.eph-in-data).
+--         Where EPH is signalled and the headers are in the data, there is
+--         an EPH in the packets before each SOP but the first of the data
+--         and, but for the last tile-part with data of a tile, whose last
+--         packet may be cut (B.11), the data from its last SOP on, or all
+--         of it. Each packet of a PLT has an EPH within its length, but for
+--         the last of that last tile-part (codestream.eph-missing), and no
+--         packet has two (codestream.eph-repeated).
+--         No other code from FF90 to FFFF is in the data (B.10.1, B.10.7,
+--         C.3.4; codestream.marker-in-data), nor a last byte 0xFF in a
+--         tile-part's data where more of the tile follows (only its end may
+--         be cut, B.11), but in a codestream with T.801 extensions, which
+--         is not checked for one.
 
 -- Not checked: the presence of an EPH after every packet header when COD
--- signals EPH (A.8.2). Packet headers are opaque here; this requires Tier-2
--- parsing. transcode/tier2.c checks it when transcoding.
+-- signals EPH (A.8.2), beyond that. Packet headers are opaque here; this
+-- requires Tier-2 parsing. transcode/tier2.c checks it when transcoding.
 
 -- Profile only:
 --   Siz:  xtsiz >= xsiz  and  ytsiz >= ysiz            (single tile)

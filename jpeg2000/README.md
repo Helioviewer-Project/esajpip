@@ -130,8 +130,21 @@ The work of every check is in proportion to its input, whatever a header
 declares: a SIZ of 65,535 tiles costs what its tile-parts cost, since the
 reader counts tile-parts per tile in pages of 256 tiles that it allocates
 when one of their tiles appears, and a codestream's unfinished tiles as it
-goes; a `cdef` box of up to 64 entries is checked pairwise, a larger one
-by sorting (`HV_CDEF_PAIRWISE`); and `hv_check_served` reads a linked
+goes; the progression changes of a tile's POC segments are checked in one
+pass over its components, however many changes there are, from 24-byte
+records of the segments, of which only the tiles with a POC have any, and
+those of the main header's are read once for all tiles (`poc_cover`; a
+header of so many tiles and components with so little data that this is out
+of proportion to its bytes is `poc.coverage-limit`, meaning incomplete
+validation rather than a verdict); a `cdef` box of up to 64 entries is
+checked pairwise, a larger one by sorting (`HV_CDEF_PAIRWISE`), and a
+`jp2h`'s, the default of every compositing layer, is read once for all of
+them (`hv_rule_opacity`), as are the channels codestreams inherit from the
+`jp2h` (many headers that change the depths of a large default `cmap` come
+to `cdef.sign-limit`, likewise no verdict); a `creg` of a `jclx` is read
+again for each replica, whose codestreams differ (many entries in many
+replicas come to `creg.replica-limit`, likewise no verdict); and
+`hv_check_served` reads a linked
 file once, however many links name it (by device, inode and size, with
 the same fragment). A server that checks links on its mappings needs the
 same care. What stays with the caller: `hv_geometry` lays out what its
@@ -273,11 +286,11 @@ writers; it does not validate the declared profile's requirements.
   one element at a time, and at the standard layer the bodies above, plus
   the model's cross-field rules (`hv_rules.c`): SIZ, COD, zero packet
   lengths, PLT sums against the tile-part data, and at the standard layer
-  the segments across headers (`hv_segments`). Where the layout gives the
-  packets (every tile-part has PLT, one tile, zero origins, unit sampling,
-  no COC, POC, PPM or PPT, no tile-part COD, and not
-  `HV_READ_PADDED`), also one PLT entry per packet
-  (`plt.packet-count`), as the model's standard layer.
+  the segments across headers (`hv_segments`). No tile lists more packets in
+  its PLT segments than its COD and COC lay out (`plt.packet-count`), as in
+  the model's standard layer; it may list fewer, as a tile's last packets may
+  be dropped (T.800 B.11). A codestream with T.801 extensions, and tiles past
+  2^24 resolutions of tile-components, are not counted.
 - `HV_READ_PADDED` (`hv_walk -p`) accepts trailing zero PLT entries in each
   tile-part. Nonzero lengths after padding remain an error. This is a separate
   validation operation; it is not combined with the serving mode.
@@ -317,7 +330,8 @@ writers; it does not validate the declared profile's requirements.
   file, the brand and `jpx ` in its list for a JPX file, two boxes at
   least); for a JPX file the count rules of `hv_rule_jpx` at the standard
   layer (the Reader Requirements box, one and the third; at most one
-  `dtbl`; a codestream per `jpch` unless a `j2cx` or `jclx` holds more);
+  `dtbl`; a codestream per `jpch`, those of `j2cx` and `jclx` boxes counted
+  by the box tree);
   then the box tree (`hv_rule_box_tree`: the placement and count rules of
   T.800 Annex I, and in a JPX file of T.801 Annex M, in every superbox the
   file's kind defines, up to 32 nested superboxes; a deeper superbox
@@ -341,8 +355,12 @@ writers; it does not validate the declared profile's requirements.
   SIZ and main COD, where the codestream is embedded. In a JP2 file also
   the `ihdr`'s IPR against the file's IPR boxes (`ihdr.ipr`); in a JPX
   file an IPR box in a `jpch` (`jpch.ipr`), one in the file for a
-  codestream whose `ihdr` has IPR 1 (`jpx.ipr`), `creg` in every `jplh` or
-  none (`jpx.creg`), in a baseline file the first compositing layer's rules
+  codestream whose `ihdr` has IPR 1 (`jpx.ipr`), `creg` in every `jplh`, those of a `jclx`
+  included, or none (`jpx.creg`), the `cdef` of each compositing layer, and the
+  NCH of a chroma-key `opct`, against the channels of its codestreams
+  (`hv_rule_layer_channels`), the layers a `jclx` defines M times over
+  included, each of its boxes read once, in a baseline file the first
+  compositing layer's rules
   (`jpxb.*`), and in a file that lists `jp2 ` the JP2 file's rules on
   `jp2h` and the first codestream. A rule comparing boxes points at the
   codestream's header box (its `jpch`, else `jp2h`); a codestream whose

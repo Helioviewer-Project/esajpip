@@ -163,6 +163,9 @@ static int read_codestream(transcode *t, size_t start, size_t end, int ppx, int 
         if (rule != NULL)
             return hv_fail(t->error, t->error_size, "%s at %zu", rule, start + 2);
     }
+    /* The output is RPCL whatever the input's order (T.800 B.12.1.3). */
+    if (!hv_siz_dyadic(hv_codestream_siz(&t->cs)))
+        return hv_fail(t->error, t->error_size, "cod.progression-sampling at %zu", start + 2);
     if (hv_write_marker(out, HV_SOC) != 0)
         return write_failed(t, out);
     while (hv_codestream_next(&t->cs, &item) == 1) {

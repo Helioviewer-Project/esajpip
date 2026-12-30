@@ -75,9 +75,8 @@ static uint64_t CF_CAT3(cf_psot, CF_S, )(const CF_T(TilePart) *tp) {
 
 static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf_layer layer) {
     int i, j;
-    int cod_before = 0, qcd_before = 0, tile_parts = 0, plts = 0;
+    int cod_before = 0, qcd_before = 0, tile_parts = 0;
     int seen_tile = 0;
-    int all_parts_have_plt = 1, packet_layout_override = 0;
     int profile = layer >= CF_PROFILE;
     hv_plt_count count = { 0, 0 };
     hv_segments segments;
@@ -93,6 +92,7 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
     memset(cf_tile_counts, 0, tiles * sizeof *cf_tile_counts);
     memset(cf_components, 0, siz.ncomponents * sizeof *cf_components);
     hv_segments_init(&segments, &siz, profile ? NULL : cf_components, profile);
+    segments.records = cf_poc_records;
 
     for (i = 0; i < cs->segments.nCount; ++i) {
         const CF_T(MainSegment) *seg = &cs->segments.arr[i];
@@ -119,8 +119,7 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
                  * length of every packet in it (hv_segments_data).
                  * A.6.1 / A.6.4: COD and QCD appear in a tile-part header at
                  * most once, and only in the first tile-part of the tile. */
-                uint64_t plt_sum = 0, zeros = 0;
-                int tp_plts = 0;
+                hv_tile_plt listed = { 0, 0, 0, 0 };
 #ifndef CF_TILE_PLT_ONLY
                 int tp_cod = 0, tp_qcd = 0;
 #endif
@@ -132,8 +131,6 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
                                        : ts->exist.rgn ? &ts->rgn.body
                                        : ts->exist.poc ? &ts->poc.body
                                        : ts->exist.ppt ? &ts->ppt.body : NULL;
-                    if (ts->exist.cod || ts->exist.coc || ts->exist.poc || ts->exist.ppt)
-                        packet_layout_override = 1;
                     if (ts->exist.cod) {
                         if (++tp_cod > 1 || tp->tpsot != 0) return "tile.cod-once";
                         if ((r = CF_CAT3(cf_cod, CF_S, )(&ts->cod.body, layer)) != NULL)
@@ -156,28 +153,33 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
                         const Plt *plt = &ts->plt.body;
                         int e;
                         if ((r = hv_rule_zplt(&zplt, plt->zplt, profile)) != NULL) return r;
-                        tp_plts++;
+                        listed.segments++;
                         for (e = 0; e < plt->entries.nCount; ++e) {
                             uint64_t length;
                             if ((r = hv_rule_iplt(&plt->entries.arr[e], &length)) != NULL)
                                 return r;
-                            if (length > (uint64_t) tp->rest.data.nCount - plt_sum)
+                            if (length > (uint64_t) tp->rest.data.nCount - listed.sum)
                                 return "plt.coverage";
                             if ((r = hv_rule_plt_entry(&count, length, profile)) != NULL)
                                 return r;
-                            plt_sum += length;
-                            zeros += length == 0;
+                            listed.sum += length;
+                            listed.packets += length != 0;
+                            listed.zeros += length == 0;
                         }
+                        if (!profile &&
+                            (r = hv_segments_tile(&segments, HV_PLT, NULL, NULL, cf_plt[j],
+                                                  cf_plt_body(plt, cf_plt[j]))) != NULL)
+                            return r;
                     }
                 }
-                plts += tp_plts;
-                if (tp_plts == 0) all_parts_have_plt = 0;
                 /* Layer 2: TileSegment-Profile admits only PLT, so any other
                  * tile-header segment already failed to decode. */
-                if (profile && tp_plts == 0) return "codestream.no-plt";
+                if (profile && listed.segments == 0) return "codestream.no-plt";
+                if (hv_segments_records(&segments) >
+                    sizeof cf_poc_records / sizeof *cf_poc_records - segments.nrecords)
+                    return "poc.records";   /* not in the corpus' bounds */
                 if ((r = hv_segments_data(&segments, tp->rest.data.arr,
-                                          (size_t) tp->rest.data.nCount, (unsigned) tp_plts,
-                                          plt_sum, zeros)) != NULL)
+                                          (size_t) tp->rest.data.nCount, &listed)) != NULL)
                     return r;
             }
             continue;
@@ -185,9 +187,6 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
         /* Every segment has its field: a code with none is outside the
          * MainMarkerCode value set and failed to decode (the reader's
          * main.marker-code; ../check-model.sh checks the value sets). */
-#ifndef CF_MAIN_OTHER
-        if (seg->exist.coc || seg->exist.poc || seg->exist.ppm) packet_layout_override = 1;
-#endif
         if (!seen_tile) {
 #ifndef CF_MAIN_OTHER
             const Opaque *body = seg->exist.coc ? &seg->coc.body
@@ -230,23 +229,9 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
         /* TilePart-Profile's TPsot and TNsot reject a 65th tile-part
          * first; this is the reader's name for the same limit. */
         if ((r = hv_rule_tile_part_count((uint64_t) tile_parts)) != NULL) return r;
-    }
-    if (layer == CF_STANDARD) {
-        const CF_T(Siz) *s = &cs->siz.body;
-        const SizFixed *f = &s->fixed;
-        if (!all_parts_have_plt || packet_layout_override ||
-            f->xosiz != 0 || f->yosiz != 0 ||
-            f->xtosiz != 0 || f->ytosiz != 0 ||
-            f->xtsiz < f->xsiz || f->ytsiz < f->ysiz)
-            return NULL;
-        for (i = 0; i < s->components.nCount; ++i)
-            if (s->components.arr[i].xrsiz != 1 ||
-                s->components.arr[i].yrsiz != 1)
-                return NULL;
-    }
-    if (main_cod != NULL && plts > 0)
         return hv_rule_plt_packets(&count,
-            hv_rule_packets(&siz, &main_cod->sgcod, &main_cod->spcod), profile);
+            hv_rule_packets(&siz, &main_cod->sgcod, &main_cod->spcod), 1);
+    }
     return NULL;
 }
 

@@ -1,6 +1,7 @@
 /* Validation boundaries from T.800/T.801 and the served profile. Each
  * failing case has an accepted control and asserts the specific rule.
  * These public-rule tests complement the reader's whole-file corpus. */
+#include "jpeg2000/hv_geometry.h"
 #include "jpeg2000/hv_rules.h"
 #include "jpeg2000/hv_writer.h"
 
@@ -242,7 +243,23 @@ static void colour_boundaries(void) {
         hv_header h = {0};
         ColrHeader c = {0};
         h.jpx = 1; h.colr = 1; c.meth = 3; c.approx = approx;
-        rule(hv_rule_colr(&h, &c, rest, 0), approx >= 1 && approx <= 4 ? NULL : "colr.approx", "JPX approximation limits");
+        rule(hv_rule_colr(&h, &c, rest, 1), approx >= 1 && approx <= 4 ? NULL : "colr.approx", "JPX approximation limits");
+    }
+    /* Table M.25 with T.800 Table I.10. */
+    for (i = 0; i <= 64; i++) {
+        hv_header h = {0};
+        ColrHeader c = {0};
+        int legal = i == 0 || i == 1 || i == 3 || i == 4 || i == 9 || (i >= 11 && i <= 26);
+        h.jpx = 1; h.colr = 1; c.meth = 1; c.approx = 1; c.enumcs = i;
+        rule(hv_rule_colr(&h, &c, rest, 0), legal ? NULL : "colr.enumcs", "JPX EnumCS");
+    }
+    /* M.11.7.2, M.11.7.3.3, Table M.28bis; METH 6 is reserved. */
+    for (i = 3; i <= 6; i++) for (n = 0; n <= 29; n++) {
+        hv_header h = {0};
+        ColrHeader c = {0};
+        int valid = i == 4 ? n >= 16 : i == 5 ? n == 7 : n > 0;
+        h.jpx = 1; h.colr = 1; c.meth = i; c.approx = 1;
+        rule(hv_rule_colr(&h, &c, rest, n), valid ? NULL : "colr.methdat-length", "METHDAT extent");
     }
 }
 
@@ -313,6 +330,10 @@ static void icc_boundaries(void) {
         be32(data + 140 + 12 * i, 4);
     }
     rule(icc(data, sizeof data), NULL, "ICC directory exact extent");
+    memcpy(data + 12, "prtr", 4);
+    rule(icc(data, sizeof data), "colr.icc-class", "ICC output class");
+    memcpy(data + 12, "mntr", 4);
+    rule(icc(data, sizeof data), NULL, "ICC display class");
     for (i = 0; i < 4; i++) {
         uint8_t *offset = data + 136 + 12 * i, *size = offset + 4;
         be32(offset, 184); be32(size, 0);
@@ -422,7 +443,7 @@ static void effective_quantization(void) {
             }
         }
         snprintf(what, sizeof what, "effective quantization case %zu, style %u", i, style);
-        rule(hv_segments_data(&segments, body, 0, 0, 0, 0),
+        rule(hv_segments_data(&segments, body, 0, &(hv_tile_plt){0}),
              style == 1 || cases[i].valid ? NULL : "codestream.quantization-coverage", what);
         if (style == 1 || cases[i].valid) {
             hv_tile_count next = {0};
@@ -431,7 +452,7 @@ static void effective_quantization(void) {
             int shortfall = levels > coverage ||
                 (cases[i].components > 1 && cases[i].levels > cases[i].coverage);
             rule(hv_segments_tile_part(&segments, &next, 1, 0, 100), NULL, "begin next tile");
-            rule(hv_segments_data(&segments, body, 0, 0, 0, 0),
+            rule(hv_segments_data(&segments, body, 0, &(hv_tile_plt){0}),
                  style != 1 && shortfall ? "codestream.quantization-coverage" : NULL,
                  "previous tile overrides do not leak into the next tile");
         }
@@ -468,9 +489,408 @@ static void profile1_overrides(void) {
                     rule(hv_segments_tile(&s, HV_COD, &cod, NULL, NULL, 0), NULL, "Profile 1 tile COD");
                 } else if (override == 2)
                     rule(hv_segments_tile(&s, HV_COC, NULL, NULL, coc, sizeof coc), NULL, "Profile 1 tile COC");
-                rule(hv_segments_data(&s, coc, 0, 0, 0, 0), effective ? NULL : "codestream.profile-1",
+                rule(hv_segments_data(&s, coc, 0, &(hv_tile_plt){0}), effective ? NULL : "codestream.profile-1",
                      "Profile 1 uses effective LL dimensions");
             }
+}
+
+/* The packets of tile `tile` as hv_geometry lays them out: the tile grid of
+ * f with n components from k, one COD. */
+static uint64_t laid_out(SizFixed f, const Component *k, size_t n, const Cod *cod,
+                         uint32_t tile) {
+    const hv_geometry_limits limits = {1u << 20, UINT64_MAX, NULL};
+    hv_siz siz = {&f, k, n};
+    hv_geometry g;
+    char error[256] = "";
+    uint64_t packets;
+    f.csiz = n;
+    check(hv_geometry_init(&g, &siz, cod, tile, &limits, error, sizeof error) == 0, error);
+    packets = g.nprecincts * cod->sgcod.layers;
+    hv_geometry_free(&g);
+    return packets;
+}
+
+/* The changes of a tile's POC cover every packet of the tile (A.6.6,
+ * B.12.3): components 0 to 2 with NL 2 but component 1, whose COC has NL 0,
+ * two layers, two tiles whose tile-parts interleave. */
+static void poc_coverage_rules(void) {
+    static const uint8_t coc[] = {1, 0, 0, 2, 2, 0, 1};
+    /* RSpoc, CSpoc, LYEpoc, REpoc, CEpoc, Ppoc */
+    static const struct { const char *what; size_t n; uint8_t poc[21]; int covers; } mains[] = {
+        {"every packet", 7, {0,0,0,2,3,3,0}, 1},
+        {"past every end", 7, {0,0,1,0,33,0,4}, 1},
+        {"no last layer", 7, {0,0,0,1,3,3,0}, 0},
+        {"no last component", 7, {0,0,0,2,3,2,0}, 0},
+        {"no last resolution", 7, {0,0,0,2,2,3,0}, 0},
+        {"one component past r = 0 left", 14, {0,0,0,2,1,3,0, 1,0,0,2,3,1,0}, 0},
+        {"split by resolution and component", 21, {0,0,0,2,1,3,0, 1,0,0,2,3,1,0, 1,2,0,2,3,3,0}, 1},
+        {"split by layer", 14, {0,0,0,1,3,3,0, 0,0,0,2,3,3,1}, 1},
+        {"a hole in the last layer", 14, {0,0,0,1,3,3,0, 0,0,0,2,2,3,1}, 0},
+    };
+    static const uint8_t first[] = {0,0,0,1,3,3,0}, rest[] = {0,0,0,2,3,3,0};
+    const hv_tile_plt plt = {0};
+    SizFixed f = {0};
+    Component k[3] = {{0}};
+    hv_siz siz = {&f, k, 3};
+    hv_component states[3];
+    hv_segments s;
+    hv_tile_count tiles[2];
+    hv_poc_record records[16];
+    Cod cod = {0};
+    Qcd q;
+    size_t i;
+    int form;
+    f.xsiz = 16; f.ysiz = f.xtsiz = f.ytsiz = 8; f.csiz = 3;
+    for (i = 0; i < 3; i++) k[i].xrsiz = k[i].yrsiz = 1;
+    cod.sgcod.layers = 2; cod.spcod.transform = 1; cod.spcod.levels = 2;
+    cod.spcod.cbWidthExp = cod.spcod.cbHeightExp = 2;
+    quant_values(&q, 0, 2);
+#define POC_BEGIN() do { \
+        memset(states, 0, sizeof states); memset(tiles, 0, sizeof tiles); \
+        hv_segments_init(&s, &siz, states, 0); s.records = records; \
+        hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0); \
+        hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0); \
+        hv_segments_main(&s, HV_COC, NULL, NULL, coc, sizeof coc); } while (0)
+#define POC_PART(tile, part, body) do { \
+        tiles[tile].parts++; \
+        rule(hv_segments_tile_part(&s, &tiles[tile], tile, part, 100), NULL, "POC tile-part"); \
+        if ((body) != NULL) \
+            rule(hv_segments_tile(&s, HV_POC, NULL, NULL, body, 7), NULL, "POC of a tile-part"); \
+        rule(hv_segments_data(&s, first, 0, &plt), NULL, "POC tile-part data"); } while (0)
+    for (i = 0; i < sizeof mains / sizeof *mains; i++) {
+        POC_BEGIN();
+        rule(hv_segments_main(&s, HV_POC, NULL, NULL, mains[i].poc, mains[i].n), NULL, "main POC");
+        hv_segments_tile_part(&s, &tiles[0], 0, 0, 100);
+        rule(hv_segments_data(&s, first, 0, &plt), mains[i].covers ? NULL : "poc.coverage",
+             mains[i].what);
+        POC_BEGIN();                            /* the same in a tile's header */
+        hv_segments_tile_part(&s, &tiles[0], 0, 0, 100);
+        rule(hv_segments_tile(&s, HV_POC, NULL, NULL, mains[i].poc, mains[i].n), NULL, "tile POC");
+        rule(hv_segments_data(&s, first, 0, &plt), NULL, "a later POC may complete it");
+        POC_PART(1, 0, (const uint8_t *)NULL);
+        rule(hv_segments_end(&s), mains[i].covers ? NULL : "poc.coverage", mains[i].what);
+    }
+    /* Tile 0's POC in two tile-parts, then in one, and those of two tiles
+     * interleaved, the second completed or not. */
+    for (form = 0; form < 4; form++) {
+        POC_BEGIN();
+        POC_PART(0, 0, first);
+        if (form >= 2) POC_PART(1, 0, first);
+        if (form != 1) POC_PART(0, 1, rest);
+        if (form == 2) POC_PART(1, 1, rest);
+        if (form < 2) POC_PART(1, 0, (const uint8_t *)NULL);
+        rule(hv_segments_end(&s), form == 0 || form == 2 ? NULL : "poc.coverage",
+             "POC over tile-parts");
+    }
+    /* Three layers in two tiles: tile 0's POCs end at layers 1 and 2, tile
+     * 1 has all, in every order of the tile-parts. */
+    {
+        static const uint8_t one[] = {0,0,0,1,3,3,0}, two[] = {0,0,0,2,3,3,0}, all[] = {0,0,0,3,3,3,0};
+        cod.sgcod.layers = 3;
+        for (form = 0; form < 6; form++) {
+            const uint8_t *last = form < 3 ? two : all;
+            POC_BEGIN();
+            if (form % 3 == 2) POC_PART(1, 0, all);
+            POC_PART(0, 0, one);
+            if (form % 3 == 0) POC_PART(1, 0, all);
+            POC_PART(0, 1, last);
+            if (form % 3 == 1) POC_PART(1, 0, all);
+            rule(hv_segments_end(&s), form < 3 ? "poc.coverage" : NULL,
+                 "POC coverage in any order of tile-parts");
+        }
+        cod.sgcod.layers = 2;
+    }
+    /* What a tile's COD and COC set holds for its POCs at EOC, after
+     * another tile's: NL 0 and one layer, component 2 with NL 1. */
+    for (form = 0; form < 2; form++) {
+        static const uint8_t tile_coc[] = {2, 0, 1, 2, 2, 0, 1}, change[] = {0,0,0,1,1,3,0};
+        uint8_t rest_of_2[] = {1,2,0,1,2,3,0};
+        Cod tile_cod = cod;
+        tile_cod.sgcod.layers = 1; tile_cod.spcod.levels = 0;
+        rest_of_2[0] = (uint8_t)(form ? 2 : 1); rest_of_2[4] = (uint8_t)(form ? 3 : 2);
+        POC_BEGIN();
+        tiles[0].parts++;
+        hv_segments_tile_part(&s, &tiles[0], 0, 0, 100);
+        rule(hv_segments_tile(&s, HV_COC, NULL, NULL, tile_coc, sizeof tile_coc), NULL, "tile COC");
+        rule(hv_segments_tile(&s, HV_POC, NULL, NULL, change, sizeof change), NULL, "tile POC");
+        rule(hv_segments_tile(&s, HV_COD, &tile_cod, NULL, NULL, 0), NULL, "tile COD");
+        check(hv_segments_records(&s) == 3, "records of a tile with a COC and a POC");
+        rule(hv_segments_data(&s, first, 0, &plt), NULL, "tile coding data");
+        POC_PART(1, 0, rest);
+        POC_PART(0, 1, rest_of_2);
+        rule(hv_segments_end(&s), form ? "poc.coverage" : NULL, "POC coverage of the tile's coding");
+    }
+#undef POC_BEGIN
+#undef POC_PART
+}
+
+/* 16,384 components, whose POC repeats a change for all but the last, and
+ * then has that one or not: the work is one pass over the components. A
+ * header of many tiles with no data ends in poc.coverage-limit. */
+static void poc_coverage_work(void) {
+    enum { COMPONENTS = 16384, CHANGES = 1024 };
+    static Component k[COMPONENTS];
+    static hv_component states[COMPONENTS];
+    static uint8_t poc[9 * (CHANGES + 1)];
+    static hv_tile_count tiles[2048];
+    const hv_tile_plt plt = {0};
+    hv_poc_record records[2];
+    SizFixed f = {0};
+    hv_siz siz = {&f, k, COMPONENTS};
+    hv_segments s;
+    Cod cod = {0};
+    Qcd q;
+    const char *error;
+    size_t i;
+    int own, complete;
+    f.xsiz = 65536; f.ysiz = f.xtsiz = f.ytsiz = 32; f.csiz = COMPONENTS;
+    for (i = 0; i < COMPONENTS; i++) k[i].xrsiz = k[i].yrsiz = 1;
+    cod.sgcod.layers = 1; cod.spcod.transform = 1; cod.spcod.levels = 0;
+    cod.spcod.cbWidthExp = cod.spcod.cbHeightExp = 2;
+    quant_values(&q, 0, 0);
+    /* RSpoc 0, CSpoc 0, LYEpoc 1, REpoc 33, CEpoc 16,383, LRCP */
+    for (i = 0; i <= CHANGES; i++)
+        memcpy(poc + 9 * i, "\0\0\0\0\1\41\77\377\0", 9);
+    memcpy(poc + 9 * CHANGES, "\0\77\377\0\1\41\100\0\0", 9);     /* 16,383 to 16,384 */
+    for (own = 0; own < 2; own++) for (complete = 0; complete < 2; complete++) {
+        const char *want = complete ? NULL : "poc.coverage";
+        size_t n = 9 * (size_t)(CHANGES + complete);
+        memset(states, 0, sizeof states); memset(tiles, 0, sizeof tiles);
+        hv_segments_init(&s, &siz, states, 0);
+        s.records = records;
+        s.grid = 1;                             /* the other tiles are left out */
+        hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0);
+        hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0);
+        if (!own) rule(hv_segments_main(&s, HV_POC, NULL, NULL, poc, n), NULL, "large main POC");
+        hv_segments_tile_part(&s, &tiles[0], 0, 0, 100);
+        if (own) rule(hv_segments_tile(&s, HV_POC, NULL, NULL, poc, n), NULL, "large tile POC");
+        rule(hv_segments_data(&s, poc, 0, &plt), own ? NULL : want, "large POC");
+        if (own || complete) rule(hv_segments_end(&s), own ? want : NULL, "large POC at EOC");
+        check(s.poc_work <= COMPONENTS + sizeof poc, "the work of a large POC");
+    }
+    /* The last component, which the POC leaves out, has no samples in any
+     * tile: every tile needs a pass over the components. */
+    f.yosiz = 1;
+    k[COMPONENTS - 1].yrsiz = 255;
+    for (complete = 0; complete < 2; complete++) {
+        const size_t length = complete ? COMPONENTS : 100;  /* a byte a packet, or less */
+        memset(states, 0, sizeof states); memset(tiles, 0, sizeof tiles);
+        hv_segments_init(&s, &siz, states, 0);
+        s.size = 2048 * length;
+        hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0);
+        hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0);
+        hv_segments_main(&s, HV_POC, NULL, NULL, poc, 9 * CHANGES);
+        for (i = 0, error = NULL; i < 2048 && error == NULL; i++) {
+            hv_segments_tile_part(&s, &tiles[i], i, 0, length);
+            error = hv_segments_data(&s, poc, 0, &plt);
+        }
+        rule(error, complete ? NULL : "poc.coverage-limit", "POC of many empty tiles");
+    }
+}
+
+/* The main header's POC against its definition, change by change: 1 to 9
+ * components of NL 2, some with another NL by a main COC or a tile's, tiles
+ * with a COD of their own or not, and changes from a generator. */
+static void main_poc_covers_all(void) {
+    enum { CHANGES = 6, TILES = 4 };
+    uint32_t seed = 1;
+    unsigned c, i, r, round, covered = 0, uncovered = 0;
+#define NEXT(n) ((seed = seed * 1103515245u + 12345u) >> 16) % (n)
+    for (round = 0; round < 20000; round++) {
+        SizFixed f = {0};
+        Component k[9] = {{0}};
+        hv_siz siz = {&f, k, 1 + round % 9};
+        hv_component states[9] = {{0}};
+        hv_segments s;
+        hv_tile_count tiles[TILES] = {{0}};
+        const hv_tile_plt plt = {0};
+        Cod cod = {0};
+        Qcd q;
+        uint8_t poc[7 * CHANGES], coc[] = {0, 0, 0, 2, 2, 0, 1};
+        unsigned n = (unsigned)siz.ncomponents, changes = 1 + NEXT(CHANGES), levels[9], tile;
+        f.xsiz = 8 * TILES; f.ysiz = f.xtsiz = f.ytsiz = 8; f.csiz = n;
+        for (c = 0; c < n; c++) k[c].xrsiz = k[c].yrsiz = 1;
+        cod.sgcod.layers = 3; cod.spcod.transform = 1; cod.spcod.levels = 2;
+        cod.spcod.cbWidthExp = cod.spcod.cbHeightExp = 2;
+        quant_values(&q, 0, 2);
+        for (i = 0; i < changes; i++) {
+            uint8_t *p = poc + 7 * i;
+            memset(p, 0, 7);
+            p[0] = (uint8_t)(NEXT(4) / 3);                          /* RSpoc */
+            p[1] = (uint8_t)(NEXT(2) ? 0 : NEXT(n));                /* CSpoc */
+            p[3] = (uint8_t)(1 + NEXT(4));                          /* LYEpoc */
+            p[4] = (uint8_t)(p[0] + 1 + NEXT(3));                   /* REpoc */
+            p[5] = (uint8_t)(NEXT(2) ? 0 : p[1] + 1 + NEXT(n));     /* CEpoc */
+        }
+        hv_segments_init(&s, &siz, states, 0);
+        hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0);
+        hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0);
+        for (c = 0; c < n; c++) levels[c] = 2;
+        if (round % 2) {
+            coc[0] = (uint8_t)NEXT(n);
+            coc[2] = (uint8_t)NEXT(3);
+            levels[coc[0]] = coc[2];
+            rule(hv_segments_main(&s, HV_COC, NULL, NULL, coc, sizeof coc), NULL, "main COC");
+        }
+        rule(hv_segments_main(&s, HV_POC, NULL, NULL, poc, 7 * changes), NULL, "generated POC");
+        for (tile = 0; tile < TILES; tile++) {
+            unsigned own[9], layers = 3;
+            int covers = 1;
+            const char *error;
+            memcpy(own, levels, sizeof own);
+            hv_segments_tile_part(&s, &tiles[tile], tile, 0, 100);
+            if (tile % 2) {
+                Cod other = cod;
+                other.sgcod.layers = layers = 1 + NEXT(4);
+                other.spcod.levels = NEXT(3);
+                for (c = 0; c < n; c++) own[c] = (unsigned)other.spcod.levels;
+                rule(hv_segments_tile(&s, HV_COD, &other, NULL, NULL, 0), NULL, "tile COD");
+            }
+            if (tile / 2) {
+                coc[0] = (uint8_t)NEXT(n);
+                coc[2] = (uint8_t)NEXT(3);
+                own[coc[0]] = coc[2];
+                rule(hv_segments_tile(&s, HV_COC, NULL, NULL, coc, sizeof coc), NULL, "tile COC");
+            }
+            for (c = 0; c < n; c++) for (r = 0; r <= own[c]; r++) {
+                int held = 0;
+                for (i = 0; i < changes; i++) {
+                    const uint8_t *p = poc + 7 * i;
+                    held |= p[0] <= r && r < p[4] && p[1] <= c && (p[5] == 0 || c < p[5]) &&
+                            p[3] >= layers;
+                }
+                covers &= held;
+            }
+            error = hv_segments_data(&s, poc, 0, &plt);
+            rule(error, covers ? NULL : "poc.coverage", "main POC by its definition");
+            covered += covers != 0;
+            uncovered += !covers;
+        }
+    }
+#undef NEXT
+    check(covered > 10000 && uncovered > 10000, "generated POCs that cover, and that do not");
+}
+
+/* RPCL and PCRL only with power-of-two sampling (B.12.1.3, B.12.1.4), in
+ * the main COD, a tile's COD and a POC. */
+static void progression_sampling(void) {
+    unsigned x, order;
+    for (x = 1; x <= 255; x++) for (order = 0; order <= 4; order++) {
+        SizFixed f = {0};
+        Component k[2] = {{0}};
+        hv_siz siz = {&f, k, 2};
+        hv_component states[2] = {{0}};
+        hv_segments s;
+        hv_tile_count tile = {0};
+        const hv_tile_plt plt = {0};
+        Cod cod = {0};
+        Qcd q;
+        const uint8_t poc[] = {0, 0, 0, 1, 33, 2, (uint8_t)order};
+        int fits = (order != 2 && order != 3) || (x & (x - 1)) == 0, own;
+        f.xsiz = f.ysiz = f.xtsiz = f.ytsiz = 300; f.csiz = 2;
+        k[0].xrsiz = k[0].yrsiz = k[1].xrsiz = 1; k[1].yrsiz = x;
+        cod.sgcod.layers = 1; cod.spcod.transform = 1;
+        cod.spcod.cbWidthExp = cod.spcod.cbHeightExp = 2;
+        quant_values(&q, 0, 0);
+        for (own = 0; own < 2; own++) {         /* in the main COD, the tile's */
+            memset(states, 0, sizeof states);
+            hv_segments_init(&s, &siz, states, 0);
+            cod.sgcod.progression = own ? 0 : order;
+            hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0);
+            hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0);
+            hv_segments_tile_part(&s, &tile, 0, 0, 100);
+            cod.sgcod.progression = order;
+            if (own) hv_segments_tile(&s, HV_COD, &cod, NULL, NULL, 0);
+            rule(hv_segments_data(&s, poc, 0, &plt), fits ? NULL : "cod.progression-sampling",
+                 "COD progression and sampling");
+        }
+        hv_segments_init(&s, &siz, states, 0);
+        rule(hv_segments_main(&s, HV_POC, NULL, NULL, poc, sizeof poc),
+             fits ? NULL : "poc.progression-sampling", "POC progression and sampling");
+    }
+}
+
+/* No tile lists more packets than its coding lays out (B.6, B.11): the
+ * count of hv_segments against hv_geometry's, over tile grids, origins,
+ * sampling, precincts, layers, and a COD and COC in the main header and
+ * in a tile-part's. */
+static void tile_packet_counts(void) {
+    static const struct { uint32_t size, origin, tile, tile_origin; } grids[] = {
+        {61, 0, 61, 0}, {61, 0, 16, 0}, {61, 7, 23, 5}, {33, 17, 9, 11}, {5, 4, 1, 4},
+    };
+    static const struct { uint8_t x, y; } sampling[] = {{1, 1}, {2, 1}, {2, 2}, {3, 5}};
+    size_t g, v, stage, extra;
+    unsigned layers;
+    for (g = 0; g < sizeof grids / sizeof *grids; g++)
+    for (v = 0; v < sizeof sampling / sizeof *sampling; v++)
+    for (stage = 0; stage < 3; stage++)         /* COC: none, main header, tile-part's */
+    for (layers = 1; layers <= 3; layers += 2) {
+        SizFixed f = {0};
+        Component k[2] = {{0}};
+        hv_siz siz = {&f, k, 2};
+        hv_component states[2] = {{0}};
+        Cod cod = {0}, coc = {0};
+        Qcd q;
+        uint32_t tile, tiles;
+        const uint8_t body[] = {1, 1, 1, 2, 2, 0, 1, 0x21, 0x12};     /* NL 1 */
+        f.xsiz = f.ysiz = grids[g].size;
+        f.xosiz = f.yosiz = grids[g].origin;
+        f.xtsiz = f.ytsiz = grids[g].tile;
+        f.xtosiz = f.ytosiz = grids[g].tile_origin;
+        f.csiz = 2;
+        k[0].depthMinus1 = k[1].depthMinus1 = 7;
+        k[0].xrsiz = k[0].yrsiz = 1;
+        k[1].xrsiz = sampling[v].x;
+        k[1].yrsiz = sampling[v].y;
+        cod.sgcod.layers = layers;
+        cod.spcod.transform = 1;
+        cod.spcod.levels = 2;
+        cod.spcod.cbWidthExp = cod.spcod.cbHeightExp = 2;
+        cod.scod.customPrecincts = 1;
+        cod.spcod.precincts.nCount = 3;
+        cod.spcod.precincts.arr[0].ppx = 0; cod.spcod.precincts.arr[0].ppy = 2;
+        cod.spcod.precincts.arr[1].ppx = 1; cod.spcod.precincts.arr[1].ppy = 3;
+        cod.spcod.precincts.arr[2].ppx = 4; cod.spcod.precincts.arr[2].ppy = 2;
+        coc = cod;
+        coc.spcod.levels = 1;
+        coc.spcod.precincts.nCount = 2;
+        coc.spcod.precincts.arr[0].ppx = 1; coc.spcod.precincts.arr[0].ppy = 2;
+        coc.spcod.precincts.arr[1].ppx = 2; coc.spcod.precincts.arr[1].ppy = 1;
+        tiles = hv_rule_tiles(&siz);
+        for (extra = 0; extra < 2; extra++) {
+            hv_segments s;
+            memset(states, 0, sizeof states);
+            hv_segments_init(&s, &siz, states, 0);
+            quant_values(&q, 0, 2);
+            rule(hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0), NULL, "packets main COD");
+            rule(hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0), NULL, "packets main QCD");
+            if (stage == 1)
+                rule(hv_segments_main(&s, HV_COC, NULL, NULL, body, sizeof body), NULL,
+                     "packets main COC");
+            for (tile = 0; tile < tiles; tile++) {
+                hv_tile_count count = {0};
+                hv_tile_plt plt = {0};
+                Cod own = cod;
+                rule(hv_segments_tile_part(&s, &count, tile, 0, 100), NULL, "packets tile-part");
+                if (tile % 3 == 1) {            /* its own COD */
+                    own.sgcod.layers = 2;
+                    own.spcod.precincts.arr[0].ppx = 2;
+                    rule(hv_segments_tile(&s, HV_COD, &own, NULL, NULL, 0), NULL,
+                         "packets tile COD");
+                }
+                if (stage == 2)
+                    rule(hv_segments_tile(&s, HV_COC, NULL, NULL, body, sizeof body), NULL,
+                         "packets tile COC");
+                coc.sgcod.layers = own.sgcod.layers;
+                /* Tile COC over tile COD over main COC over main COD. */
+                plt.packets = laid_out(f, &k[0], 1, &own, tile) +
+                    laid_out(f, &k[1], 1,
+                             stage == 2 || (stage == 1 && tile % 3 != 1) ? &coc : &own, tile) + extra;
+                rule(hv_segments_data(&s, body, 0, &plt), extra ? "plt.packet-count" : NULL,
+                     extra ? "one entry more than a tile's packets" : "one entry per packet");
+            }
+        }
+    }
 }
 
 static void channel_contexts(void) {
@@ -556,6 +976,91 @@ static void container_information_lengths(void) {
     }
 }
 
+/* A number below n, from a fixed sequence. */
+static unsigned draw(uint32_t *seed, unsigned n) {
+    *seed = *seed * 1664525u + 1013904223u;
+    return (*seed >> 16) % n;
+}
+
+/* The opacity channels of a layer against the signs of its codestreams, in
+ * any number and at any place, compared with a channel by channel reading;
+ * from the layer's own cdef and the default one. */
+static void layer_opacity(void) {
+    enum { STREAMS = 6, CHANNELS = 200, ROUNDS = 4000 };
+    uint32_t seed = 1;
+    int round;
+    for (round = 0; round < ROUNDS; round++) {
+        uint64_t words[STREAMS][HV_CHANNEL_WORDS(CHANNELS)] = {{0}};
+        hv_channels streams[STREAMS];
+        uint8_t creg[STREAMS * HV_CREG_ENTRY] = {0}, cdef[6 * 4];
+        uint8_t is_signed[STREAMS * CHANNELS] = {0};
+        hv_header layer, defaults, *with;
+        hv_opacity opacity;
+        size_t channels = 0, i, entries = 1 + draw(&seed, 4);
+        unsigned largest = 0;
+        int bad = 0;
+        const char *want;
+        for (i = 0; i < STREAMS; i++) {
+            unsigned kind = draw(&seed, 4), c, count = 1 + draw(&seed, CHANNELS);
+            streams[i].count = count;
+            streams[i].mixed = kind > 1;
+            streams[i].all_signed = kind == 1;
+            streams[i].is_signed = kind > 1 ? words[i] : NULL;
+            for (c = 0; kind > 1 && c < count; c++)
+                if (draw(&seed, 4) == 0) words[i][c / 64] |= (uint64_t)1 << (c % 64);
+        }
+        hv_header_init(&layer, HV_BOX_JPLH, 1);
+        hv_header_init(&defaults, HV_BOX_JP2H, 1);
+        for (i = 0; i < STREAMS; i++) {
+            unsigned s = draw(&seed, STREAMS), c;
+            creg[i * HV_CREG_ENTRY + 1] = (uint8_t)s;
+            for (c = 0; c < streams[s].count; c++)
+                is_signed[channels++] = streams[s].mixed ? words[s][c / 64] >> (c % 64) & 1
+                                                         : streams[s].all_signed != 0;
+        }
+        layer.creg = 1;
+        hv_rule_creg_entries(&layer, creg, STREAMS);
+        with = draw(&seed, 2) ? &layer : &defaults;
+        with->cdef = 1;
+        with->cdef_entries = cdef;
+        with->cdef_count = entries;
+        for (i = 0; i < entries; i++) {
+            unsigned past = draw(&seed, 8) == 0, cn = draw(&seed, (unsigned)channels + past), typ = draw(&seed, 3);
+            memset(cdef + 6 * i, 0, 6);
+            cdef[6 * i] = (uint8_t)(cn >> 8); cdef[6 * i + 1] = (uint8_t)cn;
+            cdef[6 * i + 3] = (uint8_t)typ;
+            with->opacity |= typ == 1;
+            with->premultiplied |= typ == 2;
+            if (cn > largest) largest = cn;
+            bad |= typ != 0 && cn < channels && is_signed[cn];
+        }
+        with->cdef_cn = largest;
+        want = largest >= channels ? "cdef.channel" : bad ? "cdef.opacity-signed" : NULL;
+        hv_rule_opacity(with, &opacity);
+        rule(hv_rule_layer_channels(&layer, &defaults, &opacity, streams, STREAMS, 0,
+                                    (hv_creg_map){0, 0}), want,
+             "opacity channels of a layer");
+    }
+    {   /* The work of reading signs is bounded, as a verdict of its own. */
+        hv_header h;
+        hv_channels c;
+        uint64_t signs[1] = {0}, work = 0;
+        const uint8_t depths[2] = {7, 0x87};
+        hv_header_init(&h, HV_BOX_JPCH, 1);
+        h.ihdr = 1; h.image.nc = 2; h.image.bpc = 255;
+        h.bpcc = 1;
+        hv_rule_bpcc(&h, depths, 2);
+        c = hv_rule_channels(&h, NULL);
+        check(c.count == 2 && c.mixed, "two channels of their own signs");
+        c.is_signed = signs;
+        rule(hv_rule_channel_signs(&h, NULL, &c, &work, 100), NULL, "signs of two channels");
+        check(signs[0] == 2 && work == 2, "the second is signed");
+        work = (1u << 24) + 99;
+        rule(hv_rule_channel_signs(&h, NULL, &c, &work, 100), "cdef.sign-limit",
+             "signs past the limit");
+    }
+}
+
 int main(void) {
     container_information_lengths();
     siz_boundaries();
@@ -570,7 +1075,13 @@ int main(void) {
     icc_boundaries();
     effective_quantization();
     profile1_overrides();
+    tile_packet_counts();
+    progression_sampling();
+    poc_coverage_rules();
+    poc_coverage_work();
+    main_poc_covers_all();
     channel_contexts();
+    layer_opacity();
     if (!failures) puts("all rule boundaries passed");
     return failures != 0;
 }

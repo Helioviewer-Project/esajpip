@@ -16,6 +16,23 @@ static hv_tile_count cf_tile_counts[65535];
 /* Each component's state for hv_segments: Csiz is at most 16,384. */
 static hv_component cf_components[16384];
 
+/* The POC records of the tiles (hv_segments_records): at most 80 tile-parts
+ * with 8 segments each in the corpus (../j2k-codestream.asn1). */
+static hv_poc_record cf_poc_records[80 * 10];
+
+/* The bodies of a tile-part's PLT segments, which hv_segments_data reads: at
+ * most 8 segments (../j2k-codestream.asn1). */
+static uint8_t cf_plt[8][Plt_REQUIRED_BYTES_FOR_ACN_ENCODING];
+
+/* The body of a PLT segment, in the file's bytes, and its size. */
+static size_t cf_plt_body(const Plt *plt, uint8_t *body) {
+    BitStream bs;
+    int err = 0;
+    BitStream_Init(&bs, body, Plt_REQUIRED_BYTES_FOR_ACN_ENCODING);
+    if (!Plt_ACN_Encode(plt, &bs, &err, 0)) abort();
+    return (size_t) BitStream_GetLength(&bs);
+}
+
 /* Whether the file being checked has a top-level j2cx or jclx box (layer
  * 1; hv_rule_box_tree counts them), for hv_rule_jpx. */
 static int cf_extensions;
@@ -90,6 +107,7 @@ typedef struct {
     const Cdef *cdef;
     const Res *res;
     const Cgrp *cgrp;
+    const OpaqueBox *creg;
 } cf_child;
 
 static cf_child cf_inner_child(const InnerBox *b) {
@@ -106,7 +124,7 @@ static cf_child cf_inner_child(const InnerBox *b) {
         case InnerPayload_res_PRESENT:  c.type = HV_BOX_RES;  c.res = &p->u.res;   break;
         case InnerPayload_cgrp_PRESENT: c.type = HV_BOX_CGRP; c.cgrp = &p->u.cgrp; break;
         case InnerPayload_jp2i_PRESENT: c.type = HV_BOX_JP2I; break;
-        case InnerPayload_creg_PRESENT: c.type = HV_BOX_CREG; break;
+        case InnerPayload_creg_PRESENT: c.type = HV_BOX_CREG; c.creg = &p->u.creg; break;
         default:                        c.type = 1; break;
     }
     return c;
@@ -198,6 +216,9 @@ static const char *cf_header(const cf_child *children, int n, uint32_t parent, c
                              state->cdef, NULL);
             if (r == NULL) r = hv_rule_extent(HV_BOX_CDEF, (uint64_t) c->cdef->extra.nCount);
         }
+        if (r == NULL && c->creg && parent == HV_BOX_JPLH)
+            hv_rule_creg_entries(h, c->creg->data.arr + 4,
+                                 ((size_t) c->creg->data.nCount - 4) / HV_CREG_ENTRY);
         if (r == NULL && c->cgrp && kind == CF_JPX) {
             /* Its colr boxes, as jp2h's (hv_rules.h); in a JP2 file, where
              * T.800 does not define it, a box to skip. */
@@ -278,18 +299,150 @@ static const char *cf_jp2_rules(const hv_box_tree *tree, const hv_header *jp2h,
     return jpx ? NULL : hv_rule_ihdr_ipr(jp2h, tree->ipr);
 }
 
+/* The opct children of a jplh, which the model keeps as `other`, into its
+ * header. */
+static void cf_opct(const unsigned char *data, const hv_box *jplh, hv_header *h) {
+    hv_boxes it;
+    hv_box child;
+    const char *error;
+    size_t at;
+    hv_boxes_children(&it, data, jplh);
+    while (hv_boxes_next(&it, &child, &error, &at) == 1) {
+        if (child.type != HV_BOX_OPCT) continue;
+        h->opct++;
+        hv_rule_opct(h, data + child.payload, child.end - child.payload);
+    }
+}
+
+/* A jpch or jplh in a jclx, which the model keeps opaque: decoded as those
+ * at the top level. */
+static const char *cf_jclx_header(const unsigned char *data, const hv_box *box, uint32_t parent,
+                                  cf_header_state *state) {
+    static Superbox sb;             /* state points into it */
+    BitStream bs;
+    int err = 0;
+    Superbox_Initialize(&sb);
+    BitStream_AttachBuffer(&bs, (unsigned char *) data + box->payload,
+                           (long) (box->end - box->payload));
+    if (!Superbox_ACN_Decode(&sb, &bs, &err)) return "decode";
+    return cf_superbox_header(&sb, parent, 0, state);
+}
+
+/* What the layers of a JPX file are checked against (hv_rule_layer_channels):
+ * the channels of its codestreams, by number, in the corpus at most 64 with
+ * at most 16 channels each (../jp2-boxes.asn1). */
+enum { CF_STREAMS = 64 };
+typedef struct {
+    const hv_header *defaults;      /* the jp2h's, or NULL */
+    hv_opacity opacity;             /* and that of its cdef */
+    hv_channels streams[CF_STREAMS];
+    uint64_t signs[CF_STREAMS];
+    size_t count;
+    uint64_t work;
+} cf_layers;
+
+/* The next codestream's, whose header is `own` over the defaults. */
+static const char *cf_channels(cf_layers *l, const hv_header *own, size_t len) {
+    hv_channels *c = &l->streams[l->count];
+    if (l->count == CF_STREAMS) abort();                 /* a corpus bound */
+    *c = hv_rule_channels(own, l->defaults);
+    if (c->mixed) {
+        if (HV_CHANNEL_WORDS(c->count) > 1) abort();
+        l->signs[l->count] = 0;
+        c->is_signed = &l->signs[l->count];
+    }
+    l->count++;
+    return c->mixed ? hv_rule_channel_signs(own, l->defaults, c, &l->work, (uint64_t) len) : NULL;
+}
+
+/* A header whose codestream's SIZ it is not compared with: of a jclx, or of
+ * a codestream in a j2cx. */
+static const char *cf_unread_stream(cf_layers *l, const hv_header *own, const hv_box_tree *tree,
+                                    size_t len) {
+    const char *r = hv_rule_codestream_header(own, l->defaults, NULL, -1, 1);
+    if (r == NULL) r = hv_rule_jpx_ipr(own, l->defaults, tree->ipr);
+    return r != NULL ? r : cf_channels(l, own, len);
+}
+
+/* The codestream headers a jclx defines (T.801 M.11.21): Cprev + r * C + c. */
+static const char *cf_jclx_headers(cf_layers *l, const unsigned char *data, size_t len,
+                                   const hv_box *jclx, const hv_box_tree *tree) {
+    static cf_header_state jpch;
+    const hv_jclx info = hv_rule_jclx(data, jclx, tree);
+    uint64_t r;
+    for (r = 0; r < info.m && info.c != 0; ++r) {
+        hv_boxes it;
+        hv_box box;
+        const char *error;
+        size_t at;
+        hv_boxes_children(&it, data, jclx);
+        while (hv_boxes_next(&it, &box, &error, &at) == 1)
+            if (box.type == HV_BOX_JPCH &&
+                ((error = cf_jclx_header(data, &box, HV_BOX_JPCH, &jpch)) != NULL ||
+                 (error = cf_unread_stream(l, &jpch.h, tree, len)) != NULL))
+                return error;
+    }
+    return NULL;
+}
+
+/* A jplh, for the layer `index`, its creg by `map`. */
+static const char *cf_layer_channels(const cf_layers *l, const hv_header *jplh, uint64_t index,
+                                     hv_creg_map map) {
+    static hv_opacity own;
+    if (jplh->cdef) hv_rule_opacity(jplh, &own);
+    return hv_rule_layer_channels(jplh, l->defaults, jplh->cdef ? &own : &l->opacity, l->streams,
+                                  l->count, (size_t) index, map);
+}
+
+/* The layers a jclx defines, from number `first` on: first + r * L + j for
+ * the jplh j in replica r, whose creg names codestream Cmap(r, c) (T.801
+ * M.11.21): c below Ctop, the top-level jpch, else Cprev - Ctop + r * C + c,
+ * with Cprev the `previous` headers. With C 0 the layers of a creg are alike
+ * and one replica is checked, as in the reader. */
+static const char *cf_jclx_layers(const cf_layers *l, const unsigned char *data,
+                                  const hv_box *jclx, const hv_jclx *info, uint64_t first,
+                                  uint64_t top, uint64_t previous) {
+    static cf_header_state jplh;
+    hv_boxes it;
+    hv_box box;
+    const char *error;
+    size_t at;
+    uint64_t r, m;
+    hv_boxes_children(&it, data, jclx);
+    while (hv_boxes_next(&it, &box, &error, &at) == 1) {
+        if (box.type != HV_BOX_JPLH) continue;
+        if ((error = cf_jclx_header(data, &box, HV_BOX_JPLH, &jplh)) != NULL) return error;
+        cf_opct(data, &box, &jplh.h);
+        m = jplh.h.creg_entries != NULL && info->m > 1 && info->c == 0 ? 1 : info->m;
+        for (r = 0; r < m; ++r) {
+            const hv_creg_map map = { top, previous - top + r * info->c };
+            if ((error = cf_layer_channels(l, &jplh.h, first + r * info->l, map)) != NULL)
+                return error;
+        }
+        first++;
+    }
+    return NULL;
+}
+
 /* A JPX file's header boxes, T.800 I.5.3 and T.801 M.11.5 to M.11.7, in
  * the reader's order (hv_check_jpx_headers): MinV, rreq, where jp2h is,
  * what each header box holds, each codestream's header against its SIZ
  * (a linked codestream's SIZ is in another file), creg, the baseline
  * rules where the file lists 'jpxb', and the JP2 rules where it lists
  * 'jp2 '. */
-static const char *cf_jpx_headers(const Jp2Family *file, const hv_box_tree *tree) {
+static const char *cf_jpx_headers(const Jp2Family *file, const hv_box_tree *tree,
+                                  const unsigned char *data, size_t len) {
+    static cf_layers layers;
     static cf_header_state jp2h, jpch, jplh, first_jpch, first_jplh;
+    hv_boxes it;
+    hv_box box;
+    const char *error;
+    size_t at;
+    uint64_t layer = 0, headers;
     hv_ftyp ftyp = cf_ftyp_view(&file->boxes.arr[1].payload.u.ftyp);
     const Superbox *jp2h_box = NULL;
     const Codestream *first = NULL;
-    int i, j, stream = 0, jpchs = 0, jplhs = 0, cregs = 0, jpchs_read = 0;
+    int i, j, jpchs = 0, jplhs = 0, jpchs_read = 0;
     const char *r;
 
     /* T.801 M.8: MinV (the second box is ftyp, cf_check_family_). */
@@ -317,6 +470,9 @@ static const char *cf_jpx_headers(const Jp2Family *file, const hv_box_tree *tree
         (r = cf_superbox_header(jp2h_box, HV_BOX_JP2H, ftyp.jp2, &jp2h)) != NULL)
         return r;
 
+    memset(&layers, 0, sizeof layers);
+    if (jp2h_box != NULL) layers.defaults = &jp2h.h;
+
     /* In box order, as the reader: each jplh; codestream k against jpch k
      * (M.11.6; the counts agree, hv_rule_jpx), or only jp2h's defaults
      * when there is no jpch. */
@@ -329,7 +485,6 @@ static const char *cf_jpx_headers(const Jp2Family *file, const hv_box_tree *tree
         if (p->kind == TopPayload_jplh_PRESENT) {
             if ((r = cf_superbox_header(&p->u.jplh, HV_BOX_JPLH, 0, &jplh)) != NULL) return r;
             if (jplhs++ == 0) first_jplh = jplh;
-            cregs += jplh.h.creg > 0;
             continue;
         }
         if (p->kind != TopPayload_jp2c_PRESENT && p->kind != TopPayload_ftbl_PRESENT) continue;
@@ -340,21 +495,61 @@ static const char *cf_jpx_headers(const Jp2Family *file, const hv_box_tree *tree
         }
         if (jpchs > 0) {
             for (k = 0; k < file->boxes.nCount; ++k)
-                if (file->boxes.arr[k].payload.kind == TopPayload_jpch_PRESENT && seen++ == stream)
+                if (file->boxes.arr[k].payload.kind == TopPayload_jpch_PRESENT && seen++ == jpchs_read)
                     break;
-            if (k == file->boxes.nCount) break;     /* a j2cx or jclx holds the rest */
+            if (k == file->boxes.nCount) continue;  /* its header is in a jclx */
             if ((r = cf_superbox_header(&file->boxes.arr[k].payload.u.jpch, HV_BOX_JPCH, 0,
                                         &jpch)) != NULL)
                 return r;
             if (jpchs_read++ == 0) first_jpch = jpch;
             own = &jpch.h;
         }
-        r = hv_rule_codestream_header(own, jp2h_box ? &jp2h.h : NULL, siz, mct, 1);
-        if (r == NULL) r = hv_rule_jpx_ipr(own, jp2h_box ? &jp2h.h : NULL, tree->ipr);
+        r = hv_rule_codestream_header(own, layers.defaults, siz, mct, 1);
+        if (r == NULL) r = hv_rule_jpx_ipr(own, layers.defaults, tree->ipr);
+        if (r == NULL) r = cf_channels(&layers, own, len);
         if (r != NULL) return r;
-        stream++;
     }
-    if ((r = hv_rule_jpx_creg(jplhs, cregs)) != NULL) return r;
+    /* The other headers: of the codestreams of a j2cx at the top level, then
+     * in the jclx boxes. */
+    for (i = 0, j = 0; i < file->boxes.nCount; ++i) {
+        const TopPayload *p = &file->boxes.arr[i].payload;
+        if (p->kind != TopPayload_jpch_PRESENT || j++ < jpchs_read) continue;
+        if ((r = cf_superbox_header(&p->u.jpch, HV_BOX_JPCH, 0, &jpch)) != NULL ||
+            (r = cf_unread_stream(&layers, &jpch.h, tree, len)) != NULL)
+            return r;
+    }
+    hv_boxes_file(&it, data, len);
+    while (hv_boxes_next(&it, &box, &error, &at) == 1)
+        if (box.type == HV_BOX_JCLX &&
+            (r = cf_jclx_headers(&layers, data, len, &box, tree)) != NULL)
+            return r;
+    /* The channels of each layer, the file's boxes one by one with their
+     * bytes; without a jplh, of each codestream. */
+    if (jp2h_box != NULL) hv_rule_opacity(&jp2h.h, &layers.opacity);
+    headers = (uint64_t) jpchs;
+    hv_boxes_file(&it, data, len);
+    for (i = 0; hv_boxes_next(&it, &box, &error, &at) == 1; ++i) {
+        if (box.type == HV_BOX_JPLH) {
+            if ((r = cf_superbox_header(&file->boxes.arr[i].payload.u.jplh, HV_BOX_JPLH, 0,
+                                        &jplh)) != NULL)
+                return r;
+            cf_opct(data, &box, &jplh.h);
+            if ((r = cf_layer_channels(&layers, &jplh.h, layer++, (hv_creg_map) { 0, 0 })) != NULL)
+                return r;
+        } else if (box.type == HV_BOX_JCLX) {
+            const hv_jclx info = hv_rule_jclx(data, &box, tree);
+            if ((r = cf_jclx_layers(&layers, data, &box, &info, layer, (uint64_t) jpchs,
+                                    headers)) != NULL)
+                return r;
+            layer += info.m * info.l;
+            headers += info.m * info.c;
+        }
+    }
+    for (layer = 0; jplhs == 0 && jp2h_box != NULL && layer < layers.count; ++layer)
+        if ((r = hv_rule_layer_channels(NULL, &jp2h.h, &layers.opacity, layers.streams,
+                                        layers.count, (size_t) layer,
+                                        (hv_creg_map) { 0, 0 })) != NULL)
+            return r;
     if (ftyp.jpxb &&
         (r = hv_rule_jpxb_layer(jp2h_box ? &jp2h.h : NULL, jpchs_read ? &first_jpch.h : NULL,
                                 jplhs ? &first_jplh.h : NULL)) != NULL)
@@ -380,7 +575,7 @@ const char *cf_check_jpx(const Jp2Family *file, const unsigned char *data, size_
     if ((r = hv_rule_fragments(data, len, &tree,
                                cf_ftyp_view(&file->boxes.arr[1].payload.u.ftyp).jpxb, &at)) != NULL)
         return r;
-    return cf_jpx_headers(file, &tree);
+    return cf_jpx_headers(file, &tree, data, len);
 }
 
 /* ------------------------------------------------------------------------

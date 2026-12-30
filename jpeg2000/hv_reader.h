@@ -119,7 +119,9 @@ const char *hv_url_read(const uint8_t *buf, const hv_box *box,
  * jp2c, ftbl, mdat, jpch and jplh; the children of jp2h, jplh and jpch, in box
  * order; each codestream's header (its jpch over jp2h's defaults, T.801
  * M.11.6) against its SIZ where the codestream is embedded; creg in every
- * jplh or none (jpx.creg); in a baseline file (jpxb) its first layer's
+ * jplh or none (jpx.creg); the cdef of each layer, and the NCH of its opct,
+ * against the channels of its codestreams (hv_rule_layer_channels), with
+ * the layers and headers of jclx boxes; in a baseline file (jpxb) its first layer's
  * rules (hv_rule_jpxb_layer); and in a file that lists 'jp2 ' the JP2
  * rules on jp2h and the first codestream.
  * Both expect framing hv_boxes_next accepts at the top level. NULL, or the
@@ -270,8 +272,9 @@ typedef struct {
     hv_plt_mode mode;
     hv_zplt zplt;
     hv_plt_count count;
-    uint64_t sum;
-    uint32_t zeros;
+    uint64_t sum;           /* of the tile-part's entries, */
+    uint64_t packets;       /* how many are not zero, */
+    uint32_t zeros;         /* and how many are */
     uint16_t cached_byte; /* 256 until a one-byte entry has been decoded */
     uint8_t cached_value; /* a decoded one-byte Iplt is in 0..127 */
     const char *rule_error; /* deferred until structural decoding completes */
@@ -332,12 +335,11 @@ typedef struct {
     size_t tp_start, tp_end;
     int tp_cod, tp_qcd, plts;
     hv_plt_reader plt_reader;
-    int part_without_plt;   /* a tile-part header held no PLT */
-    int layout_override;    /* COC, POC or PPM in the main header, or COD,
-                             * COC, POC or PPT in a tile-part header */
     hv_segments segments;   /* the rules across segments (hv_rules.h) */
     hv_component *segment_components;   /* theirs, one per component
                                          * (allocated), NULL with HV_READ_JPIP or packet modes */
+    size_t record_room;     /* the allocated length of segments.records, in proportion to
+                             * the POC and COC segments of the tile-part headers */
     const char *error;
     size_t error_at;
 } hv_codestream;

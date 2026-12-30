@@ -54,8 +54,7 @@
 --   * Codestream Header boxes inside a Compositing Layer Extensions box, and
 --     codestreams inside a Multiple Codestream box, are outside the types;
 --     every jpch, jp2c and ftbl they read is top level, as the server
---     requires. The box tree rules place them, and the count of
---     codestreams against headers leaves a file with a j2cx or jclx out.
+--     requires. The box tree rules place and count them, on the bytes.
 --   * ICC profiles (colr METH 2, 3) are octets, which the restricted ICC
 --     rules read (colr.icc-*: the profile header and tag table, not the
 --     tags' data); so are the reserved fields of colr boxes with other
@@ -100,7 +99,7 @@ IMPORTS Codestream, Codestream-Profile FROM J2K-Codestream;
 --   lbl  0x6C626C20  uinf 0x75696E66  free 0x66726565
 -- jp2i (Intellectual Property, T.800 I.6) and creg (Codestream
 -- Registration, T.801 M.11.7.7) are opaque; their presence is what the
--- header rules count (ihdr.ipr, jpch.ipr, jpx.ipr, jpx.creg).
+-- header and box tree rules count (ihdr.ipr, jpch.ipr, jpx.ipr, jpx.creg).
 
 -- T.800 I.8 and T.801 M.12 require readers to skip box types they do not
 -- understand, so both layers admit every four-cc and decode unlisted types
@@ -671,7 +670,8 @@ END
 --     by source-box order. A file with no jpch box inherits its header
 --     information from jp2h and is unconstrained here. A file with a j2cx
 --     or jclx box (M.11.21, M.11.23), whose codestreams and headers M.11.6
---     counts too and the model does not read, is left out (layer 1).
+--     counts too, is counted by the box tree rules (layer 1): a jclx has M
+--     times its C headers, M from the codestreams when its jlxi has 0.
 --   DataReferences.references has exactly ndr elements (dtbl.ndr-count)
 --     and every one is url (dtbl.non-url).
 --   jp2c, jpch, ftbl and dtbl only at the top level, flst only in an ftbl,
@@ -712,8 +712,8 @@ END
 --     boxes it adds); a uinf holds a ulst, then a url (uinf.contents), a
 --     ulst NU UUIDs (ulst.nu-count), a uuid box a 16-byte UUID (uuid.id),
 --     and a url in a uinf (or a JPX file's dtbl) VERS and FLAG 0 and LOC
---     NUL-terminated at its end (url.version-flags, url.terminator,
---     box.extent).
+--     UTF-8, NUL-terminated at its end (url.version-flags,
+--     url.terminator, url.utf8, box.extent).
 --   JP2 (T.800): jp2c only at the top level (box.nested-jp2c), url only in
 --     a uinf (box.url-placement), and bpcc, colr, pclr, cmap, cdef and res
 --     only in jp2h, resc and resd only in res, ulst only in uinf
@@ -743,13 +743,27 @@ END
 --     dtbl.non-url); cgrp only in a jplh (cgrp.placement), colr only in
 --     jp2h or a cgrp (colr.placement), opct and creg only in a jplh, at
 --     most one each there, and no cdef with an opct (opct.placement,
---     opct.once, opct.cdef, creg.placement, creg.once), at most one pxfm
+--     opct.once, opct.cdef, creg.placement, creg.once), a creg
+--     of XS, YS and entries with XO < XS and YO < YS, each CDN a
+--     codestream, in a top-level jplh one at the top level (creg.extent,
+--     creg.denominator, creg.alignment, creg.codestream, M.11.7.7,
+--     M.11.21, M.11.23), an opct of Otyp 0
+--     or 1 alone or 2 with NCH values (opct.otyp, opct.length,
+--     M.11.7.6), at most one cgrp in a jplh (cgrp.once, M.11.7), without
+--     creg a codestream for each layer, of the top-level jplh and the
+--     M x L of each jclx (jplh.codestream, M.5.1.1, M.11.21), with one a
+--     creg in every jplh (jpx.creg, M.11.7), at most one pxfm
 --     in each jp2h or jplh (pxfm.once), cref only in a jpch, jplh or asoc
---     (cref.placement), at most one comp, copt its first box and nowhere
---     else (comp.once, comp.copt-first, copt.placement), inst only in comp
+--     (cref.placement), of Rtyp, not 'cref', and one flst (cref.contents,
+--     cref.nested, M.11.4), at most one comp, copt its first box and nowhere
+--     else (comp.once, comp.copt-first, copt.placement), a copt of 9
+--     bytes with a HEIGHT and WIDTH (copt.length, copt.size, Table M.37),
+--     an inst in a comp (comp.inst, M.11.10), inst only in comp
 --     or jclx (inst.placement, M.11.10.2), at most one drep,
 --     gtso only in it and once (drep.once, gtso.placement, gtso.once), two
---     or more boxes in an asoc (asoc.children), a lbl of UTF-8 without the
+--     or more boxes in an asoc (asoc.children), one or more 4-byte
+--     entries of Table M.42 in an nlst (nlst.length, nlst.entry,
+--     M.11.12), a lbl of UTF-8 without the
 --     characters M.11.13 excludes (lbl.characters), one flst in an ftbl
 --     (ftbl.one-flst), and a colr in jp2h or a cgrp (jpx.colr).
 --   A box inside a superbox framed as hv_boxes_next does not accept:
@@ -786,16 +800,19 @@ END
 --     EnumCS 19 (CIEJab), or none (colr.enumcs-length). When METH is 2, a
 --     restricted ICC profile (T.800 Table I.9): its header's size the
 --     PROFILE's and the signature 'acsp' (colr.icc-header), the input
---     class 'scnr' with the colourspace 'GRAY' or 'RGB ' (colr.icc-class),
+--     class 'scnr' or the display class 'mntr' (I.3.2) with the colourspace
+--     'GRAY' or 'RGB ' (colr.icc-class),
 --     the PCS 'XYZ ' (colr.icc-pcs), and the tags ICC.1:1998-09 requires of
---     the Monochrome Input or Three-Component Matrix-Based Input class in
+--     the Monochrome or Three-Component Matrix-Based profile of the class in
 --     its tag table, each within the profile (colr.icc-tags). JP2: PREC and
 --     APPROX 0 in every colr (colr.prec-approx, I.5.3.3). JP2, and the
 --     jp2h of a JPX file that lists 'jp2 ' (T.801 M.3.6): the first colr of
 --     jp2h METH 1 or 2 (colr.method) and, if 1, EnumCS 16, 17 or 18
 --     (colr.enumcs); a reader ignores a colr of another METH (I.5.3.3).
 --     JPX: APPROX 1 to 4 in every colr of METH 1 to 5 (colr.approx,
---     M.11.7.2), and no two enumerated and no two restricted ICC colr in
+--     M.11.7.2), EnumCS a value of Table M.25 or T.800 Table I.10
+--     (colr.enumcs), METHDAT not empty, at least the UUID of METH 4 and
+--     the 7 bytes of METH 5 (colr.methdat-length, M.11.7.3), and no two enumerated and no two restricted ICC colr in
 --     jp2h or in a cgrp
 --     (colr.one-method, M.11.7.1).
 --   cgrp (T.801 M.11.7.1), JPX only: at least one colr (cgrp.empty), each
@@ -808,8 +825,6 @@ END
 --     ihdr (its own, or jp2h's) has IPR 0 (jpch.ipr), and a codestream
 --     whose ihdr has IPR 1 has an IPR box, or a cref for one, in the file
 --     (jpx.ipr).
---   creg (T.801 M.11.7.7): if any jplh holds a creg, every jplh does
---     (jpx.creg).
 --   pclr: NE x NPC entries, each of its column's depth padded with zero
 --     bits to whole bytes (pclr.entries-length, pclr.padding; I.5.3.4).
 --   cmap: PCOL 0 when MTYP is 0 (cmap.pcol-zero).
@@ -825,13 +840,15 @@ END
 --   The header of each codestream: in a JP2 file jp2h; in a JPX file
 --     codestream k's jpch over jp2h's defaults (M.11.6), or jp2h alone when
 --     there is no jpch.
---     JP2: at least one colr (jp2h.colr); bpcc exactly when BPC is 255
---       (ihdr.bpcc); pclr exactly with cmap (header.pclr-cmap).
---     JPX: an ihdr in jpch or jp2h (jpch.ihdr); bpcc in the ihdr's own box
---       when BPC is 255 (ihdr.bpcc; M.11.5.1); pclr needs cmap and an MTYP
+--     JP2: at least one colr (jp2h.colr); pclr exactly with cmap
+--       (header.pclr-cmap).
+--     JPX: an ihdr in jpch or jp2h (jpch.ihdr); pclr needs cmap and an MTYP
 --       1 entry needs pclr (header.pclr-cmap).
---     Both: bpcc has NC entries (bpcc.count); cmap components below NC
---       (cmap.component) and palette columns below NPC
+--     Both: a bpcc in the ihdr's own box exactly when BPC is 255 (ihdr.bpcc;
+--       I.5.3.2, M.11.5.1), and none in a jpch over a jp2h ihdr of another
+--       BPC; over one of BPC 255 the jpch's bpcc replaces jp2h's (M.5.2.1);
+--       bpcc has NC entries (bpcc.count); cmap
+--       components below NC (cmap.component) and palette columns below NPC
 --       (cmap.palette-column).
 --     JP2, the channels: cdef channels below the channel count, cmap's or
 --       NC (cdef.channel); every channel and every colour is defined
@@ -840,7 +857,11 @@ END
 --       first colr's colourspace, where it gives one (cdef.asoc; Table
 --       I.18); with the codestream's multiple component transform, an RGB
 --       colourspace and R, G and B as channels 0, 1 and 2
---       (jp2.mct-colourspace).
+--       (jp2.mct-colourspace). Where the first colr gives the colours: no
+--       fewer channels than colours (colr.channels), cdef with more
+--       channels (cdef.missing) and none where the channels are the
+--       colours in order (cdef.redundant); unsigned colour channels for
+--       an enumerated colourspace (colr.signed; Table I.10).
 --     Against the codestream's SIZ (T.800 I.5.3.1, I.5.3.2), where the
 --       codestream is in the file: a T.800 codestream in a JP2 file
 --       (jp2.rsiz); HEIGHT = Ysiz - YOsiz (ihdr.height), WIDTH = Xsiz -
@@ -861,12 +882,28 @@ END
 --     jplh hold no header box of a type jp2h holds (jpxb.header-override;
 --     M.9.2.7); the first codestream's fragments are in the file, in order
 --     (jpxb.fragments; M.9.2.5).
---   Not checked: that cdef is absent when the channels are the colours in
---     order (I.5.3.6); opct against
---     cdef; the header of a linked codestream against the linked file's
---     SIZ; the boxes a cref stands for; the baseline rules on compositing
---     layers, codestreams and cross-references (M.9.2.2, M.9.2.3, M.9.2.6),
---     which need the creg and cref contents and T.801's marker segments;
+--   A JPX file's compositing layers, with those a jclx defines M times over
+--     (M.11.21): the cdef of a jplh, or without an opct jp2h's, describes
+--     channels of the layer (cdef.channel), opacity from unsigned ones
+--     (cdef.opacity-signed); the layer's channels are those of the
+--     codestreams of its creg in order, or of the codestream with the
+--     layer's number (M.5.1.2, M.11.7.5), as their headers give them, and as
+--     many as the NCH of a chroma-key opct (opct.channels; M.11.7.6).
+--     A file whose headers map the channels of a large default cmap over
+--     and over, in more than 2^24 steps beyond its bytes, is
+--     cdef.sign-limit: validation is incomplete, not a verdict. The creg
+--     of a jclx names codestreams Cmap(r, c) in its replica r: c below
+--     Ctop, else Cprev - Ctop + r * C + c (M.11.21); one past the last
+--     codestream leaves its layer unchecked, and more than 2^24 entries
+--     beyond the file's bytes, read again for each replica, are
+--     creg.replica-limit, likewise no verdict.
+--   Not checked: the CV values of an opct against the depths of the
+--     channels; the header of a linked codestream against the linked file's
+--     SIZ, and a header in a jclx, or of a codestream in a j2cx, against its
+--     codestream's; the boxes a cref stands for; the baseline rules on
+--     compositing layers, codestreams and cross-references (M.9.2.2,
+--     M.9.2.3, M.9.2.6), which need T.801's marker segments and the
+--     referenced boxes;
 --     J2P0 and J2P1 in a JP2 file's list (I.5.2), which restrict the first
 --     codestream to a profile; the contents of the XML and IPR boxes.
 --

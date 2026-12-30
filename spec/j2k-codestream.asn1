@@ -254,9 +254,9 @@ END
 --     PPT, CRG), and what the segments and the tile-part data come to
 --     across headers: standard layer only, listed at the end of
 --     j2k-headers.asn1 (hv_segments in ../jpeg2000/hv_rules.c).
---   Where a single unsubsampled tile with zero image and tile origins uses
---     COD without packet-layout overrides and every tile-part has PLT, the
---     nonzero Iplt count matches the packet count.
+--   The PLT segments of a tile's tile-parts list at most as many packets
+--     as its COD and COC lay out (B.6; fewer where its last packets are
+--     dropped, B.11): standard layer, plt.packet-count, in hv_segments.
 --
 -- Profile only:
 --   (Types, not rules: MainMarkerCode-Profile excludes COC, POC, PPM, the

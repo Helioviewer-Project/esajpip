@@ -29,8 +29,10 @@
 /* Transcodes the codestream in buf[start, end) and appends the result to
  * out. Precinct width and height exponents: 1 to 15 (2 to 32,768 samples).
  * HV_OUTPUT_JPIP requires serving geometry and main-header marker restrictions.
- * HV_OUTPUT_JPEG2000 also supports nonzero origins and subsampling; its
- * writer retains the standard validator's Rsiz declaration support limit.
+ * HV_OUTPUT_JPEG2000 also supports nonzero origins and subsampling where every
+ * XRsiz and YRsiz is a power of two, as RPCL requires (T.800 B.12.1.3; any
+ * other input is cod.progression-sampling); its writer retains the standard
+ * validator's Rsiz declaration support limit.
  * Input markers that are copied
  * or dropped have their framing checked, with their bodies left opaque.
  * Packet headers are checked by the Tier-2 reader, independently of PLT.

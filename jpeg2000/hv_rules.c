@@ -24,6 +24,7 @@ HV_DEFINE_DECODE(Ptlm_Wide)
 HV_DEFINE_DECODE(Zplm)
 HV_DEFINE_DECODE(Zppm)
 HV_DEFINE_DECODE(Zppt)
+HV_DEFINE_DECODE(Zplt)
 HV_DEFINE_DECODE(CrgEntry)
 HV_DEFINE_DECODE(Iplt)
 HV_DEFINE_DECODE(BoxHeader)
@@ -270,9 +271,11 @@ const char *hv_rule_plt_coverage(uint64_t sum, uint64_t data_size, uint64_t sops
 }
 
 const char *hv_rule_plt_packets(const hv_plt_count *count, uint64_t packets, int profile) {
-    if (packets == 0)
-        return profile ? "codestream.packet-count" : NULL;
-    if (profile && count->padding && count->packets < packets) return "plt.zero-length";
+    /* B.11: "any number of whole packets (in order) may be dropped", so
+     * the standard layer takes fewer entries than packets. */
+    if (!profile) return count->packets > packets ? "plt.packet-count" : NULL;
+    if (packets == 0) return "codestream.packet-count";
+    if (count->padding && count->packets < packets) return "plt.zero-length";
     if (count->packets != packets) return "plt.packet-count";
     return NULL;
 }
@@ -395,12 +398,12 @@ static const char *coc_segment(hv_segments *s, const uint8_t *body, size_t n) {
     if ((error = codeblock_profile(s, &style.spcoc)) != NULL) return error;
     if (in_main(s)) {
         k->main_coc = 1;
+        s->uniform = 0;
         set_coding(&k->coc, style.scoc.customPrecincts, &style.spcoc);
     } else {
         if (s->rsiz_profile == 1) return "codestream.profile-0";   /* main header only */
         touch(s, c);
-        k->tile_transform = (uint8_t)style.spcoc.transform;
-        k->tile_levels = (uint8_t)style.spcoc.levels;
+        set_coding(&k->tile_coc, style.scoc.customPrecincts, &style.spcoc);
     }
     k->coc_header = s->header;
     return NULL;
@@ -455,33 +458,59 @@ static const char *rgn_segment(hv_segments *s, const uint8_t *body, size_t n) {
     return NULL;
 }
 
+/* Whether the components' sampling allows a progression order (Table A.16):
+ * RPCL and PCRL (B.12.1.3, B.12.1.4: "To use this progression, XRsiz and
+ * YRsiz values shall be powers of two for each component"). */
+static int order_fits(const hv_segments *s, uint64_t progression) {
+    return s->dyadic || (progression != 2 && progression != 3);
+}
+
+/* The progression change at body + pos of a POC (Table A.32), with CEpoc 0
+ * as the 256 it stands for, and *used its bytes: -1 when it does not
+ * decode. */
+static int poc_change(const hv_segments *s, const uint8_t *body, size_t pos, size_t n,
+                      PocChange_Wide *change, size_t *used) {
+    if (s->wide) {
+        if (HV_DECODE_USED(PocChange_Wide, change, body, pos, n - pos, used) != 0) return -1;
+    } else {
+        PocChange p;
+        if (HV_DECODE_USED(PocChange, &p, body, pos, n - pos, used) != 0) return -1;
+        change->rspoc = p.rspoc;
+        change->cspoc = p.cspoc;
+        change->lyepoc = p.lyepoc;
+        change->repoc = p.repoc;
+        change->cepoc = p.cepoc;
+        change->ppoc = p.ppoc;
+    }
+    if (change->cepoc == 0) change->cepoc = 256;
+    return 0;
+}
+
 /* POC (A.6.6): whole progression changes, each ending above where it starts
- * (CEpoc 0 stands for 256); one POC in a header, and a tile that has one in
- * a later tile-part has one in its first. Profile 0: RSpoc and CSpoc 0 in
- * the first change. */
+ * (CEpoc 0 stands for 256), in an order the sampling allows; one POC in a
+ * header, and a tile that has one in a later tile-part has one in its
+ * first. Profile 0: RSpoc and CSpoc 0 in the first change. */
 static const char *poc_segment(hv_segments *s, const uint8_t *body, size_t n) {
     size_t pos = 0, used;
     int *once = in_main(s) ? &s->main_poc : &s->tile_poc;
     if ((*once)++) return "poc.once";
     if (n == 0) return decode_error;
     while (pos < n) {
-        uint64_t rs, cs, re, ce;
-        if (s->wide) {
-            PocChange_Wide p;
-            if (HV_DECODE_USED(PocChange_Wide, &p, body, pos, n - pos, &used) != 0)
-                return decode_error;
-            rs = p.rspoc; cs = p.cspoc; re = p.repoc; ce = p.cepoc;
-        } else {
-            PocChange p;
-            if (HV_DECODE_USED(PocChange, &p, body, pos, n - pos, &used) != 0)
-                return decode_error;
-            rs = p.rspoc; cs = p.cspoc; re = p.repoc; ce = p.cepoc;
-        }
-        if (re <= rs) return "poc.resolution";
-        if ((ce == 0 ? 256 : ce) <= cs) return "poc.component";
-        if (pos == 0 && s->rsiz_profile == 1 && (rs != 0 || cs != 0))
+        PocChange_Wide p;
+        if (poc_change(s, body, pos, n, &p, &used) != 0) return decode_error;
+        if (p.repoc <= p.rspoc) return "poc.resolution";
+        if (p.cepoc <= p.cspoc) return "poc.component";
+        if (!order_fits(s, p.ppoc)) return "poc.progression-sampling";
+        if (pos == 0 && s->rsiz_profile == 1 && (p.rspoc != 0 || p.cspoc != 0))
             return "codestream.profile-0";
         pos += used;
+    }
+    if (in_main(s)) {
+        s->poc = body;
+        s->poc_size = n;
+    } else {
+        s->tile_poc_body = body;
+        s->tile_poc_size = n;
     }
     if (!in_main(s)) {
         if (s->tpsot == 0) s->tile->flags |= HV_TILE_POC;
@@ -620,9 +649,26 @@ static void series_rewind(hv_series *series) {
     series->pos = 0;
 }
 
+static void series_clear(hv_series *series) {
+    memset(series->body, 0, series->end * sizeof *series->body);
+    memset(series->size, 0, series->end * sizeof *series->size);
+    series->end = 0;
+    series_rewind(series);
+}
+
+int hv_siz_dyadic(const hv_siz *siz) {
+    size_t c;
+    for (c = 0; c < siz->ncomponents; c++) {
+        const Component *k = &siz->components[c];
+        if ((k->xrsiz & (k->xrsiz - 1)) != 0 || (k->yrsiz & (k->yrsiz - 1)) != 0) return 0;
+    }
+    return 1;
+}
+
 void hv_segments_init(hv_segments *s, const hv_siz *siz, hv_component *components,
                       int profile) {
     const SizFixed *f = siz->fixed;
+    size_t c;
     memset(s, 0, sizeof *s);
     s->siz = siz;
     s->components = components;
@@ -632,6 +678,12 @@ void hv_segments_init(hv_segments *s, const hv_siz *siz, hv_component *component
     s->rsiz_profile = f->rsiz == 1 ? 1 : f->rsiz == 2 ? 2 : 0;
     s->grid = hv_tile_axis_count(f->xsiz, f->xtosiz, f->xtsiz) *
               hv_tile_axis_count(f->ysiz, f->ytosiz, f->ytsiz);
+    s->dyadic = profile || hv_siz_dyadic(siz);
+    s->uniform = 1;
+    for (c = 0; !profile && c < siz->ncomponents; c++) {
+        const Component *k = &siz->components[c];
+        s->uniform &= k->xrsiz == siz->components[0].xrsiz && k->yrsiz == siz->components[0].yrsiz;
+    }
 }
 
 const char *hv_segments_main(hv_segments *s, uint16_t code, const Cod *cod, const Qcd *qcd,
@@ -643,6 +695,8 @@ const char *hv_segments_main(hv_segments *s, uint16_t code, const Cod *cod, cons
     switch (code) {
     case HV_COD:
         set_coding(&s->cod, cod->scod.customPrecincts, &cod->spcod);
+        s->layers = (uint16_t)cod->sgcod.layers;
+        s->progression = (uint8_t)cod->sgcod.progression;
         s->cod_sop = (uint8_t)cod->scod.sopMarkers;
         s->cod_eph = (uint8_t)cod->scod.ephMarkers;
         s->mct = (uint8_t)cod->sgcod.mct;
@@ -688,12 +742,26 @@ typedef struct {
     unsigned transform, style, levels, coverage;
 } coding_class;
 
+static const hv_coding *main_coding(const hv_segments *s, uint32_t c) {
+    return s->components[c].main_coc ? &s->components[c].coc : &s->cod;
+}
+
+static uint32_t tile_layers(const hv_segments *s) {
+    return s->tile_cod ? s->tile_layers : s->layers;
+}
+
+static const hv_coding *component_coding(const hv_segments *s, uint32_t c) {
+    if (s->components[c].coc_header == s->header) return &s->components[c].tile_coc;
+    return s->tile_cod ? &s->tile_coding : main_coding(s, c);
+}
+
 static coding_class main_class(const hv_segments *s, uint32_t c) {
     const hv_component *k = &s->components[c];
+    const hv_coding *cd = main_coding(s, c);
     coding_class coding = {
-        k->main_coc ? k->coc.transform : s->cod.transform,
+        cd->transform,
         k->main_qcc ? k->qcc_style : s->qcd_style,
-        k->main_coc ? k->coc.levels : s->cod.levels,
+        cd->levels,
         k->main_qcc ? k->qcc_coverage : s->qcd_coverage
     };
     return coding;
@@ -716,14 +784,10 @@ static void count_class(uint64_t pairs[2][2], hv_quant_counts *quant,
 
 static coding_class tile_class(const hv_segments *s, uint32_t c) {
     const hv_component *k = &s->components[c];
+    const hv_coding *cd = component_coding(s, c);
     coding_class coding = main_class(s, c);
-    if (k->coc_header == s->header) {
-        coding.transform = k->tile_transform;
-        coding.levels = k->tile_levels;
-    } else if (s->tile_cod) {
-        coding.transform = s->tile_coding.transform;
-        coding.levels = s->tile_coding.levels;
-    }
+    coding.transform = cd->transform;
+    coding.levels = cd->levels;
     if (k->qcc_header == s->header) {
         coding.style = k->tile_qcc_style;
         coding.coverage = k->tile_qcc_coverage;
@@ -762,7 +826,7 @@ static const char *main_profile(hv_segments *s) {
         if (!(f->xtsiz == 128 && f->ytsiz == 128) && !one_tile) return p0;
         if (f->xosiz || f->yosiz || f->xtosiz || f->ytosiz) return p0;
         for (c = 0; c < n; c++) {
-            const hv_coding *cd = s->components[c].main_coc ? &s->components[c].coc : &s->cod;
+            const hv_coding *cd = main_coding(s, (uint32_t)c);
             unsigned r;
             if ((k[c].xrsiz != 1 && k[c].xrsiz != 2 && k[c].xrsiz != 4) ||
                 (k[c].yrsiz != 1 && k[c].yrsiz != 2 && k[c].yrsiz != 4))
@@ -843,6 +907,7 @@ const char *hv_segments_tile_part(hv_segments *s, hv_tile_count *tile, uint64_t 
     s->psot = length;
     s->tile_cod = s->tile_qcd = s->tile_poc = 0;
     memset(s->ppt_seen, 0, sizeof s->ppt_seen);
+    series_clear(&s->plt);
     s->touched = 0;
     if (s->tlm.end > 0 && (error = tlm_entry(s, isot, tpsot, length)) != NULL) return error;
     if (s->rsiz_profile == 1) {
@@ -859,6 +924,7 @@ const char *hv_segments_tile_part(hv_segments *s, hv_tile_count *tile, uint64_t 
 
 const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, const Qcd *qcd,
                              const uint8_t *body, size_t n) {
+    Zplt zplt;
     Zppt z;
     size_t used;
     if (s->profile) return NULL;
@@ -867,6 +933,8 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
         if (s->rsiz_profile == 1) return "codestream.profile-0";   /* main header only */
         s->tile_cod = 1;
         set_coding(&s->tile_coding, cod->scod.customPrecincts, &cod->spcod);
+        s->tile_layers = (uint16_t)cod->sgcod.layers;
+        s->tile_progression = (uint8_t)cod->sgcod.progression;
         s->tile_mct = (uint8_t)cod->sgcod.mct;
         s->tile->flags = (uint8_t)((s->tile->flags & ~(HV_TILE_SOP | HV_TILE_EPH)) | HV_TILE_COD |
                                    (cod->scod.sopMarkers ? HV_TILE_SOP : 0) |
@@ -882,6 +950,10 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
     case HV_QCC: return qcc_segment(s, body, n);
     case HV_RGN: return rgn_segment(s, body, n);
     case HV_POC: return poc_segment(s, body, n);
+    case HV_PLT:
+        if (HV_DECODE_USED(Zplt, &zplt, body, 0, n, &used) != 0 || n - used == 0)
+            return decode_error;
+        return series_add(&s->plt, zplt, body + used, n - used, "plt.zplt-index");
     case HV_PPT:
         /* A.7.5: Zppt once each in a header, then at least one byte (Lppt 4
          * to 65,535, Table A.39); not with PPM (A.7.4). */
@@ -897,6 +969,19 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
     }
 }
 
+/* The current tile on the reference grid (Equations B-7 to B-10). */
+typedef struct { hv_interval x, y; } tile_area;
+
+static tile_area current_tile(const hv_segments *s) {
+    const SizFixed *f = s->siz->fixed;
+    uint64_t nx = hv_tile_axis_count(f->xsiz, f->xtosiz, f->xtsiz);
+    tile_area t = {
+        hv_tile_axis_extent(f->xosiz, f->xsiz, f->xtosiz, f->xtsiz, s->isot % nx),
+        hv_tile_axis_extent(f->yosiz, f->ysiz, f->ytosiz, f->ytsiz, s->isot / nx)
+    };
+    return t;
+}
+
 /* Whether the current tile's packet headers are packed into PPM or PPT. */
 static int segments_packed(const hv_segments *s) {
     return s->ppm || (s->tile != NULL && (s->tile->flags & HV_TILE_PPT));
@@ -906,7 +991,8 @@ static int segments_packed(const hv_segments *s) {
  * tile-component's transform against its quantization (quant_fits), the
  * transform of components 0 to 2 under the multiple component transform
  * (G.2, G.3: the reversible one with the 5-3 filter, the irreversible one
- * with the 9-7), and Profile 1's LL resolution. The components the
+ * with the 9-7), the COD's progression order where no POC overrides it
+ * (A.6.6), and Profile 1's LL resolution. The components the
  * header sets are checked one by one, the others by the main header's
  * transform/style classes and level/coverage counts. */
 static const char *tile_coding(hv_segments *s) {
@@ -949,62 +1035,481 @@ static const char *tile_coding(hv_segments *s) {
         (tile_class(s, 0).transform != tile_class(s, 1).transform ||
          tile_class(s, 0).transform != tile_class(s, 2).transform))
         return "codestream.mct-transform";
+    if (!s->main_poc && !s->tile_poc &&
+        !order_fits(s, s->tile_cod ? s->tile_progression : s->progression))
+        return "cod.progression-sampling";
     if (s->rsiz_profile == 2) {
-        const SizFixed *f = s->siz->fixed;
-        uint64_t nx = hv_tile_axis_count(f->xsiz, f->xtosiz, f->xtsiz);
-        hv_interval x = hv_tile_axis_extent(f->xosiz, f->xsiz, f->xtosiz, f->xtsiz, s->isot % nx);
-        hv_interval y = hv_tile_axis_extent(f->yosiz, f->ysiz, f->ytosiz, f->ytsiz, s->isot / nx);
+        const tile_area t = current_tile(s);
         for (c = 0; c < s->siz->ncomponents && c < 4; c++)
-            if (!ll_fits(x.first, x.end, y.first, y.end, tile_class(s, c).levels)) return "codestream.profile-1";
+            if (!ll_fits(t.x.first, t.x.end, t.y.first, t.y.end, tile_class(s, c).levels))
+                return "codestream.profile-1";
     }
     return NULL;
 }
 
+static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+static uint64_t sat_mul(uint64_t a, uint64_t b) {
+    return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+/* What the checks that lay out tiles do at most in a codestream, in
+ * resolutions of tile-components: a header can declare 65,535 tiles of
+ * 16,384 components without data for them. Past it, they accept. */
+enum { LAYOUT_WORK_MAX = 1 << 24 };
+
+/* Counts the work: nonzero past the limit. */
+static int layout_work(hv_segments *s, uint64_t work) {
+    if (work > LAYOUT_WORK_MAX - s->layout_work) return -1;
+    s->layout_work += (uint32_t)work;
+    return 0;
+}
+
+/* The precincts of [first, end) of the reference grid, along one axis of
+ * resolution r of a component sampled by `sampling`, 2^pp wide there, with
+ * `level` = NL - r (Equations B-12 to B-16). */
+static uint64_t axis_precincts(hv_interval t, uint64_t sampling, unsigned level, unsigned pp) {
+    uint64_t first = hv_tile_axis_count(t.first, 0, sampling);
+    uint64_t end = hv_tile_axis_count(t.end, 0, sampling);
+    return hv_precinct_count(hv_resolution_coord(first, level), hv_resolution_coord(end, level),
+                             (uint64_t)1 << pp);
+}
+
+/* The precincts of resolution r of component c in the tile (B.6). */
+static uint64_t precincts(const hv_segments *s, const tile_area *t, uint32_t c, unsigned r) {
+    const Component *k = &s->siz->components[c];
+    const hv_coding *cd = component_coding(s, c);
+    unsigned pp = cd->custom ? cd->precincts[r] : 0xFF;
+    if (t->x.end <= t->x.first || t->y.end <= t->y.first) return 0;
+    return sat_mul(axis_precincts(t->x, k->xrsiz, cd->levels - r, pp & 15),
+                   axis_precincts(t->y, k->yrsiz, cd->levels - r, pp >> 4));
+}
+
+/* The packets of the current tile at the end of its first tile-part's
+ * header: each layer of each precinct of each resolution of each component
+ * (B.6, B.9, Equations B-7 to B-16), under the coding COD and COC give it.
+ * A POC orders them and does not add any. Saturates at UINT64_MAX, which
+ * also stands for a tile past LAYOUT_WORK_MAX, and for a codestream with
+ * T.801 extensions, whose decompositions may differ: no limit. */
+static uint64_t tile_packets(hv_segments *s) {
+    const tile_area t = current_tile(s);
+    int uniform = s->uniform && s->touched == 0;
+    uint32_t c, n = uniform ? 1 : (uint32_t)s->siz->ncomponents;
+    uint64_t total = 0;
+    if (part2_rsiz(s->siz->fixed->rsiz)) return UINT64_MAX;
+    for (c = 0; c < n; c++) {
+        unsigned r, levels = component_coding(s, c)->levels;
+        if (layout_work(s, levels + 1) != 0) return UINT64_MAX;
+        for (r = 0; r <= levels; r++)
+            total = sat_add(total, precincts(s, &t, c, r));
+    }
+    if (uniform) total = sat_mul(total, s->siz->ncomponents);
+    return sat_mul(total, tile_layers(s));
+}
+
+/* The most component resolutions to check against POCs, past one for each
+ * byte of the codestream: the packets of a tile that is not cut short take
+ * a byte each, so that no complete codestream comes to the limit, only a
+ * header of many tiles and components with little data for them. All the
+ * codestream's bytes, those after the tile checked too: the order of the
+ * tiles does not count. */
+enum { POC_WORK_MAX = 1 << 24 };
+
+/* Notes the progression changes of a tile's POC (Equation B-21) in the
+ * components' `reach`. A volume starts at layer 0, so a resolution of a
+ * component has all its packets covered just when one change holding it
+ * ends at the last layer or above: the others are left out. */
+static void poc_changes(hv_segments *s, const uint8_t *body, size_t n, uint32_t layers) {
+    uint32_t count = (uint32_t)s->siz->ncomponents;
+    size_t pos, used;
+    unsigned r;
+    PocChange_Wide p;
+    for (pos = 0; pos < n && poc_change(s, body, pos, n, &p, &used) == 0; pos += used) {
+        uint16_t end = (uint16_t)(p.cepoc < count ? p.cepoc : count);
+        if (p.lyepoc < layers || p.cspoc >= count) continue;
+        for (r = (unsigned)p.rspoc; r < p.repoc; r++)
+            if (s->components[p.cspoc].reach[r] < end) s->components[p.cspoc].reach[r] = end;
+    }
+}
+
+static void poc_reset(hv_segments *s) {
+    size_t c;
+    for (c = 0; c < s->siz->ncomponents; c++)
+        memset(s->components[c].reach, 0, sizeof s->components[c].reach);
+}
+
+/* Counts the check of one component's resolutions, 0 to `levels`:
+ * poc.coverage-limit past POC_WORK_MAX: the validation is incomplete. */
+static const char *poc_work(hv_segments *s, unsigned levels) {
+    s->poc_work += levels + 1;
+    return s->poc_work > POC_WORK_MAX + s->size ? "poc.coverage-limit" : NULL;
+}
+
+/* The packets of the current tile against the changes noted in `reach`
+ * (A.6.6: "the progression of every packet in the codestream (or for that
+ * tile of the codestream) shall be defined in one or more POC marker
+ * segments"; B.12.3): one pass over the components, whatever the changes
+ * and however they repeat. */
+static const char *poc_coverage(hv_segments *s) {
+    const tile_area t = current_tile(s);
+    uint16_t reach[33] = {0};       /* the furthest end of the changes from component c or before */
+    const char *error;
+    uint32_t c;
+    unsigned r;
+    for (c = 0; c < s->siz->ncomponents; c++) {
+        const uint16_t *from = s->components[c].reach;
+        unsigned levels = component_coding(s, c)->levels;
+        if ((error = poc_work(s, levels)) != NULL) return error;
+        for (r = 0; r < 33; r++)
+            if (reach[r] < from[r]) reach[r] = from[r];
+        for (r = 0; r <= levels; r++)
+            if (reach[r] <= c && precincts(s, &t, c, r) != 0) return "poc.coverage";
+    }
+    return NULL;
+}
+
+static void raise_to(uint16_t *value, uint64_t to) {
+    if (*value < to) *value = (uint16_t)to;
+}
+
+/* The node i, 1 to 2 Csiz - 1, of the tree over the components (poc_cover):
+ * component c is node Csiz + c, and node i is above 2i and 2i + 1. */
+static uint16_t *cover_node(const hv_segments *s, size_t i) {
+    return s->components[i / 2].cover[i % 2];
+}
+
+/* Raises the layers of node i in the resolutions of the change p. */
+static void cover_change(const hv_segments *s, size_t i, const PocChange_Wide *p) {
+    unsigned r;
+    for (r = (unsigned)p->rspoc; r < p->repoc; r++)
+        raise_to(&cover_node(s, i)[r], p->lyepoc);
+}
+
+/* The layers the main header's POC covers, from layer 0 on, in each
+ * resolution of each component: the furthest LYEpoc of the changes that
+ * hold it. A change raises the few nodes that make up its components, and
+ * the nodes then pass theirs down. Read once, for the tiles of any number of
+ * layers. Then the least of them, over the resolutions of the main header's
+ * coding, and over the resolutions 0 to r of all components for each r, for
+ * a tile's COD. */
+static void poc_cover(hv_segments *s) {
+    size_t n = s->siz->ncomponents, i, pos, used;
+    unsigned r;
+    PocChange_Wide p;
+    for (i = 0; i < n; i++) memset(s->components[i].cover, 0, sizeof s->components[i].cover);
+    for (pos = 0; pos < s->poc_size && poc_change(s, s->poc, pos, s->poc_size, &p, &used) == 0;
+         pos += used) {
+        size_t first = n + (size_t)p.cspoc, end = n + (size_t)(p.cepoc < n ? p.cepoc : n);
+        for (; first < end; first /= 2, end /= 2) {
+            if (first % 2 != 0) cover_change(s, first++, &p);
+            if (end % 2 != 0) cover_change(s, end - 1, &p);
+        }
+    }
+    for (i = 2; i < 2 * n; i++)
+        for (r = 0; r < 33; r++) raise_to(&cover_node(s, i)[r], cover_node(s, i / 2)[r]);
+    s->poc_least = UINT16_MAX;
+    memset(s->poc_least_to, 0xFF, sizeof s->poc_least_to);
+    for (i = 0; i < n; i++) {
+        const uint16_t *layers = cover_node(s, n + i);
+        unsigned levels = main_coding(s, (uint32_t)i)->levels;
+        uint16_t least = UINT16_MAX;
+        for (r = 0; r < 33; r++) {
+            if (least > layers[r]) least = layers[r];
+            if (s->poc_least_to[r] > least) s->poc_least_to[r] = least;
+            if (r == levels && s->poc_least > least) s->poc_least = least;
+        }
+    }
+}
+
+/* Whether the main header's POC covers `layers` layers in all resolutions
+ * of all components of the current tile, those without precincts too: no
+ * pass over the components, but for those with a COC in the tile's header. */
+static int main_poc_covers(const hv_segments *s, uint32_t layers) {
+    uint32_t c;
+    unsigned r;
+    if (layers > (s->tile_cod ? s->poc_least_to[s->tile_coding.levels] : s->poc_least)) return 0;
+    for (c = s->touched; c != 0; c = s->components[c - 1].next)
+        for (r = 0; r <= component_coding(s, c - 1)->levels; r++)
+            if (cover_node(s, s->siz->ncomponents + c - 1)[r] < layers) return 0;
+    return 1;
+}
+
+/* A tile without a POC, at the end of its first tile-part's header,
+ * against the main header's, whatever the tiles before it. */
+static const char *main_poc_coverage(hv_segments *s) {
+    const tile_area t = current_tile(s);
+    const uint32_t layers = tile_layers(s);
+    const char *error;
+    uint32_t c;
+    unsigned r;
+    if (!s->poc_covered) poc_cover(s);
+    s->poc_covered = 1;
+    if (main_poc_covers(s, layers)) return NULL;
+    for (c = 0; c < s->siz->ncomponents; c++) {
+        const uint16_t *cover = cover_node(s, s->siz->ncomponents + c);
+        unsigned levels = component_coding(s, c)->levels;
+        if ((error = poc_work(s, levels)) != NULL) return error;
+        for (r = 0; r <= levels; r++)
+            if (cover[r] < layers && precincts(s, &t, c, r) != 0) return "poc.coverage";
+    }
+    return NULL;
+}
+
+size_t hv_segments_records(const hv_segments *s) {
+    size_t n = 2;                   /* the tile, and its POC */
+    uint32_t c;
+    if (!s->tile_poc || part2_rsiz(s->siz->fixed->rsiz)) return 0;
+    if (s->tpsot != 0) return 1;
+    for (c = s->touched; c != 0; c = s->components[c - 1].next)
+        n += s->components[c - 1].coc_header == s->header;
+    return n;
+}
+
+/* A record of the current tile, after its first, which tile->poc gives. */
+static hv_poc_record *add_record(hv_segments *s, uint16_t code) {
+    hv_poc_record *record = &s->records[s->nrecords++], *first;
+    memset(record, 0, sizeof *record);
+    record->code = code;
+    if (s->tile->poc == 0) {
+        s->tile->poc = (uint32_t)s->nrecords;
+    } else {
+        first = &s->records[s->tile->poc - 1];
+        record->next = first->next;
+        first->next = (uint32_t)s->nrecords;
+    }
+    return record;
+}
+
+/* Keeps the POC of the current tile-part's header, and with the first of
+ * the tile what else its coverage takes, for tile_poc_coverage. */
+static void keep_poc(hv_segments *s) {
+    hv_poc_record *record;
+    uint32_t c;
+    if (hv_segments_records(s) == 0) return;
+    if (s->tpsot == 0) {
+        record = add_record(s, HV_SOT);
+        record->index = (uint16_t)s->isot;
+        record->layers = (uint16_t)tile_layers(s);
+        record->cod = (uint8_t)s->tile_cod;
+        record->levels = s->tile_coding.levels;
+        for (c = s->touched; c != 0; c = s->components[c - 1].next)
+            if (s->components[c - 1].coc_header == s->header) {
+                record = add_record(s, HV_COC);
+                record->index = (uint16_t)(c - 1);
+                record->levels = s->components[c - 1].tile_coc.levels;
+            }
+    }
+    record = add_record(s, HV_POC);
+    record->body = s->tile_poc_body;
+    record->size = (uint16_t)s->tile_poc_size;
+}
+
+/* The tiles with POCs of their own, at EOC: the levels and layers of each,
+ * as at the end of its first tile-part's header, and all its POCs. */
+static const char *tile_poc_coverage(hv_segments *s) {
+    size_t i;
+    for (i = 0; i < s->nrecords; i++) {
+        const hv_poc_record *tile = &s->records[i], *record;
+        const char *error;
+        uint32_t next;
+        if (tile->code != HV_SOT) continue;
+        s->header++;                /* of no COC yet */
+        s->isot = tile->index;
+        s->tile_cod = tile->cod;
+        s->tile_coding.levels = tile->levels;
+        poc_reset(s);
+        for (next = tile->next; next != 0; next = record->next) {
+            record = &s->records[next - 1];
+            if (record->code == HV_COC) {
+                s->components[record->index].coc_header = s->header;
+                s->components[record->index].tile_coc.levels = record->levels;
+            } else {
+                poc_changes(s, record->body, record->size, tile->layers);
+            }
+        }
+        if ((error = poc_coverage(s)) != NULL) return error;
+    }
+    return NULL;
+}
+
+/* The packets of a tile-part's data, one after another, by its PLT. */
+typedef struct {
+    hv_series *plt;                 /* NULL: no PLT, and only `ephs` is used */
+    int outside;                    /* the lengths leave out the SOP markers */
+    int packed, headers;            /* packed packet headers; an EPH in each packet */
+    size_t size;                    /* of the data */
+    size_t start, end;              /* the current packet, */
+    uint64_t count;                 /* and the packets up to it */
+    int ephs;                       /* in it, or without a PLT since the last SOP */
+} packet_walk;
+
+/* The next length of the PLT: 0, or -1 after the last. */
+static int plt_length(hv_series *plt, uint64_t *length) {
+    return series_next(plt) != 0 ||
+           hv_rule_packet_length(plt->body[plt->z], &plt->pos, plt->size[plt->z], 0,
+                                 length) != NULL ? -1 : 0;
+}
+
+/* To the next packet, which begins at `start`. Every packet with another
+ * after it is whole (B.11), with its EPH. A zero length is a packet only
+ * where the headers are packed, else padding (HV_READ_PADDED). */
+static const char *next_packet(packet_walk *w, size_t start) {
+    uint64_t length;
+    if (w->headers && w->count != 0 && !w->ephs) return "codestream.eph-missing";
+    do {
+        if (plt_length(w->plt, &length) != 0 || length > w->size - start) return "plt.coverage";
+    } while (length == 0 && !w->packed);
+    w->start = start;
+    w->end = start + (size_t)length;
+    w->count++;
+    w->ephs = 0;
+    return NULL;
+}
+
+/* To the packet of the SOP at `at`, which is in front of it (A.8.1). */
+static const char *sop_packet(packet_walk *w, size_t at) {
+    const char *error;
+    while (w->outside ? w->end < at : w->end <= at)
+        if ((error = next_packet(w, w->end)) != NULL) return error;
+    if (w->outside) return w->end != at ? "sop.position" : next_packet(w, at + 6);
+    return w->start != at || w->end - at < 6 ? "sop.position" : NULL;
+}
+
 /* The SOP and EPH markers in the data (A.8), which the coded data cannot
  * imitate (C.3.4: a byte above 0x8F after 0xFF is a marker; B.10.1 and
- * D.4's NOTE keep the packet headers and the coded data from making one):
+ * D.4's NOTE keep the packet headers and the coded data from making one).
+ *
  * SOP only where the tile's COD signals it (A.6.1), with Lsop 4 (Table
- * A.40); EPH only where the COD signals it and the packet headers are in
- * the data (A.8.2). *sops the SOP markers. */
-static const char *markers_in_data(const hv_segments *s, const uint8_t *data, size_t n,
-                                   uint64_t *sops) {
-    int cod = s->tile->flags & HV_TILE_COD;
-    int sop = cod ? (s->tile->flags & HV_TILE_SOP) != 0 : s->cod_sop;
-    int eph = cod ? (s->tile->flags & HV_TILE_EPH) != 0 : s->cod_eph;
+ * A.40), in front of a packet of the PLT, and Nsop the packet's index in the
+ * tile, mod 65,536 (A.8.1). A packet may have no SOP and still counts. The
+ * PLT counts them, and so do the EPH markers, one in each. Without either,
+ * the index is known only at the start of the tile's data, and with packed
+ * headers it never is: a packet without a body leaves nothing in the data,
+ * and PLTs without its zero length exist (hv_rewrite leaves zeros out).
+ * There, the index is the least that Nsop can stand for, past the packets
+ * known to be before it: those of the PLT, the last SOP's, and one that
+ * begins a tile-part without an SOP (B.11: tile-parts divide at packets).
+ * It is a packet of the tile.
+ *
+ * EPH only where the COD signals it and the packet headers are in the data,
+ * and there one in each packet (A.8.2). The headers are not read here:
+ * packets show by the PLT, or else by an SOP or the end of the tile-part.
+ * Only the last packet of a tile may be cut short (B.11), before its EPH.
+ *
+ * No other code from 0xFF90 to 0xFFFF: a packet header and the bytes of a
+ * code-block do not end in 0xFF (B.10.1, B.10.7) and hold none (B.10.1,
+ * C.3.4), so neither does a tile-part's data, but where the tile is cut
+ * there. Those are left alone in a codestream with T.801 extensions, whose
+ * coding is not known here.
+ *
+ * *sops the SOP markers. */
+static const char *markers_in_data(hv_segments *s, const uint8_t *data, size_t n,
+                                   const hv_tile_plt *plt, uint64_t *sops) {
+    hv_tile_count *t = s->tile;
+    int cod = t->flags & HV_TILE_COD;
+    int sop = cod ? (t->flags & HV_TILE_SOP) != 0 : s->cod_sop;
+    int eph = cod ? (t->flags & HV_TILE_EPH) != 0 : s->cod_eph;
+    int packed = segments_packed(s), headers = eph && !packed;
+    int known = !(t->flags & HV_TILE_UNCOUNTED) && !packed;     /* t->next, mod 65,536 */
+    uint64_t first = t->next;                       /* the first packet of the PLT */
+    packet_walk w = {&s->plt, plt->sum != n, packed, headers, n, 0, 0, 0, 0};
     const uint8_t *p = data, *end = data + n;
+    const char *error;
     *sops = 0;
+    /* Not by a PLT whose sum is wrong (plt.coverage), nor where a packet of
+     * length 0 may have an SOP. */
+    if (plt->segments == 0 ||
+        (w.outside && (packed || !sop || plt->sum > n || (n - plt->sum) % 6 != 0)))
+        w.plt = NULL;
+    if (n != 0) {
+        if (t->flags & HV_TILE_NO_EPH) return "codestream.eph-missing";
+        if (t->flags & HV_TILE_FF) return "codestream.marker-in-data";
+        if (w.plt == NULL && !headers && !(n >= 2 && data[0] == 0xFF && data[1] == 0x91))
+            t->next++;
+    }
     while (p < end && (p = memchr(p, 0xFF, (size_t)(end - p))) != NULL && end - p >= 2) {
+        size_t at = (size_t)(p - data);
         if (p[1] == 0x91) {
+            uint64_t nsop, least, skipped;
+            int exact = known && (w.plt != NULL || headers || at == 0);
             if (!sop) return "codestream.sop-unsignalled";
             if (end - p < 6 || p[2] != 0 || p[3] != 4) return "sop.length";
+            nsop = (uint64_t)p[4] << 8 | p[5];
+            if (w.plt != NULL) {
+                if ((error = sop_packet(&w, at)) != NULL) return error;
+            } else if (headers && at != 0 && !w.ephs) {
+                return "codestream.eph-missing";
+            }
+            least = w.plt != NULL ? first + w.count - 1 : t->next;
+            skipped = (nsop - least) & 0xFFFF;
+            if ((exact && skipped != 0) || least >= t->packets || skipped >= t->packets - least)
+                return "sop.sequence";
+            if (w.plt != NULL) {
+                first += skipped;
+                known = !packed;
+            } else if (!headers) {
+                t->next = least + skipped + 1;
+            }
+            w.ephs = 0;
             (*sops)++;
             p += 6;
             continue;
         }
         if (p[1] == 0x92) {
-            if (segments_packed(s)) return "codestream.eph-in-data";
+            if (packed) return "codestream.eph-in-data";
             if (!eph) return "codestream.eph-unsignalled";
+            if (w.plt != NULL) {
+                while (w.end <= at)
+                    if ((error = next_packet(&w, w.end)) != NULL) return error;
+                if (w.end - at < 2) return "codestream.eph-missing";
+                if (w.ephs) return "codestream.eph-repeated";
+            } else {
+                t->next++;
+            }
+            w.ephs = 1;
+        } else if (p[1] >= 0x90 && !part2_rsiz(s->siz->fixed->rsiz)) {
+            return "codestream.marker-in-data";
         }
         p++;
     }
+    if (w.plt != NULL) {
+        while (headers && w.end < n)
+            if ((error = next_packet(&w, w.end)) != NULL) return error;
+        t->next = first + plt->packets + plt->zeros;
+    } else if (!headers && n != 0) {
+        known = 0;
+    }
+    t->flags = (uint8_t)((t->flags & ~HV_TILE_UNCOUNTED) | (known ? 0 : HV_TILE_UNCOUNTED));
+    if (headers && n != 0 && !w.ephs) t->flags |= HV_TILE_NO_EPH;
+    /* A lone 0xFF at the end; that of an SOP's Nsop is behind p. */
+    if (p != NULL && p < end && !part2_rsiz(s->siz->fixed->rsiz)) t->flags |= HV_TILE_FF;
     return NULL;
 }
 
-const char *hv_segments_data(hv_segments *s, const uint8_t *data, size_t n, unsigned plts,
-                             uint64_t plt_sum, uint64_t plt_zeros) {
+const char *hv_segments_data(hv_segments *s, const uint8_t *data, size_t n,
+                             const hv_tile_plt *plt) {
     const char *error;
     uint64_t sops = 0;
     if (!s->profile) {
-        if (s->tpsot == 0 && (error = tile_coding(s)) != NULL) return error;
-        if (plt_zeros != 0 && !segments_packed(s)) return "plt.zero-length";
-        if ((error = markers_in_data(s, data, n, &sops)) != NULL) return error;
+        if (s->tpsot == 0) {
+            if ((error = tile_coding(s)) != NULL) return error;
+            if (!s->tile_poc && s->poc != NULL && !part2_rsiz(s->siz->fixed->rsiz) &&
+                (error = main_poc_coverage(s)) != NULL)
+                return error;
+            s->tile->packets = tile_packets(s);
+        }
+        keep_poc(s);
+        if (plt->zeros != 0 && !segments_packed(s)) return "plt.zero-length";
+        if ((error = markers_in_data(s, data, n, plt, &sops)) != NULL) return error;
     }
     /* A.7.3: the PLT entries of a tile-part list every packet in it. Where
      * its COD allows SOP markers, T.800 does not say whether a packet's
      * length counts the SOP before it; either sum is taken. */
-    if (plts != 0 && (error = hv_rule_plt_coverage(plt_sum, n, sops)) != NULL)
+    if (plt->segments != 0 && (error = hv_rule_plt_coverage(plt->sum, n, sops)) != NULL)
         return error;
     if (s->profile) return NULL;
+    s->tile->listed.packets += plt->packets + plt->zeros;
+    if ((error = hv_rule_plt_packets(&s->tile->listed, s->tile->packets, 0)) != NULL)
+        return error;
     if (s->plm.end > 0) {
         int nplm;
         uint64_t sum, zeros;
@@ -1033,7 +1538,7 @@ const char *hv_segments_end(hv_segments *s) {
     if (s->plm.used != s->plm.runs) return "plm.tile-parts";
     if (s->ppm_series.used != s->ppm_series.runs) return "ppm.tile-parts";
     if (s->first_parts != s->grid) return "codestream.tile-count";
-    return NULL;
+    return tile_poc_coverage(s);
 }
 
 /* ------------------------------------------------------------------------
@@ -1179,7 +1684,7 @@ typedef struct {
     uint32_t type;
     uint32_t first;             /* the type of its first child */
     int children;
-    int opct, creg, pxfm, cdef, flst;  /* children of these types */
+    int opct, creg, pxfm, cdef, flst, inst, cgrp;  /* children of these types */
     /* A j2cx (M.11.23, M.11.24): its j2ci's Ncs and Ltbl, the codestreams
      * of its sub-boxes, whether an mdat or free has come (tail), the last
      * codestream sub-box so far, and the first one Ltbl does not describe
@@ -1202,7 +1707,15 @@ typedef struct {
     int signatures, ftyps, comps, dreps, gtsos, colrs;
     int top_codestream;                 /* a top-level jp2c */
     int top_baseline;                   /* a jp2c, ftbl, mdat, jpch or jplh, at any depth */
-    int top_jpch, top_jplh, top_streams, cregs;   /* top_streams: top-level jp2c, ftbl */
+    int top_jpch, top_jplh, top_streams;    /* top_streams: top-level jp2c, ftbl */
+    int jplhs, cregs;                   /* at any level, and those of the first */
+    size_t jplh_at;                     /* the first jplh */
+    uint64_t sub_streams;               /* the codestreams of the j2cx boxes */
+    uint64_t sub_headers;               /* M times C of each jclx */
+    uint64_t sub_layers;                /* M times L of each */
+    uint64_t open_headers, open_layers; /* the C and L of a jclx with M 0: the last (M.11.22) */
+    uint32_t cdn;                       /* the largest CDN of the cregs in top-level jplh */
+    size_t cdn_at;                      /* its creg */
     size_t jclx_at;                     /* the first top-level jclx */
     const char *jclx_last;              /* a rule for the last jclx only (M.11.22) */
     size_t jclx_last_at;
@@ -1217,9 +1730,9 @@ static int tree_superbox(const tree_walk *w, uint32_t type) {
     return hv_is_superbox(type) || type == HV_BOX_DTBL;
 }
 
-/* M.11.13: a Label box's string, UTF-8 without the characters it
- * excludes. */
-static int label_ok(const uint8_t *s, size_t n) {
+/* Whether the n bytes at s are UTF-8, and in a Label box's string (M.11.13)
+ * without the characters it excludes. */
+static int utf8_ok(const uint8_t *s, size_t n, int label) {
     size_t i = 0;
     while (i < n) {
         uint32_t c = s[i], min;
@@ -1235,12 +1748,69 @@ static int label_ok(const uint8_t *s, size_t n) {
             c = c << 6 | (s[i + k] & 0x3F);
         }
         if (c < min || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0;
-        if (c <= 0x1F || (c >= 0x7F && c <= 0x9F) || c == '/' || c == ';' || c == '?' ||
-            c == ':' || c == '#')
+        if (label && (c <= 0x1F || (c >= 0x7F && c <= 0x9F) || c == '/' || c == ';' ||
+                      c == '?' || c == ':' || c == '#'))
             return 0;
         i += more + 1;
     }
     return 1;
+}
+
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint32_t be16(const uint8_t *p) {
+    return (uint32_t)p[0] << 8 | p[1];
+}
+
+/* The n bytes of an opct (T.801 M.11.7.6): Otyp 0 or 1 alone, or 2 with
+ * NCH, the channels, and a chroma-key value of each, 1 to 38 bits in whole
+ * bytes. */
+static const char *opct(const uint8_t *p, size_t n) {
+    if (n == 0) return "opct.length";
+    if (p[0] > 2) return "opct.otyp";
+    if (p[0] < 2) return n == 1 ? NULL : "opct.length";
+    return n < 2 || p[1] == 0 || n - 2 < p[1] || n - 2 > (size_t)5 * p[1] ? "opct.length" : NULL;
+}
+
+const char *hv_rule_creg(const uint8_t *buf, const hv_box *creg, size_t *at) {
+    const uint8_t *p = buf + creg->payload;
+    size_t n = creg->end - creg->payload, i;
+    *at = creg->start;
+    if (n < 4 + HV_CREG_ENTRY || (n - 4) % HV_CREG_ENTRY != 0) return "creg.extent";
+    if (be16(p) == 0 || be16(p + 2) == 0) return "creg.denominator";
+    for (i = 4; i < n; i += HV_CREG_ENTRY)
+        if (p[i + 4] >= be16(p) || p[i + 5] >= be16(p + 2)) {
+            *at = creg->payload + i;
+            return "creg.alignment";
+        }
+    return NULL;
+}
+
+/* The Fragment List box of the cref c (T.801 M.11.4): after Rtyp, the rest
+ * of it. 0, or -1. */
+static int cref_flst(const uint8_t *buf, const hv_box *c, hv_box *flst) {
+    hv_box rest = *c;
+    hv_boxes it;
+    const char *error;
+    size_t at;
+    if (c->end - c->payload < HV_FIXED(CrefType)) return -1;
+    rest.payload += HV_FIXED(CrefType);
+    hv_boxes_children(&it, buf, &rest);
+    return hv_boxes_next(&it, flst, &error, &at) == 1 && flst->type == HV_BOX_FLST &&
+           flst->end == c->end ? 0 : -1;
+}
+
+/* The n bytes of an nlst (T.801 M.11.12, Table M.42): 4-byte entries, each
+ * the rendered result (0), a codestream (01, its number in 3 bytes) or a
+ * compositing layer (02). */
+static const char *nlst(const uint8_t *p, size_t n) {
+    size_t i;
+    if (n == 0 || n % 4 != 0) return "nlst.length";
+    for (i = 0; i < n; i += 4)
+        if (p[i] > 2 || (p[i] == 0 && be32(p + i) != 0)) return "nlst.entry";
+    return NULL;
 }
 
 /* A url box in a uinf or, in a JPX file, a dtbl (T.800 I.7.3.2, T.801
@@ -1252,7 +1822,9 @@ static const char *uinf_url(const uint8_t *buf, const hv_box *box) {
     if (HV_DECODE_USED(UrlHeader, &h, buf, box->payload, n, &used) != 0)
         return n < HV_FIXED(UrlHeader) ? "url.terminator" : "url.version-flags";
     if ((nul = memchr(buf + box->payload + used, 0, n - used)) == NULL) return "url.terminator";
-    return nul != buf + box->end - 1 ? "box.extent" : NULL;
+    if (nul != buf + box->end - 1) return "box.extent";
+    /* "a null terminated string of UTF-8 characters" */
+    return utf8_ok(buf + box->payload + used, n - used - 1, 0) ? NULL : "url.utf8";
 }
 
 /* A ulst box (T.800 I.7.3.1): NU, then NU UUIDs filling it. */
@@ -1281,10 +1853,6 @@ static const char *uinf_contents(const uint8_t *buf, const hv_box *uinf, size_t 
     return status == 1 || ulsts != 1 || urls != 1 ? "uinf.contents" : NULL;
 }
 
-static uint32_t be32(const uint8_t *p) {
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-
 /* A codestream sub-box of the j2cx j, `length` bytes long and holding
  * `codestreams` codestreams: Ltbl (M.11.24), when not 0, gives the length
  * L and 2^R codestreams of every one but the last. */
@@ -1298,6 +1866,30 @@ static void j2cx_sub(tree_level *j, uint64_t length, uint64_t codestreams, size_
     j->sub_codestreams = codestreams;
     j->sub_at = start;
     j->codestreams += codestreams;
+}
+
+/* A creg in a jplh, and the codestreams it names (CDN). */
+static const char *tree_creg(tree_walk *w, const hv_box *box, int depth, size_t *at) {
+    size_t i, n = box->end - box->payload;
+    const char *r = hv_rule_creg(w->buf, box, at);
+    if (r != NULL) return r;
+    *at = box->start;
+    for (i = 4; i < n; i += HV_CREG_ENTRY) {
+        uint32_t c = be16(w->buf + box->payload + i);
+        if (depth < 2) {
+            if (c >= w->cdn) {
+                w->cdn = c;
+                w->cdn_at = box->start;
+            }
+        } else {
+            /* M.11.21, in a jclx: "0 <= c < Ctop, or else Cprev <= c <
+             * Cprev + Cjclx". */
+            uint64_t top = (uint64_t)w->top_jpch, previous = top + w->sub_headers;
+            if (c >= top && (c < previous || c >= previous + w->level[depth - 2].c))
+                return "creg.codestream";
+        }
+    }
+    return NULL;
 }
 
 /* The placement rules of one box, whose parent (0 at the top level) and
@@ -1371,6 +1963,7 @@ static const char *tree_box(tree_walk *w, const hv_box *box, int depth, size_t *
         }
         w->top_streams += t == HV_BOX_JP2C || t == HV_BOX_FTBL;
         w->top_jpch += t == HV_BOX_JPCH;
+        w->tree->jpch += t == HV_BOX_JPCH;
         w->top_jplh += t == HV_BOX_JPLH;
         w->tree->j2cx += t == HV_BOX_J2CX;
         w->tree->jclx += t == HV_BOX_JCLX;
@@ -1390,22 +1983,35 @@ static const char *tree_box(tree_walk *w, const hv_box *box, int depth, size_t *
     if (t == HV_BOX_COLR && parent != HV_BOX_JP2H && parent != HV_BOX_CGRP)
         return "colr.placement";
     if (t == HV_BOX_OPCT && parent != HV_BOX_JPLH) return "opct.placement";
+    if (t == HV_BOX_OPCT && (r = opct(buf + box->payload, n)) != NULL) return r;
     if (t == HV_BOX_CREG && parent != HV_BOX_JPLH) return "creg.placement";
+    if (t == HV_BOX_CREG && (r = tree_creg(w, box, depth, at)) != NULL) return r;
     if (t == HV_BOX_CREF && parent != HV_BOX_JPCH && parent != HV_BOX_JPLH &&
         parent != HV_BOX_ASOC)
         return "cref.placement";
     if (t == HV_BOX_COMP && w->comps++ > 0) return "comp.once";
     if (t == HV_BOX_COPT && (parent != HV_BOX_COMP || up->children != 0)) return "copt.placement";
+    /* Table M.37: HEIGHT and WIDTH, 1 to 2^32 - 1, and GREPT. */
+    if (t == HV_BOX_COPT && n != 9) return "copt.length";
+    if (t == HV_BOX_COPT && (be32(buf + box->payload) == 0 || be32(buf + box->payload + 4) == 0))
+        return "copt.size";
     if (t == HV_BOX_INST && parent != HV_BOX_COMP && parent != HV_BOX_JCLX)
         return "inst.placement";
     if (t == HV_BOX_DREP && w->dreps++ > 0) return "drep.once";
     if (t == HV_BOX_GTSO && parent != HV_BOX_DREP) return "gtso.placement";
     if (t == HV_BOX_GTSO && w->gtsos++ > 0) return "gtso.once";
-    if (t == HV_BOX_LBL && !label_ok(buf + box->payload, n)) return "lbl.characters";
+    if (t == HV_BOX_NLST && (r = nlst(buf + box->payload, n)) != NULL) return r;
+    if (t == HV_BOX_LBL && !utf8_ok(buf + box->payload, n, 1)) return "lbl.characters";
     if (t == HV_BOX_CREF) {
         CrefType rtyp;
-        if (HV_DECODE(CrefType, &rtyp, buf, box->payload, n) == 0 && rtyp == HV_BOX_JP2I)
-            w->tree->ipr++;
+        hv_box flst;
+        if (cref_flst(buf, box, &flst) != 0 ||
+            HV_DECODE(CrefType, &rtyp, buf, box->payload, n) != 0)
+            return "cref.contents";
+        /* M.11.4: "a Cross-Reference box shall not point to another
+         * Cross-Reference box". */
+        if (rtyp == HV_BOX_CREF) return "cref.nested";
+        w->tree->ipr += rtyp == HV_BOX_JP2I;
     }
     w->colrs += t == HV_BOX_COLR;
     if (t == HV_BOX_MDAT) {
@@ -1416,6 +2022,7 @@ static const char *tree_box(tree_walk *w, const hv_box *box, int depth, size_t *
         }
         tree->mdat_count++;
     }
+    if (t == HV_BOX_JPLH && w->jplhs++ == 0) w->jplh_at = box->start;
     w->cregs += t == HV_BOX_CREG;
     /* M.11.23, M.11.24: a j2cx holds a j2ci, first, of 8 bytes, then jp2c,
      * ftbl and j2cx boxes, then mdat and free boxes. */
@@ -1471,11 +2078,13 @@ static const char *tree_box(tree_walk *w, const hv_box *box, int depth, size_t *
     if (up != NULL) {
         if (t == HV_BOX_OPCT && up->opct++ > 0) return "opct.once";
         if (t == HV_BOX_CREG && up->creg++ > 0) return "creg.once";
+        if (t == HV_BOX_CGRP && up->cgrp++ > 0) return "cgrp.once";
         if (t == HV_BOX_PXFM && (parent == HV_BOX_JP2H || parent == HV_BOX_JPLH) &&
             up->pxfm++ > 0)
             return "pxfm.once";
         up->cdef += t == HV_BOX_CDEF;
         up->flst += t == HV_BOX_FLST;
+        up->inst += t == HV_BOX_INST;
         if (up->opct > 0 && up->cdef > 0) return "opct.cdef";
     }
     return NULL;
@@ -1492,6 +2101,8 @@ static const char *tree_end(tree_walk *w, const hv_box *box, int depth, size_t *
     if (box->type == HV_BOX_ASOC && l->children < 2) return "asoc.children";
     if (box->type == HV_BOX_COMP && (l->children == 0 || l->first != HV_BOX_COPT))
         return "comp.copt-first";
+    /* M.11.10: "one or more sets of rendering instructions". */
+    if (box->type == HV_BOX_COMP && l->inst == 0) return "comp.inst";
     if (box->type == HV_BOX_J2CX) {
         tree_level *up = depth > 0 ? &w->level[depth - 1] : NULL;
         if (l->children == 0) return "j2ci.placement";
@@ -1503,6 +2114,7 @@ static const char *tree_end(tree_walk *w, const hv_box *box, int depth, size_t *
         }
         if (up != NULL && up->type == HV_BOX_J2CX)
             j2cx_sub(up, box->end - box->start, l->codestreams, box->start);
+        if (up == NULL) w->sub_streams += l->codestreams;
     }
     if (box->type == HV_BOX_JCLX) {
         if (l->children == 0) return "jlxi.placement";
@@ -1514,6 +2126,12 @@ static const char *tree_end(tree_walk *w, const hv_box *box, int depth, size_t *
         w->jclx_last = l->m == 0 ? "jlxi.repetition"
                      : l->f == 0 && l->t != 0 ? "jlxi.frames" : NULL;
         w->jclx_last_at = box->start;
+        w->sub_headers += l->m * l->c;
+        w->sub_layers += l->m * l->l;
+        if (l->m == 0) {
+            w->open_headers = l->c;
+            w->open_layers = l->l;
+        }
     }
     return NULL;
 }
@@ -1584,6 +2202,7 @@ const char *hv_rule_box_tree(const uint8_t *buf, size_t size, int jpx, hv_box_tr
     hv_boxes it;
     hv_extent *mdat = tree->mdat;
     size_t cap = tree->mdat_cap;
+    uint64_t streams, layers;
     const char *error;
 
     memset(tree, 0, sizeof *tree);
@@ -1607,6 +2226,47 @@ const char *hv_rule_box_tree(const uint8_t *buf, size_t size, int jpx, hv_box_tr
         *at = w.jclx_at;
         return "jclx.headers";
     }
+    /* M.11.6: where there are codestream headers, as many as codestreams;
+     * M.11.21, M.11.22: a jclx defines M times C headers, and for M 0,
+     * "Ctotal = Cprev + M * C" gives M. hv_rule_jpx has counted the
+     * top-level boxes of a file without a j2cx or jclx. */
+    streams = (uint64_t)w.top_streams + w.sub_streams;
+    layers = (uint64_t)w.top_jplh + w.sub_layers;
+    tree->codestreams = streams;
+    if (jpx && (tree->j2cx > 0 || tree->jclx > 0) && w.top_jpch > 0) {
+        uint64_t headers = (uint64_t)w.top_jpch + w.sub_headers;
+        if (w.open_headers == 0 ? streams != headers
+                                : streams < headers || (streams - headers) % w.open_headers != 0) {
+            *at = size;
+            return "jpx.codestream-count";
+        }
+        if (w.open_headers != 0) {
+            tree->open_m = (streams - headers) / w.open_headers;
+            layers += tree->open_m * w.open_layers;
+        }
+    }
+    /* M.11.7, M.11.21: "If Codestream Registration boxes are used, they
+     * shall be found in all Compositing Layer Header boxes, both at the
+     * top-level of the file and in all Compositing Layer Extensions
+     * boxes". */
+    if (jpx && w.cregs > 0 && w.cregs != w.jplhs) {
+        *at = w.jplh_at;
+        return "jpx.creg";
+    }
+    /* M.5.1.1, M.11.21: without creg boxes, "the compositing layer that is
+     * numbered with index n uses the codestream that is numbered with
+     * index n", also those that a jclx repeats M times. */
+    if (jpx && w.cregs == 0 && layers > streams) {
+        *at = size;
+        return "jplh.codestream";
+    }
+    /* M.11.23: "the codestreams referenced by such boxes within all
+     * top-level Compositing Layer Header boxes shall appear at the
+     * top-level of the file (not within Multiple Codestream boxes)". */
+    if (jpx && w.cregs > 0 && w.cdn >= (uint64_t)w.top_streams) {
+        *at = w.cdn_at;
+        return "creg.codestream";
+    }
     if (jpx && w.colrs == 0) {
         *at = size;
         return "jpx.colr";
@@ -1614,66 +2274,106 @@ const char *hv_rule_box_tree(const uint8_t *buf, size_t size, int jpx, hv_box_tr
     return NULL;
 }
 
-/* The flst of each ftbl among the boxes of `it`, and in each j2cx. */
-static const char *fragments_in(const uint8_t *buf, hv_boxes *it, const hv_box_tree *tree,
-                                int jpxb, int *codestreams, size_t *at) {
+hv_jclx hv_rule_jclx(const uint8_t *buf, const hv_box *jclx, const hv_box_tree *tree) {
+    hv_jclx x = {0, 0, 0};
+    hv_boxes it;
+    hv_box jlxi;
+    const char *error;
+    size_t at;
+    hv_boxes_children(&it, buf, jclx);
+    if (hv_boxes_next(&it, &jlxi, &error, &at) != 1) return x;
+    x.m = be32(buf + jlxi.payload);
+    x.c = be32(buf + jlxi.payload + 4);
+    x.l = be32(buf + jlxi.payload + 8);
+    if (x.m == 0) x.m = tree->open_m;
+    return x;
+}
+
+/* What hv_rule_fragments checks each flst against. */
+typedef struct {
+    const uint8_t *buf;
+    size_t size;                /* the file's */
+    const hv_box_tree *tree;
+    int jpxb;
+    int codestreams;            /* jp2c and ftbl so far */
+} fragment_walk;
+
+/* A Fragment List box (T.801 M.11.3.1): of an ftbl, the first codestream's
+ * if `first`, or of a cref. */
+static const char *fragment_list(const fragment_walk *w, const hv_box *flst, int cref, int first) {
+    const hv_box_tree *tree = w->tree;
     size_t n = tree->mdat_count < tree->mdat_cap ? tree->mdat_count : tree->mdat_cap;
+    FragmentCount nf;
+    Fragment f;
+    uint64_t end = 0;
+    size_t used, p, i;
+    const char *error;
+    if (HV_DECODE_USED(FragmentCount, &nf, w->buf, flst->payload, flst->end - flst->payload,
+                       &used) != 0)
+        return decode_error;
+    p = flst->payload + used;
+    if ((flst->end - p) % HV_FIXED(Fragment) != 0 || (flst->end - p) / HV_FIXED(Fragment) != nf)
+        return "flst.nf-count";
+    for (i = 0; i < nf; i++, p += HV_FIXED(Fragment)) {
+        if (HV_DECODE(Fragment, &f, w->buf, p, HV_FIXED(Fragment)) != 0) return decode_error;
+        if ((error = hv_rule_fragment_dr(f.dr, tree->ndr, 0)) != NULL) return error;
+        if (cref) {
+            /* M.11.4: the contents of a box, which is anywhere in the file. */
+            if (f.dr == 0 && (f.off > w->size || f.len > w->size - f.off)) return "cref.extent";
+            continue;
+        }
+        if (f.dr == 0 &&
+            (error = hv_rule_fragment_here(tree->mdat, n, w->buf, f.off, f.len, i == 0)) != NULL)
+            return error;
+        if (w->jpxb && first && (error = hv_rule_jpxb_fragment(&end, f.dr, f.off, f.len)) != NULL)
+            return error;
+    }
+    return NULL;
+}
+
+/* The flst of each ftbl and cref among the boxes of `it`, and in each
+ * superbox that may hold one. */
+static const char *fragments_in(fragment_walk *w, hv_boxes *it, size_t *at) {
     hv_box box;
     const char *error;
     while (hv_boxes_next(it, &box, &error, at) == 1) {
         hv_boxes children;
         hv_box flst;
-        FragmentCount nf;
-        Fragment f;
-        uint64_t end = 0;
-        size_t used, p, i;
         /* Codestream 0 (M.11.6: the numbering counts the jp2c and ftbl
          * boxes of a j2cx too). */
-        int first = (box.type == HV_BOX_JP2C || box.type == HV_BOX_FTBL) &&
-                    (*codestreams)++ == 0;
+        int first = (box.type == HV_BOX_JP2C || box.type == HV_BOX_FTBL) && w->codestreams++ == 0;
         /* The tree check has already rejected deeper superboxes. */
-        if (box.type == HV_BOX_J2CX) {
-            hv_boxes_children(&children, buf, &box);
-            if ((error = fragments_in(buf, &children, tree, jpxb, codestreams, at)) !=
-                NULL)
+        if (box.type == HV_BOX_J2CX || box.type == HV_BOX_JCLX || box.type == HV_BOX_JPCH ||
+            box.type == HV_BOX_JPLH || box.type == HV_BOX_ASOC || box.type == HV_BOX_GRP) {
+            hv_boxes_children(&children, w->buf, &box);
+            if ((error = fragments_in(w, &children, at)) != NULL) return error;
+            continue;
+        }
+        if (box.type == HV_BOX_CREF && cref_flst(w->buf, &box, &flst) == 0) {
+            if ((error = fragment_list(w, &flst, 1, 0)) != NULL) {
+                *at = box.start;
                 return error;
+            }
             continue;
         }
         if (box.type != HV_BOX_FTBL) continue;
-        hv_boxes_children(&children, buf, &box);
+        hv_boxes_children(&children, w->buf, &box);
         /* The tree check established one flst and valid child framing. */
-        while (hv_boxes_next(&children, &flst, &error, at) == 1) {
-            if (flst.type != HV_BOX_FLST) continue;
-            *at = flst.start;
-            if (HV_DECODE_USED(FragmentCount, &nf, buf, flst.payload, flst.end - flst.payload,
-                               &used) != 0)
-                return decode_error;
-            p = flst.payload + used;
-            if ((flst.end - p) % HV_FIXED(Fragment) != 0 ||
-                (flst.end - p) / HV_FIXED(Fragment) != nf)
-                return "flst.nf-count";
-            for (i = 0; i < nf; i++, p += HV_FIXED(Fragment)) {
-                if (HV_DECODE(Fragment, &f, buf, p, HV_FIXED(Fragment)) != 0)
-                    return decode_error;
-                if ((error = hv_rule_fragment_dr(f.dr, tree->ndr, 0)) != NULL)
-                    return error;
-                if (f.dr == 0 &&
-                    (error = hv_rule_fragment_here(tree->mdat, n, buf, f.off, f.len, i == 0)) != NULL)
-                    return error;
-                if (jpxb && first && (error = hv_rule_jpxb_fragment(&end, f.dr, f.off, f.len)) != NULL)
-                    return error;
+        while (hv_boxes_next(&children, &flst, &error, at) == 1)
+            if (flst.type == HV_BOX_FLST && (error = fragment_list(w, &flst, 0, first)) != NULL) {
+                *at = flst.start;
+                return error;
             }
-        }
     }
     return NULL;
 }
 
 const char *hv_rule_fragments(const uint8_t *buf, size_t size, const hv_box_tree *tree,
                               int jpxb, size_t *at) {
+    fragment_walk w = {buf, size, tree, jpxb, 0};
     hv_boxes it;
-    int codestreams = 0;
     hv_boxes_file(&it, buf, size);
-    return fragments_in(buf, &it, tree, jpxb, &codestreams, at);
+    return fragments_in(&w, &it, at);
 }
 
 const char *hv_rule_fragment_here(const hv_extent *mdat, size_t n, const uint8_t *buf,
@@ -1779,7 +2479,8 @@ const char *hv_rule_jpx(const hv_jpx_boxes *b, int profile) {
     /* M.11.2: "A JPX file shall contain zero or one Data Reference boxes". */
     if (b->dtbl > 1) return "jpx.one-dtbl";
     /* M.11.6: as many codestreams (jp2c or ftbl) as codestream headers,
-     * where there are any; without jpch, jp2h gives the header. */
+     * where there are any; without jpch, jp2h gives the header. With a
+     * j2cx or jclx, hv_rule_box_tree counts theirs too. */
     if (b->jpch > 0 && !b->extensions && b->jp2c + b->ftbl != b->jpch)
         return "jpx.codestream-count";
     if (profile) {
@@ -1833,6 +2534,7 @@ const char *hv_rule_header_child(hv_header *h, uint32_t type) {
     if (type == HV_BOX_JP2I) h->ipr++;
     if (type == HV_BOX_CREG) h->creg++;
     if (type == HV_BOX_CGRP) h->cgrp++;
+    if (type == HV_BOX_OPCT) h->opct++;
     if (count == NULL) return NULL;
     if (++*count > 1) {
         /* T.800 I.5.3: ihdr in other places is ignored; jpch has one. */
@@ -1893,11 +2595,14 @@ static const char *restricted_icc(const uint8_t *p, size_t n, unsigned *colours)
                                     ICC_SIG('c','p','r','t') };
     const uint32_t *required;
     size_t count, tags, i, k;
-    uint32_t space;
+    uint32_t class, space;
     if (n < ICC_HEADER + 4 || be32(p) != n || be32(p + 36) != ICC_SIG('a','c','s','p'))
         return "colr.icc-header";
+    /* Input or Display: the monochrome and the matrix-based profile of
+     * each class require the same tags. */
+    class = be32(p + 12);
     space = be32(p + 16);
-    if (be32(p + 12) != ICC_SIG('s','c','n','r') ||
+    if ((class != ICC_SIG('s','c','n','r') && class != ICC_SIG('m','n','t','r')) ||
         (space != ICC_SIG('G','R','A','Y') && space != ICC_SIG('R','G','B',' ')))
         return "colr.icc-class";
     if (be32(p + 20) != ICC_SIG('X','Y','Z',' ')) return "colr.icc-pcs";
@@ -1919,6 +2624,13 @@ static const char *restricted_icc(const uint8_t *p, size_t n, unsigned *colours)
     return NULL;
 }
 
+/* The EnumCS values of a JPX file: those of T.800 Table I.10 and of T.801
+ * Table M.25 ("All other values reserved"). */
+static int jpx_enumcs(uint64_t enumcs) {
+    const uint32_t legal = 1u << 0 | 1u << 1 | 1u << 3 | 1u << 4 | 1u << 9 | 0xFFFFu << 11;
+    return enumcs <= 26 && (legal >> enumcs & 1);
+}
+
 /* The colours of an enumerated colourspace of T.800 (Table I.18). */
 static unsigned enumerated_colours(uint64_t enumcs) {
     return enumcs == 16 || enumcs == 18 ? 3 : enumcs == 17 ? 1 : 0;
@@ -1937,6 +2649,13 @@ const char *hv_rule_colr(hv_header *h, const ColrHeader *colr, const uint8_t *re
     const char *r;
     if (colr->meth == 1 && (h->jpx ? !jpx_ep_length(colr->enumcs, n) : n != 0))
         return "colr.enumcs-length";
+    /* T.801 M.11.7.2: "For any value of the METH field, the length of the
+     * METHDAT field may not be 0"; M.11.7.3.3: a Vendor Colour method's
+     * (4) starts with a 16-byte UUID; Table M.28bis: a Parameterized
+     * method's (5) is 7 bytes. */
+    if (h->jpx && colr->meth != 1 &&
+        (n == 0 || (colr->meth == 4 && n < 16) || (colr->meth == 5 && n != 7)))
+        return "colr.methdat-length";
     /* T.800 I.5.3.3, Table I.11: in a JP2 file PREC and APPROX "shall be
      * set to zero" (a reader ignores them). */
     if (!h->jpx && (colr->prec != 0 || colr->approx != 0))
@@ -1946,6 +2665,7 @@ const char *hv_rule_colr(hv_header *h, const ColrHeader *colr, const uint8_t *re
      * defines (Table M.22: a reader ignores a colr of another METH). */
     if (h->jpx && colr->meth >= 1 && colr->meth <= 5 && (colr->approx < 1 || colr->approx > 4))
         return "colr.approx";
+    if (h->jpx && colr->meth == 1 && !jpx_enumcs(colr->enumcs)) return "colr.enumcs";
     if (h->jp2 && h->parent == HV_BOX_JP2H && h->colr == 1) {
         /* T.800 I.5.3.3: METH "shall be 1 or 2"; EnumCS 16 (sRGB), 17
          * (greyscale) or 18 (sYCC) in the first colr box. */
@@ -1958,6 +2678,7 @@ const char *hv_rule_colr(hv_header *h, const ColrHeader *colr, const uint8_t *re
     if (h->colr == 1) {
         h->colours = colours;
         h->rgb = (colr->meth == 1 && colr->enumcs == 16) || (colr->meth == 2 && colours == 3);
+        h->enumerated = colr->meth == 1 && colours != 0;
     }
     h->baseline_colr |= baseline_method(colr);
     h->approx_colr |= colr->approx >= 1 && colr->approx <= 3;
@@ -2183,6 +2904,33 @@ static const char *jp2_channels(const hv_header *h, int mct, uint64_t channels) 
     return NULL;
 }
 
+/* A JP2 file's channels against the colours of its first colr. */
+static const char *jp2_colours(const hv_header *h, uint64_t channels) {
+    uint64_t i;
+    int in_order = 1;           /* cdef gives channel i the colour i + 1 only */
+    if (h->colours == 0) return NULL;
+    for (i = 0; i < h->cdef_count; i++) {
+        CdefEntry e;
+        if (HV_DECODE(CdefEntry, &e, h->cdef_entries, (size_t)i * HV_FIXED(CdefEntry),
+                      HV_FIXED(CdefEntry)) != 0)
+            continue;
+        in_order &= e.typ == 0 && e.asoc == (uint64_t)e.cn + 1;
+        if (h->enumerated && e.typ == 0 && channel_signed(h, e.cn) == 1) return "colr.signed";
+    }
+    /* I.5.3.6: "If the codestream contains only colour channels and those
+     * channels are ordered in the same order as the associated colours ...
+     * then this box shall not exist. If there are any auxiliary channels
+     * ... then the Channel Definition box ... shall be found". */
+    if (h->cdef) return in_order ? "cdef.redundant" : NULL;
+    if (channels > h->colours) return "cdef.missing";
+    if (channels < h->colours) return "colr.channels";
+    /* Table I.10: each enumerated colourspace "shall be used with channels
+     * carrying unsigned values only". */
+    for (i = 0; h->enumerated && i < channels; i++)
+        if (channel_signed(h, i) == 1) return "colr.signed";
+    return NULL;
+}
+
 const char *hv_rule_codestream_header(const hv_header *h, const hv_header *d, const hv_siz *siz,
                                       int mct, int jpx) {
     static const hv_header none;
@@ -2199,8 +2947,13 @@ const char *hv_rule_codestream_header(const hv_header *h, const hv_header *d, co
     pclr = pick(h, d, h->pclr, d->pclr);
     cmap = pick(h, d, h->cmap, d->cmap);
     if (ihdr == NULL) return jpx ? "jpch.ihdr" : "jp2h.ihdr-first";
-    /* T.801 M.11.5.1: BPC 255 and a bpcc in the ihdr's own box. */
-    bpcc = ihdr->bpcc ? ihdr : NULL;
+    /* T.801 M.11.5.1: BPC 255 and a bpcc in the ihdr's own box; T.800
+     * I.5.3.2, whose box JPX takes over (M.11.5.2): with equal bit depths,
+     * "this box shall not be found", nor in a jpch that takes jp2h's ihdr.
+     * With BPC 255 in that one, a bpcc of the jpch replaces jp2h's (M.5.2.1). */
+    bpcc = pick(h, ihdr, h->bpcc, ihdr->bpcc);
+    if ((ihdr->image.bpc == 255) != (ihdr->bpcc > 0) || (bpcc != NULL && ihdr->image.bpc != 255))
+        return "ihdr.bpcc";
     nc = ihdr->image.nc;
     /* T.801 M.11.6: with IPR 0 in the codestream's ihdr, its jpch holds no
      * IPR box. */
@@ -2209,14 +2962,12 @@ const char *hv_rule_codestream_header(const hv_header *h, const hv_header *d, co
 
     if (!jpx) {
         if (h->colr == 0) return "jp2h.colr";
-        if ((ihdr->image.bpc == 255) != (bpcc != NULL)) return "ihdr.bpcc";
         if ((pclr != NULL) != (cmap != NULL)) return "header.pclr-cmap";
     } else {
-        if (ihdr->image.bpc == 255 && bpcc == NULL) return "ihdr.bpcc";
         if ((pclr != NULL && cmap == NULL) || (cmap != NULL && cmap->cmap_palette && pclr == NULL))
             return "header.pclr-cmap";
     }
-    if (bpcc != NULL && ihdr->image.bpc == 255 && bpcc->bpcc_count != nc) return "bpcc.count";
+    if (bpcc != NULL && (ihdr->bpcc_count != nc || bpcc->bpcc_count != nc)) return "bpcc.count";
     if (cmap != NULL) {
         if (cmap->cmap_cmp >= nc) return "cmap.component";
         if (cmap->cmap_palette && pclr != NULL && cmap->cmap_pcol >= pclr->npc)
@@ -2227,7 +2978,7 @@ const char *hv_rule_codestream_header(const hv_header *h, const hv_header *d, co
         if ((r = jp2_channels(h, mct, cmap != NULL ? cmap->cmap_count : nc)) != NULL) return r;
     }
 
-    if (siz == NULL) return NULL;
+    if (siz == NULL) return jpx ? NULL : jp2_colours(h, cmap != NULL ? cmap->cmap_count : nc);
     s = siz->fixed;
     /* T.800 I.5.3.1 and Table A.10: a JP2 file holds a T.800 codestream. */
     if (!jpx && part2_rsiz(s->rsiz)) return "jp2.rsiz";
@@ -2245,12 +2996,11 @@ const char *hv_rule_codestream_header(const hv_header *h, const hv_header *d, co
         uint64_t ssiz = k->depthMinus1 | (uint64_t)k->isSigned << 7;
         if (i == 0) ssiz0 = ssiz;
         same &= ssiz == ssiz0;
-        if (bpcc != NULL && ihdr->image.bpc == 255 && i < bpcc->bpcc_count &&
-            bpcc->bpcc_depths[i] != ssiz)
+        if (bpcc != NULL && i < bpcc->bpcc_count && bpcc->bpcc_depths[i] != ssiz)
             return "bpcc.depth";
     }
     if (ihdr->image.bpc != (same ? ssiz0 : 255)) return "ihdr.bpc";
-    return NULL;
+    return jpx ? NULL : jp2_colours(h, cmap != NULL ? cmap->cmap_count : nc);
 }
 
 const char *hv_rule_ihdr_ipr(const hv_header *jp2h, int ipr_boxes) {
@@ -2268,8 +3018,126 @@ const char *hv_rule_jpx_ipr(const hv_header *h, const hv_header *d, int ipr_boxe
     return NULL;
 }
 
-const char *hv_rule_jpx_creg(int jplh, int with_creg) {
-    return with_creg > 0 && with_creg != jplh ? "jpx.creg" : NULL;
+void hv_rule_creg_entries(hv_header *h, const uint8_t *entries, size_t n) {
+    if (h->creg != 1) return;
+    h->creg_entries = entries;
+    h->creg_count = n;
+}
+
+void hv_rule_opct(hv_header *h, const uint8_t *payload, size_t n) {
+    if (h->opct == 1 && n >= 2 && payload[0] == 2) h->opct_nch = payload[1];
+}
+
+/* The boxes that say what the channels of a codestream are, h's over d's,
+ * in one header, as channel_signed reads them: 0, or -1 without an ihdr. */
+static int channel_view(const hv_header *h, const hv_header *d, hv_header *view) {
+    static const hv_header none;
+    const hv_header *ihdr, *pclr, *cmap;
+    if (h == NULL) h = &none;
+    if (d == NULL) d = &none;
+    if ((ihdr = pick(h, d, h->ihdr, d->ihdr)) == NULL) return -1;
+    pclr = pick(h, d, h->pclr, d->pclr);
+    cmap = pick(h, d, h->cmap, d->cmap);
+    *view = *ihdr;
+    if (h->bpcc) {              /* over that of jp2h's ihdr */
+        view->bpcc_depths = h->bpcc_depths;
+        view->bpcc_count = h->bpcc_count;
+    }
+    view->cmap_entries = cmap != NULL ? cmap->cmap_entries : NULL;
+    view->cmap_count = cmap != NULL ? cmap->cmap_count : 0;
+    view->cmap_palette = cmap != NULL && cmap->cmap_palette;
+    view->npc = pclr != NULL ? pclr->npc : 0;
+    if (pclr != NULL) memcpy(view->pclr_depths, pclr->pclr_depths, sizeof view->pclr_depths);
+    return 0;
+}
+
+hv_channels hv_rule_channels(const hv_header *h, const hv_header *d) {
+    hv_channels c = {0, 0, 0, NULL, 0};
+    hv_header view;
+    if (channel_view(h, d, &view) != 0) return c;
+    c.count = view.cmap_entries != NULL ? view.cmap_count : view.image.nc;
+    c.mixed = view.image.bpc == 255 || view.cmap_palette;
+    c.all_signed = !c.mixed && view.image.bpc >> 7;
+    return c;
+}
+
+enum { SIGN_WORK_MAX = 1 << 24 };
+
+const char *hv_rule_channel_signs(const hv_header *h, const hv_header *d, hv_channels *c,
+                                  uint64_t *work, uint64_t size) {
+    hv_header view;
+    uint64_t i;
+    if (channel_view(h, d, &view) != 0) return NULL;
+    *work += c->count;
+    if (*work > SIGN_WORK_MAX + size) return "cdef.sign-limit";
+    for (i = 0; i < c->count; i++)
+        if (channel_signed(&view, i) == 1) c->is_signed[i / 64] |= (uint64_t)1 << (i % 64);
+    return NULL;
+}
+
+void hv_rule_opacity(const hv_header *h, hv_opacity *opacity) {
+    size_t i;
+    memset(opacity, 0, sizeof *opacity);
+    if (!h->opacity && !h->premultiplied) return;
+    for (i = 0; i < h->cdef_count; i++) {
+        CdefEntry e;
+        if (HV_DECODE(CdefEntry, &e, h->cdef_entries, i * HV_FIXED(CdefEntry),
+                      HV_FIXED(CdefEntry)) != 0)
+            continue;               /* hv_rule_cdef's caller decoded it */
+        if (e.typ == 1 || e.typ == 2)
+            opacity->channels[e.cn / 64] |= (uint64_t)1 << (e.cn % 64);
+    }
+}
+
+/* Whether an opacity channel is a signed one of a codestream whose
+ * channels are those from `first` on in the layer. */
+static int signed_opacity(const hv_opacity *opacity, uint64_t first, const hv_channels *c) {
+    uint64_t i;
+    if (!c->mixed && !c->all_signed) return 0;
+    for (i = 0; i < c->count && first + i <= 65535; i += 64) {
+        size_t word = (size_t)((first + i) / 64);
+        unsigned shift = (unsigned)(first % 64);
+        uint64_t bits = opacity->channels[word] >> shift;
+        if (shift != 0 && word < 1023) bits |= opacity->channels[word + 1] << (64 - shift);
+        if (c->count - i < 64) bits &= ((uint64_t)1 << (c->count - i)) - 1;
+        if (c->mixed) bits &= c->is_signed[i / 64];
+        if (bits != 0) return 1;
+    }
+    return 0;
+}
+
+const char *hv_rule_layer_channels(const hv_header *layer, const hv_header *d,
+                               const hv_opacity *opacity, const hv_channels *streams, size_t n,
+                               size_t index, hv_creg_map map) {
+    static const hv_header none;
+    const hv_header *cdef;
+    uint64_t channels = 0;
+    size_t i, count;
+    int is_signed = 0;
+    if (layer == NULL) layer = &none;
+    if (d == NULL) d = &none;
+    /* M.11.7: with an opct, "any default Channel Definition box ... shall
+     * be ignored". */
+    cdef = layer->cdef ? layer : d->cdef && !layer->opct ? d : NULL;
+    if (cdef == NULL && layer->opct_nch == 0) return NULL;
+    if (cdef == NULL || (!cdef->opacity && !cdef->premultiplied)) opacity = NULL;
+    /* M.5.1.2: the channels of the layer's codestreams, in the order of
+     * its creg. Cn is 16 bits. */
+    count = layer->creg_entries != NULL ? layer->creg_count : 1;
+    for (i = 0; i < count && channels <= 65535; i++) {
+        uint64_t s = index;
+        if (layer->creg_entries != NULL) {
+            s = be16(layer->creg_entries + i * HV_CREG_ENTRY);
+            if (s >= map.top) s += map.shift;
+        }
+        if (s >= n) return NULL;            /* one whose header is not at hand */
+        if (opacity != NULL && !is_signed)
+            is_signed = signed_opacity(opacity, channels, &streams[s]);
+        channels += streams[s].count;
+    }
+    if (layer->opct_nch != 0 && layer->opct_nch != channels) return "opct.channels";
+    if (cdef != NULL && cdef->cdef_cn >= channels) return "cdef.channel";
+    return is_signed ? "cdef.opacity-signed" : NULL;
 }
 
 const char *hv_rule_jpxb_layer(const hv_header *jp2h, const hv_header *jpch,

@@ -954,13 +954,16 @@ the model goes and where its layers differ:
 - The Multiple Codestream (`j2cx`) and Compositing Layer Extensions
   (`jclx`) boxes are checked as boxes (their placement and order, what
   they hold, the counts of their `j2ci` and `jlxi`: M.11.21 to M.11.24),
-  and the fragment tables of a `j2cx` too, but their codestreams are not
-  read, and what they describe is left out: the codestream headers a
-  `jclx` replicates (M times C) against the codestreams, the Codestream
-  Registration boxes they must all hold if one does, the codestream
-  indices a `creg` or `nlst` there may hold, and which codestreams a
-  top-level `creg` refers to. Deeper association trees and `j2cx` storage
-  are exercised by explicit server fixtures.
+  and so are the fragment tables of a `j2cx` and what a `jclx` defines M
+  times over: as many codestreams as headers (`jpx.codestream-count`), a
+  codestream for each layer (`jplh.codestream`), the Codestream
+  Registration boxes in every `jplh` or none (`jpx.creg`) and the
+  codestreams they name (`creg.codestream`), and the `cdef` and `opct` of
+  each layer against its channels. The codestreams of a `j2cx` are not
+  read. Left out: the headers in a `jclx`, and those of the codestreams of
+  a `j2cx`, against the SIZ of their codestreams, and the indices an
+  `nlst` holds. Deeper association trees and `j2cx` storage are
+  exercised by explicit server fixtures.
 
 `CheckSourceForms` covers 28 cases outside or alongside the ACN model:
 normal, zero, and extended box lengths in JP2 and JPX; short, oversized, and

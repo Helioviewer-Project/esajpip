@@ -679,9 +679,9 @@ static void test_headers(void) {
 
     /* Components subsampled so much that coarse resolutions are empty. */
     b = bytes_copy(rgb.data, rgb.size);
-    b.data[siz + 4 + 40] = 174;
-    b.data[siz + 4 + 44] = 255;
-    expect_error("empty resolutions", &b, "5569 unparsed tile bytes");
+    b.data[siz + 4 + 40] = 128;
+    b.data[siz + 4 + 44] = 128;
+    expect_error("empty resolutions", &b, "5395 unparsed tile bytes");
     bytes_free(&b);
 
     EXPECT_PATCHED("Lcod 0", cod + 2, BYTES(0x00, 0x00), "marker segment overruns its header",
@@ -803,7 +803,8 @@ static void test_served_profile(void) {
 
     /* Scale the reference grid and sampling together: the component grid
      * and compressed samples stay identical. Raw output keeps that layout;
-     * the serving file target requires unit sampling. */
+     * the serving file target requires unit sampling. By 2 and by 4: the
+     * output is RPCL, which takes powers of two (T.800 B.12.1.3). */
     {
         result baseline = transcode(cs.data, cs.size, 7, 7);
         check(baseline.status == 0, "sampling baseline: %s", baseline.error);
@@ -811,7 +812,7 @@ static void test_served_profile(void) {
         if (baseline.status == 0) {
             bytes expected = bytes_copy(baseline.out.data, baseline.out.size);
             for (size_t axis = 0; axis < 2; axis++) {
-                unsigned scale = (unsigned)axis + 2;
+                unsigned scale = 2u << axis;
                 size_t extent = 8 + 4 * axis, tile = 24 + 4 * axis;
                 put32(b.data + extent, get32(b.data + extent) * scale);
                 put32(b.data + tile, get32(b.data + tile) * scale);
@@ -846,6 +847,30 @@ static void test_served_profile(void) {
         }
         bytes_free(&b);
         bytes_free(&baseline.out);
+    }
+
+    /* By 3 on either axis: valid input, as RLCP takes any sampling, but no
+     * RPCL output (T.800 B.12.1.3). */
+    for (size_t axis = 0; axis < 2; axis++) {
+        size_t extent = 8 + 4 * axis, tile = 24 + 4 * axis;
+        b = bytes_copy(cs.data, cs.size);
+        put32(b.data + extent, get32(b.data + extent) * 3);
+        put32(b.data + tile, get32(b.data + tile) * 3);
+        b.data[43 + axis] = 3;
+        const char *message = read_error(b.data, 0, b.size, 0);
+        check(message == NULL, "sampling by 3: valid input: %s", message ? message : "");
+        expect_error("raw sampling by 3", &b, "cod.progression-sampling at 2");
+        f = jp2_file(&b, "jp2 ");
+        hv_out general;
+        char error[256] = "";
+        hv_out_init(&general);
+        check(hv_transcode_file(f.data, f.size, 7, 7, HV_OUTPUT_JPEG2000, &general, error,
+                                sizeof error) != 0 &&
+              strncmp(error, "cod.progression-sampling at ", 28) == 0 && general.size == 0,
+              "JP2 sampling by 3: \"%s\", %zu bytes", error, general.size);
+        hv_out_free(&general);
+        bytes_free(&f);
+        bytes_free(&b);
     }
 
     /* Not JP2 files. */
@@ -1425,7 +1450,7 @@ static void test_memory_bounds(void) {
     b = declared(16384, 32, 1, 0);
     expect_error("16,384 components, 33 resolutions", &b, too_many);
     bytes_free(&b);
-    b = declared(16384, 32, 255, 1);            /* nearly all of them empty */
+    b = declared(16384, 32, 128, 1);            /* nearly all of them empty */
     expect_error("16,384 sub-sampled components", &b, too_many);
     bytes_free(&b);
     b = declared(2048, 32, 1, 0);

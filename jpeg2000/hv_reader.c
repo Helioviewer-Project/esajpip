@@ -642,7 +642,7 @@ static uint32_t header_type(uint32_t type) {
     switch (type) {
     case HV_BOX_IHDR: case HV_BOX_BPCC: case HV_BOX_COLR: case HV_BOX_PCLR:
     case HV_BOX_CMAP: case HV_BOX_CDEF: case HV_BOX_RES: case HV_BOX_JP2I: case HV_BOX_CREG:
-    case HV_BOX_CGRP:
+    case HV_BOX_CGRP: case HV_BOX_OPCT:
         return type;
     default:
         return 1;
@@ -772,6 +772,16 @@ static const char *read_header_child(const uint8_t *buf, const hv_box *box, hv_h
         *at = box->start;
         return hv_rule_res_end(h);
     }
+    case HV_BOX_CREG:
+        /* In a JPX file the box tree rules have checked it. */
+        if (h->jpx && h->parent == HV_BOX_JPLH)
+            hv_rule_creg_entries(h, buf + p + 4, (n - 4) / HV_CREG_ENTRY);
+        return NULL;
+    case HV_BOX_OPCT:
+        /* As creg's. */
+        if (h->jpx && h->parent == HV_BOX_JPLH)
+            hv_rule_opct(h, buf + p, n);
+        return NULL;
     case HV_BOX_CGRP: {
         /* Its colr boxes, as jp2h's. In a JP2 file, where T.800 does not
          * define it, a box to skip. */
@@ -987,27 +997,182 @@ static const char *check_rreq(const uint8_t *buf, const hv_box *box) {
     return hv_rule_extent(HV_BOX_RREQ, (uint64_t)(box->end - p));
 }
 
+/* The codestreams and layers of a JPX file, for the checks of its layers. */
+typedef struct {
+    const uint8_t *buf;
+    size_t size;
+    const hv_header *defaults;  /* the jp2h's, or NULL */
+    hv_box_tree tree;
+    hv_channels *streams;       /* of codestream i, nstreams of them so far */
+    size_t nstreams;
+    hv_channels shared;         /* of a codestream without channels of its own,
+                                 * once one has come (count 0 before) */
+    uint64_t work;              /* hv_rule_channel_signs */
+    uint64_t creg_work;         /* check_layer */
+    hv_opacity opacity;         /* of the jp2h's cdef */
+} jpx_layers;
+
+/* The channels of the next codestream (hv_rule_channels), its signs
+ * allocated where it has any of its own. */
+static const char *read_channels(jpx_layers *x, const hv_header *own) {
+    hv_channels *out = &x->streams[x->nstreams];
+    int inherits = own == NULL || !(own->ihdr || own->bpcc || own->pclr || own->cmap);
+    if (inherits && x->shared.count != 0) {
+        *out = x->shared;
+    } else {
+        *out = hv_rule_channels(own, x->defaults);
+        if (out->mixed) {
+            const char *error;
+            out->is_signed = calloc(HV_CHANNEL_WORDS(out->count) + 1, sizeof *out->is_signed);
+            if (out->is_signed == NULL)
+                return "out of memory";
+            if ((error = hv_rule_channel_signs(own, x->defaults, out, &x->work, x->size)) != NULL) {
+                free(out->is_signed);
+                return error;
+            }
+        }
+        if (inherits)
+            x->shared = *out;
+    }
+    out->borrowed = inherits;
+    x->nstreams++;
+    return NULL;
+}
+
+/* A jpch in a jclx, or a top-level one whose codestream is in a j2cx: the
+ * header of the next codestream, not compared with its SIZ. */
+static const char *read_jpch(jpx_layers *x, const hv_box *jpch, hv_header *h, size_t *at) {
+    const char *error;
+    *at = jpch->start;
+    if ((error = read_header(x->buf, jpch, HV_BOX_JPCH, 1, 0, 0, h, at)) != NULL)
+        return error;
+    *at = jpch->start;
+    if ((error = hv_rule_codestream_header(h, x->defaults, NULL, -1, 1)) != NULL ||
+        (error = hv_rule_jpx_ipr(h, x->defaults, x->tree.ipr)) != NULL)
+        return error;
+    return read_channels(x, h);
+}
+
+/* The headers a jclx defines (T.801 M.11.21): its jpch boxes, each read once,
+ * M times over. hv_rule_box_tree has found a codestream for each. */
+static const char *read_jclx_headers(jpx_layers *x, const hv_box *jclx, hv_header *h,
+                                     size_t *at) {
+    const hv_jclx info = hv_rule_jclx(x->buf, jclx, &x->tree);
+    const char *error = NULL;
+    hv_boxes it;
+    hv_box box;
+    uint64_t i;
+    if (info.m == 0)
+        return NULL;
+    hv_boxes_children(&it, x->buf, jclx);
+    while (error == NULL && hv_boxes_next(&it, &box, &error, at) == 1)
+        if (box.type == HV_BOX_JPCH)
+            error = read_jpch(x, &box, h, at);
+    for (i = info.c; error == NULL && i < info.m * info.c; i++, x->nstreams++) {
+        x->streams[x->nstreams] = x->streams[x->nstreams - (size_t)info.c];
+        x->streams[x->nstreams].borrowed = 1;
+    }
+    return error;
+}
+
+/* The most entries of creg boxes to read again for the replicas of a jclx,
+ * past one for each byte of the file. */
+enum { CREG_WORK_MAX = 1 << 24 };
+
+/* A jplh against the channels of the layer `index`; of a jclx, with
+ * `previous` headers before it, also of the layers of its other replicas.
+ * Those with a creg differ only where it names a header of the jclx.
+ * creg.replica-limit past CREG_WORK_MAX: the validation is incomplete. */
+static const char *check_layer(jpx_layers *x, const hv_box *jplh, uint64_t index,
+                               const hv_jclx *jclx, uint64_t previous, hv_header *h, size_t *at) {
+    const hv_opacity *opacity = &x->opacity;
+    hv_opacity own;
+    const char *error;
+    hv_creg_map map = {0, 0};
+    uint64_t i, m = jclx != NULL ? jclx->m : 1;
+    *at = jplh->start;
+    if ((error = read_header(x->buf, jplh, HV_BOX_JPLH, 1, 0, 0, h, at)) != NULL)
+        return error;
+    *at = jplh->start;
+    if (h->cdef) {
+        hv_rule_opacity(h, &own);
+        opacity = &own;
+    }
+    if (h->opct_nch == 0 && !h->cdef && (h->opct || x->defaults == NULL || !x->defaults->cdef))
+        return NULL;                    /* nothing to check */
+    if (h->creg_entries != NULL && m > 1 && jclx->c == 0)
+        m = 1;
+    for (i = 0; i < m; i++) {
+        if (jclx != NULL) {
+            map.top = x->tree.jpch;
+            map.shift = previous - x->tree.jpch + i * jclx->c;
+            if (i > 0) {
+                index += jclx->l;
+                x->creg_work += h->creg_count;
+                if (x->creg_work > CREG_WORK_MAX + (uint64_t)x->size)
+                    return "creg.replica-limit";
+            }
+        }
+        if ((error = hv_rule_layer_channels(h, x->defaults, opacity, x->streams, x->nstreams,
+                                            (size_t)index, map)) != NULL)
+            return error;
+    }
+    return NULL;
+}
+
+/* The layers of the file against their channels: those of the top-level
+ * jplh boxes, then those each jclx defines from its own (M.11.21). */
+static const char *check_layers(jpx_layers *x, hv_header *h, size_t *at) {
+    const char *error = NULL;
+    hv_boxes it, children;
+    hv_box box, child;
+    uint64_t layers = 0, headers = x->tree.jpch;
+    hv_boxes_file(&it, x->buf, x->size);
+    while (error == NULL && hv_boxes_next(&it, &box, &error, at) == 1) {
+        if (box.type == HV_BOX_JPLH) {
+            error = check_layer(x, &box, layers++, NULL, 0, h, at);
+        } else if (box.type == HV_BOX_JCLX) {
+            const hv_jclx info = hv_rule_jclx(x->buf, &box, &x->tree);
+            uint64_t next = layers;
+            hv_boxes_children(&children, x->buf, &box);
+            while (error == NULL && hv_boxes_next(&children, &child, &error, at) == 1)
+                if (child.type == HV_BOX_JPLH)
+                    error = check_layer(x, &child, next++, &info, headers, h, at);
+            layers += info.m * info.l;
+            headers += info.m * info.c;
+        }
+    }
+    return error;
+}
+
 /* Linear passes over the top-level boxes. The first counts them for the
  * file rules (hv_rule_jpx at the standard layer); hv_rule_box_tree walks
  * the tree, and hv_rule_fragments the fragments of the file's own
- * codestreams. The last reads, in box order, each jplh for its own rules
- * (its header describes a compositing layer, which nothing else here
- * checks) and each codestream against its header: codestream k (jp2c or
+ * codestreams. The next reads, in box order, each jplh for its own rules
+ * and each codestream against its header: codestream k (jp2c or
  * ftbl) against jpch k, which a second iterator finds by moving on from
- * jpch k - 1, over the jp2h defaults. A file that lists 'jp2 ' is then
- * checked as a JP2 file too (check_jp2_rules). */
+ * jpch k - 1, over the jp2h defaults. The other headers follow, of the
+ * codestreams in j2cx boxes and of the jclx boxes, and last each layer is
+ * checked against its channels. A
+ * file that lists 'jp2 ' is then checked as a JP2 file too
+ * (check_jp2_rules). */
 static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at) {
     hv_boxes it, next_jpch;
-    hv_box box, jpch, jp2h = {0}, rreq = {0}, ftyp_box = {0}, jplh = {0}, jp2c = {0};
+    hv_box box, jpch, jp2h = {0}, rreq = {0}, ftyp_box = {0}, jp2c = {0};
     hv_jpx_boxes count = {0, 0, 0, 0, 0, 0, 0};
     hv_header h[2], *defaults, first_jpch, first_jplh;  /* h[0]: the jpch or jplh read */
     hv_ftyp ftyp;
-    hv_box_tree tree = {0};
+    jpx_layers x;
+    hv_box_tree *const tree = &x.tree;
     const char *error = NULL;
-    int status, boxes = 0, jplhs = 0, cregs = 0, jpchs_read = 0;
+    int status, boxes = 0, jplhs = 0, jpchs_read = 0;
+    size_t i;
 
     if ((error = check_file_start(buf, size, 1, &ftyp, at)) != NULL)
         return error;
+    memset(&x, 0, sizeof x);
+    x.buf = buf;
+    x.size = size;
     *at = 0;
     hv_boxes_file(&it, buf, size);
     while ((status = hv_boxes_next(&it, &box, &error, at)) == 1) {
@@ -1039,8 +1204,8 @@ static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at
         return error;
     *at = size;
     if ((error = hv_rule_jpx(&count, 0)) != NULL ||
-        (error = check_tree(buf, size, 1, &tree, at)) != NULL ||
-        (error = hv_rule_fragments(buf, size, &tree, ftyp.jpxb, at)) != NULL)
+        (error = check_tree(buf, size, 1, tree, at)) != NULL ||
+        (error = hv_rule_fragments(buf, size, tree, ftyp.jpxb, at)) != NULL)
         goto done;
     /* MinV (T.801 M.8), of the File Type box check_file_start read. */
     *at = ftyp_box.start;
@@ -1050,13 +1215,19 @@ static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at
     if ((error = check_rreq(buf, &rreq)) != NULL)
         goto done;
     *at = size;
-    if ((error = hv_rule_jp2h_place(&tree, 1, ftyp.jpxb)) != NULL)
+    if ((error = hv_rule_jp2h_place(tree, 1, ftyp.jpxb)) != NULL)
         goto done;
-    defaults = tree.jp2h ? &h[1] : NULL;
+    x.defaults = defaults = tree->jp2h ? &h[1] : NULL;
     if (defaults != NULL) {
         *at = jp2h.start;
         if ((error = read_header(buf, &jp2h, HV_BOX_JP2H, 1, ftyp.jp2, 0, defaults, at)) != NULL)
             goto done;
+    }
+    /* tree->codestreams: a box each. */
+    x.streams = calloc((size_t)tree->codestreams + 1, sizeof *x.streams);
+    if (x.streams == NULL) {
+        error = "out of memory";
+        goto done;
     }
     hv_boxes_file(&it, buf, size);
     hv_boxes_file(&next_jpch, buf, size);
@@ -1066,20 +1237,16 @@ static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at
         if (box.type == HV_BOX_JPLH) {
             *at = box.start;
             error = read_header(buf, &box, HV_BOX_JPLH, 1, 0, 0, h, at);
-            if (jplhs++ == 0) {
-                jplh = box;
+            if (jplhs++ == 0)
                 first_jplh = *h;
-            }
-            cregs += h->creg > 0;
             continue;
         }
         if (box.type != HV_BOX_JP2C && box.type != HV_BOX_FTBL)
             continue;
         if (count.jpch > 0) {
             /* Its header: the next jpch. hv_rule_jpx has counted as many
-             * as codestreams (or found a j2cx or jclx, whose codestreams
-             * and headers are not read); without one left, the codestream
-             * has no header here. */
+             * as codestreams, or found a j2cx or jclx; without one left,
+             * the codestream's header is in a jclx (read_jclx_headers). */
             while ((status = hv_boxes_next(&next_jpch, &jpch, &error, at)) == 1 &&
                    jpch.type != HV_BOX_JPCH)
                 ;
@@ -1088,7 +1255,7 @@ static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at
                     *at = box.start;
                     error = "jpx.codestream-count";
                 }
-                break;
+                continue;
             }
             *at = jpch.start;
             if ((error = read_header(buf, &jpch, HV_BOX_JPCH, 1, 0, 0, h, at)) != NULL)
@@ -1105,19 +1272,42 @@ static const char *check_jpx_headers(const uint8_t *buf, size_t size, size_t *at
             *at = header_at;
             error = hv_rule_codestream_header(own, defaults, NULL, -1, 1);
         }
-        if (error == NULL && (error = hv_rule_jpx_ipr(own, defaults, tree.ipr)) != NULL)
+        if (error == NULL && (error = hv_rule_jpx_ipr(own, defaults, tree->ipr)) != NULL)
+            *at = header_at;
+        if (error == NULL && (error = read_channels(&x, own)) != NULL)
             *at = header_at;
     }
-    if (error == NULL && (error = hv_rule_jpx_creg(jplhs, cregs)) != NULL)
-        *at = jplh.start;
+    while (error == NULL && count.jpch > 0 &&
+           hv_boxes_next(&next_jpch, &jpch, &error, at) == 1)
+        if (jpch.type == HV_BOX_JPCH)
+            error = read_jpch(&x, &jpch, h, at);
+    hv_boxes_file(&it, buf, size);
+    while (error == NULL && tree->jclx > 0 && hv_boxes_next(&it, &box, &error, at) == 1)
+        if (box.type == HV_BOX_JCLX)
+            error = read_jclx_headers(&x, &box, h, at);
+    /* The channels of each layer: a jplh's, or without jplh a codestream's
+     * (M.5.1.1). */
+    if (defaults != NULL)
+        hv_rule_opacity(defaults, &x.opacity);
+    if (error == NULL && jplhs > 0)
+        error = check_layers(&x, h, at);
+    for (i = 0; error == NULL && jplhs == 0 && defaults != NULL && i < x.nstreams; i++)
+        if ((error = hv_rule_layer_channels(NULL, defaults, &x.opacity, x.streams, x.nstreams,
+                                            i, (hv_creg_map){0, 0})) != NULL)
+            *at = jp2h.start;
     if (error == NULL && ftyp.jpxb &&
         (error = hv_rule_jpxb_layer(defaults, jpchs_read ? &first_jpch : NULL,
                                     jplhs ? &first_jplh : NULL)) != NULL)
         *at = size;
     if (error == NULL && ftyp.jp2)
-        error = check_jp2_rules(buf, size, &tree, &jp2h, &jp2c, &h[1], 0, 0, at);
+        error = check_jp2_rules(buf, size, tree, &jp2h, &jp2c, &h[1], 0, 0, at);
 done:
-    free(tree.mdat);
+    for (i = 0; i < x.nstreams; i++)
+        if (!x.streams[i].borrowed)
+            free(x.streams[i].is_signed);
+    free(x.shared.is_signed);
+    free(x.streams);
+    free(tree->mdat);
     return error;
 }
 
@@ -1288,6 +1478,7 @@ void hv_plt_init(hv_plt_reader *r, hv_plt_mode mode) {
 static void plt_reset_tile(hv_plt_reader *r) {
     memset(&r->zplt, 0, sizeof r->zplt);
     r->zeros = 0;
+    r->packets = 0;
     r->sum = 0;
 }
 
@@ -1342,10 +1533,12 @@ int hv_plt_read(hv_plt_reader *r, const uint8_t *buf, uint64_t *value) {
             ? (v != 0 && r->zeros != 0 ? "plt.padding-position" : NULL)
             : hv_rule_plt_entry(&r->count, v, profile);
         if (r->rule_error != NULL) continue;
-        if (v == 0)
+        if (v == 0) {
             r->zeros++;
-        else
+        } else {
+            r->packets++;
             r->sum = v > UINT64_MAX - r->sum ? UINT64_MAX : r->sum + v;
+        }
         *value = v;
         return 1;
     }
@@ -1418,8 +1611,7 @@ const char *hv_plt_end(hv_plt_reader *r, uint64_t packets) {
  * also marks the segments whose contents hv_segments checks. Unknown codes
  * retain the reader's skip behavior. */
 enum {
-    NO_SEGMENT = 1, MAIN_FORBIDDEN = 2, TILE_FORBIDDEN = 4,
-    MAIN_LAYOUT = 8, TILE_LAYOUT = 16
+    NO_SEGMENT = 1, MAIN_FORBIDDEN = 2, TILE_FORBIDDEN = 4
 };
 typedef struct {
     unsigned properties;
@@ -1434,18 +1626,18 @@ static const marker_info markers[256] = {
     [HV_EOC & 0xFF] = {NO_SEGMENT, NULL},
     [HV_SOP & 0xFF] = {NO_SEGMENT | MAIN_FORBIDDEN | TILE_FORBIDDEN, NULL},
     [HV_EPH & 0xFF] = {NO_SEGMENT | MAIN_FORBIDDEN | TILE_FORBIDDEN, NULL},
-    [HV_COD & 0xFF] = {TILE_LAYOUT, "invalid COD"},
+    [HV_COD & 0xFF] = {0, "invalid COD"},
     [HV_QCD & 0xFF] = {0, "invalid QCD"},
-    [HV_COC & 0xFF] = {MAIN_LAYOUT | TILE_LAYOUT, "invalid COC"},
+    [HV_COC & 0xFF] = {0, "invalid COC"},
     [HV_QCC & 0xFF] = {0, "invalid QCC"},
     [HV_RGN & 0xFF] = {0, "invalid RGN"},
-    [HV_POC & 0xFF] = {MAIN_LAYOUT | TILE_LAYOUT, "invalid POC"},
+    [HV_POC & 0xFF] = {0, "invalid POC"},
     [HV_TLM & 0xFF] = {TILE_FORBIDDEN, "invalid TLM"},
     [HV_PLM & 0xFF] = {TILE_FORBIDDEN, "invalid PLM"},
-    [HV_PPM & 0xFF] = {MAIN_LAYOUT | TILE_FORBIDDEN, "invalid PPM"},
-    [HV_PPT & 0xFF] = {MAIN_FORBIDDEN | TILE_LAYOUT, "invalid PPT"},
+    [HV_PPM & 0xFF] = {TILE_FORBIDDEN, "invalid PPM"},
+    [HV_PPT & 0xFF] = {MAIN_FORBIDDEN, "invalid PPT"},
     [HV_CRG & 0xFF] = {TILE_FORBIDDEN, "invalid CRG"},
-    [HV_PLT & 0xFF] = {MAIN_FORBIDDEN, NULL},
+    [HV_PLT & 0xFF] = {MAIN_FORBIDDEN, "invalid PLT"},
 };
 
 static const marker_info *marker(uint16_t code) {
@@ -1518,6 +1710,7 @@ int hv_codestream_open(hv_codestream *cs, const uint8_t *buf, size_t start, size
         return fail(cs, "out of memory", cs->pos);
     }
     hv_segments_init(&cs->segments, &cs->siz, cs->segment_components, profile_full(cs));
+    cs->segments.size = end - start;
     return 0;
 }
 
@@ -1540,6 +1733,7 @@ void hv_codestream_close(hv_codestream *cs) {
     size_t i;
     free(cs->components);
     free(cs->segment_components);
+    free(cs->segments.records);
     for (i = 0; cs->tile_pages != NULL && i < tile_pages(cs); i++)
         free(cs->tile_pages[i]);
     free(cs->tile_pages);
@@ -1627,6 +1821,20 @@ static hv_tile_count *tile_count(hv_codestream *cs, uint32_t tile) {
         (*page = calloc(page_tiles(cs, tile / TILE_PAGE), sizeof **page)) == NULL)
         return NULL;
     return &(*page)[tile % TILE_PAGE];
+}
+
+/* Room for the records of a tile-part with a POC: 0, or -1. */
+static int poc_records(hv_codestream *cs) {
+    size_t need = hv_segments_records(&cs->segments) + cs->segments.nrecords, room;
+    hv_poc_record *records;
+    if (need <= cs->record_room) return 0;
+    room = need > 2 * cs->record_room ? need : 2 * cs->record_room;
+    if (room > SIZE_MAX / sizeof *records ||
+        (records = realloc(cs->segments.records, room * sizeof *records)) == NULL)
+        return -1;
+    cs->segments.records = records;
+    cs->record_room = room;
+    return 0;
 }
 
 static int start_tile_part(hv_codestream *cs, hv_item *item) {
@@ -1762,8 +1970,6 @@ static int main_segment(hv_codestream *cs, uint16_t code, size_t end, hv_item *i
         return fail(cs, "main.marker-code", pos);   /* MainMarkerCode-Profile */
     if (info->properties & MAIN_FORBIDDEN)
         return fail(cs, "main.marker-code", pos);
-    if (info->properties & MAIN_LAYOUT)
-        cs->layout_override = 1;
     switch (code) {
     case HV_COD:
         if (cs->cods > 0)
@@ -1864,8 +2070,6 @@ static int tile_segment(hv_codestream *cs, uint16_t code, size_t end, hv_item *i
         default:
             break;
         }
-        if (info->properties & TILE_LAYOUT)
-            cs->layout_override = 1;
         if (info->decode_error != NULL &&
             (error = hv_segments_tile(&cs->segments, code, code == HV_COD ? &cs->tile_cod.body : NULL,
                                       code == HV_QCD ? &cs->tile_qcd.body : NULL, cs->buf + body,
@@ -1878,24 +2082,6 @@ static int tile_segment(hv_codestream *cs, uint16_t code, size_t end, hv_item *i
     item->end = end;
     item->sot = cs->sot;
     cs->pos = end;
-    return 1;
-}
-
-/* Outside the profile, the packet count rule applies where the main COD
- * alone lays the packets out and every one is listed (the end of
- * ../spec/j2k-codestream.asn1): a single tile, zero image and tile origins,
- * unit sampling, no layout override, and PLT in every tile-part. Not with
- * HV_READ_PADDED, which counts no entries. */
-static int packets_listed(const hv_codestream *cs) {
-    const SizFixed *f = cs->siz.fixed;
-    size_t i;
-    if (cs->plt_reader.mode == HV_PLT_PADDING || cs->part_without_plt || cs->layout_override ||
-        f->xosiz != 0 || f->yosiz != 0 ||     /* and so the tile origin (siz.tile-origin) */
-        f->xtsiz < f->xsiz || f->ytsiz < f->ysiz)
-        return 0;
-    for (i = 0; i < cs->siz.ncomponents; i++)
-        if (cs->siz.components[i].xrsiz != 1 || cs->siz.components[i].yrsiz != 1)
-            return 0;
     return 1;
 }
 
@@ -1933,10 +2119,10 @@ int hv_codestream_next(hv_codestream *cs, hv_item *item) {
             if ((error = hv_rule_tile_parts_end(cs->unfinished)) != NULL ||
                 (!packets_only(cs) && (error = hv_segments_end(&cs->segments)) != NULL))
                 return fail(cs, error, cs->pos);
-            if (!packets_only(cs) && cs->mode != HV_READ_JPIP_INDEX && (profile_full(cs) || packets_listed(cs)) &&
+            if (profile_full(cs) && cs->mode != HV_READ_JPIP_INDEX &&
                 (error = hv_rule_plt_packets(&cs->plt_reader.count,
                     hv_rule_packets(&cs->siz, &cs->cod.body.sgcod, &cs->cod.body.spcod),
-                    profile_full(cs))) != NULL)
+                    1)) != NULL)
                 return fail(cs, error, cs->pos);
             item->kind = HV_END;
             item->code = HV_EOC;
@@ -1956,16 +2142,21 @@ int hv_codestream_next(hv_codestream *cs, hv_item *item) {
         if (code == HV_SOD) {
             if (profile_full(cs) && cs->plts == 0)
                 return fail(cs, "codestream.no-plt", cs->tp_start);
-            cs->part_without_plt |= cs->plts == 0;
             /* The PLT coverage, and at the standard layer the rules at the
              * end of a tile-part header (hv_segments_data); zero entries
              * HV_READ_PADDED has accepted are not passed on. */
-            if (!packets_only(cs) && cs->mode != HV_READ_JPIP_INDEX && (error = hv_segments_data(
-                     &cs->segments, cs->buf + end, cs->tp_end - end, (unsigned)cs->plts,
-                     cs->plt_reader.sum,
-                     cs->plt_reader.mode == HV_PLT_PADDING ? 0 : cs->plt_reader.zeros)) !=
-                NULL)
-                return fail(cs, error, cs->tp_start);
+            if (!packets_only(cs) && cs->mode != HV_READ_JPIP_INDEX) {
+                const hv_tile_plt plt = {
+                    (unsigned)cs->plts, cs->plt_reader.packets,
+                    cs->plt_reader.mode == HV_PLT_PADDING ? 0 : cs->plt_reader.zeros,
+                    cs->plt_reader.sum
+                };
+                if (poc_records(cs) != 0)
+                    return fail(cs, "out of memory", cs->tp_start);
+                if ((error = hv_segments_data(&cs->segments, cs->buf + end, cs->tp_end - end,
+                                              &plt)) != NULL)
+                    return fail(cs, error, cs->tp_start);
+            }
             item->kind = HV_TILE_DATA;
             item->code = 0;
             item->plt_padding = cs->plt_reader.zeros;
@@ -2007,36 +2198,26 @@ const char *hv_registration_read(const hv_registration *r, size_t index,
 const char *hv_registration_open(const uint8_t *buf, const hv_box *box,
                                  hv_registration *registration, size_t *at) {
     hv_registration value = {0};
-    size_t length = box->end - box->payload;
-    const char *error = NULL;
-    if (box->type != HV_BOX_CREG || length < 10 || (length - 4) % 6 != 0)
-        error = "creg.extent";
-    else {
-        value.denominator_x = field_u16(buf + box->payload);
-        value.denominator_y = field_u16(buf + box->payload + 2);
-        value.entries = buf + box->payload + 4;
-        value.count = (length - 4) / 6;
-        if (!value.denominator_x || !value.denominator_y)
-            error = "creg.denominator";
-        for (size_t i = 0; error == NULL && i < value.count; i++) {
-            hv_registration_entry entry;
-            hv_registration_read(&value, i, &entry);
-            if (!entry.sampling_x || !entry.sampling_y)
-                error = "creg.sampling";
-            else if (entry.alignment_x >= value.denominator_x ||
-                     entry.alignment_y >= value.denominator_y)
-                error = "creg.alignment";
-            if (error != NULL) {
-                *at = box->payload + 4 + i * 6;
-                return error;
-            }
+    size_t rule_at = box->start;
+    const char *error = box->type != HV_BOX_CREG ? "creg.extent" : hv_rule_creg(buf, box, &rule_at);
+    if (error != NULL) {
+        *at = rule_at;
+        return error;
+    }
+    value.denominator_x = field_u16(buf + box->payload);
+    value.denominator_y = field_u16(buf + box->payload + 2);
+    value.entries = buf + box->payload + 4;
+    value.count = (box->end - box->payload - 4) / HV_CREG_ENTRY;
+    for (size_t i = 0; i < value.count; i++) {
+        hv_registration_entry entry;
+        hv_registration_read(&value, i, &entry);
+        if (!entry.sampling_x || !entry.sampling_y) {
+            *at = box->payload + 4 + i * HV_CREG_ENTRY;
+            return "creg.sampling";
         }
     }
-    if (error != NULL)
-        *at = box->start;
-    else
-        *registration = value;
-    return error;
+    *registration = value;
+    return NULL;
 }
 
 const char *hv_component_mapping_open(const uint8_t *buf, const hv_box *box,

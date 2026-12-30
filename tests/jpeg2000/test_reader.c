@@ -1251,6 +1251,210 @@ static bytes jpx_with(const bytes *rest) {
     return b;
 }
 
+/* A comp, then a jclx whose jlxi has these M, C and L, up to its jpch and
+ * jplh boxes. */
+static size_t begin_jclx(bytes *r, uint32_t m, uint32_t c, uint32_t l) {
+    size_t at = begin(r, "comp"), info;
+    box(r, "copt", "\0\0\0\x04\0\0\0\x04\0", 9);
+    box(r, "inst", "\0\0\0\0\0\0\0\0", 8);
+    end(r, at);
+    at = begin(r, "jclx");
+    info = begin(r, "jlxi");
+    u32(r, m); u32(r, c); u32(r, l); u32(r, 0); u32(r, 0);
+    end(r, info);
+    return at;
+}
+/* A creg of the `n` codestreams from `first` on. */
+static void put_creg(bytes *r, int first, int n) {
+    size_t at = begin(r, "creg");
+    int i;
+    u16(r, 1); u16(r, 1);
+    for (i = first; i < first + n; i++) { u16(r, (unsigned)i); u16(r, 0x0101); u16(r, 0); }
+    end(r, at);
+}
+
+/* A layer of 65 codestreams of one channel (T.801 M.5.1.2), the last its
+ * opacity, one of them signed: only the last may not be (T.800 Table
+ * I.16). The layer's jplh at the top level; in a jclx, of a large M; and in
+ * a jclx with the header of the last codestream, for that and one more. */
+static void check_many_channels(void) {
+    enum { STREAMS = 65, BPC = 26, SSIZ = 50 };
+    int form, k, i;
+    check(JPCH.d[BPC] == 7 && JP2C.d[SSIZ] == 7, "the depths of a base codestream", NULL);
+    for (form = 0; form < 3; form++) for (k = STREAMS - 2; k <= STREAMS; k++) {  /* STREAMS: none signed */
+        const int top = form == 2 ? STREAMS - 1 : STREAMS, streams = form == 2 ? STREAMS + 1 : STREAMS;
+        bytes r = {NULL, 0, 0}, b;
+        const char *error;
+        size_t at, jclx = 0, jplh, cdef, x;
+        for (i = 0; i < top; i++) {
+            size_t header = r.n;
+            add(&r, &JPCH);
+            if (i == k) r.d[header + BPC] |= 0x80;
+        }
+        for (i = 0; i < streams; i++) {
+            size_t stream = r.n;
+            add(&r, &JP2C);
+            if (i == k) r.d[stream + SSIZ] |= 0x80;
+        }
+        if (form != 0) {
+            jplh = begin(&r, "jplh");
+            put_creg(&r, 0, 1);
+            end(&r, jplh);
+            jclx = begin_jclx(&r, form == 1 ? 0xFFFFFFFFu : 2, form == 2, 1);
+            if (form == 2) {
+                size_t header = r.n;
+                add(&r, &JPCH);
+                if (k == STREAMS - 1) r.d[header + BPC] |= 0x80;
+            }
+        }
+        x = 32 + RREQ.n + JPX_JP2H.n + r.n;
+        jplh = begin(&r, "jplh");
+        put_creg(&r, 0, STREAMS);
+        cdef = begin(&r, "cdef");
+        u16(&r, 2);
+        u16(&r, 0); u16(&r, 0); u16(&r, 1);
+        u16(&r, STREAMS - 1); u16(&r, 1); u16(&r, 0);
+        end(&r, cdef);
+        end(&r, jplh);
+        if (form != 0) end(&r, jclx);
+        b = jpx_with(&r);
+        error = jpx_headers(&b, &at);
+        expect("the opacity of a layer of 65 codestreams", error, at,
+               k == STREAMS - 1 ? "cdef.opacity-signed" : NULL, k == STREAMS - 1 ? x : 0);
+        release(&b);
+        release(&r);
+    }
+}
+
+/* Layers of one or two jclx, from a generator, against their numbers as
+ * T.801 M.11.21 gives them: header Cprev + r * C + c, layer Lprev + r * L +
+ * j, and with creg boxes codestream Cmap(r, c), which in a second jclx can
+ * be of a header past its own, or of none: not checked. Each jpch has one
+ * channel, or two by a cmap, and each jplh a chroma key of one or two. */
+static void check_jclx_layers(void) {
+    enum { MOST = 40 };
+    uint32_t seed = 7;
+    unsigned valid = 0, invalid = 0, remapped = 0, round;
+#define NEXT(n) ((seed = seed * 1103515245u + 12345u) >> 16) % (n)
+    for (round = 0; round < 3000; round++) {
+        const unsigned creg = NEXT(2), top = 1 + NEXT(3), top_layers = creg ? 1 : 1 + NEXT(top),
+                       boxes = 1 + NEXT(2);
+        unsigned channels[MOST], headers = 0, layers, i, j, k, n, keyed = 0;
+        struct { unsigned stream, nch; size_t at; } keys[MOST];
+        struct { unsigned m, c, l; int open; } jclx[2];
+        bytes r = {NULL, 0, 0}, b;
+        const char *error, *want = NULL;
+        size_t at, want_at = 0, box_at, base = 32 + RREQ.n + JPX_JP2H.n;
+        for (i = 0; i < top; i++) {
+            box_at = begin(&r, "jpch");
+            channels[headers] = 1 + NEXT(2);
+            put(&r, IHDR.d, IHDR.n);
+            if (channels[headers++] == 2) box(&r, "cmap", "\0\0\0\0\0\0\0", 8);
+            end(&r, box_at);
+        }
+        for (n = top, k = 0; k < boxes; k++) {
+            jclx[k].c = NEXT(3);
+            jclx[k].l = 1 + NEXT(2);
+            jclx[k].m = 1 + NEXT(3);
+            jclx[k].open = k == boxes - 1 && jclx[k].c != 0 && NEXT(2);
+            if (jclx[k].open) jclx[k].m = NEXT(4);
+            n += jclx[k].m * jclx[k].c;
+        }
+        for (i = 0; i < n; i++) add(&r, &JP2C);
+        for (i = 0; i < top_layers; i++) {
+            box_at = begin(&r, "jplh");
+            if (creg) put_creg(&r, 0, 1);
+            end(&r, box_at);
+        }
+        layers = top_layers;
+        for (k = 0; k < boxes; k++) {
+            const unsigned first = headers;
+            size_t start = begin_jclx(&r, jclx[k].open ? 0 : jclx[k].m, jclx[k].c, jclx[k].l);
+            if (k > 0) {                        /* one comp only */
+                size_t comp = 8 + 17 + 16;
+                memmove(r.d + start - comp, r.d + start, r.n - start);
+                start -= comp;
+                r.n -= comp;
+            }
+            for (i = 0; i < jclx[k].c; i++) {
+                const unsigned two = NEXT(2);
+                box_at = begin(&r, "jpch");
+                if (two) box(&r, "cmap", "\0\0\0\0\0\0\0", 8);
+                end(&r, box_at);
+                for (j = 0; j < jclx[k].m; j++) channels[first + j * jclx[k].c + i] = 1 + two;
+            }
+            headers += jclx[k].m * jclx[k].c;
+            for (i = 0; i < jclx[k].l; i++) {
+                /* A codestream c of the top-level ones, or of the jclx. */
+                const unsigned in = jclx[k].c != 0 && NEXT(2), nch = NEXT(6) == 0 ? 1 + NEXT(2) : 0,
+                               c = in ? first + NEXT(jclx[k].c) : NEXT(top);
+                box_at = begin(&r, "jplh");
+                if (creg) put_creg(&r, (int)c, 1);
+                if (nch) box(&r, "opct", nch == 1 ? "\2\1\0" : "\2\2\0\0", 2 + nch);
+                end(&r, box_at);
+                for (j = 0; nch != 0 && j < jclx[k].m; j++) {
+                    keys[keyed].stream = !creg ? layers + j * jclx[k].l + i
+                                         : in ? first - top + j * jclx[k].c + c : c;
+                    keys[keyed].nch = nch;
+                    keys[keyed++].at = base + box_at;
+                    remapped += creg && in && first != top;
+                }
+            }
+            layers += jclx[k].m * jclx[k].l;
+            end(&r, start);
+        }
+        for (i = 0; want == NULL && i < keyed; i++)
+            if (keys[i].stream < n && channels[keys[i].stream] != keys[i].nch) {
+                want = "opct.channels";
+                want_at = keys[i].at;
+            }
+        if (!creg && layers > n) {
+            want = "jplh.codestream";
+            want_at = base + r.n;
+        }
+        b = jpx_with(&r);
+        error = jpx_headers(&b, &at);
+        expect("generated layers of jclx boxes", error, at, want, want_at);
+        release(&b);
+        valid += want == NULL;
+        invalid += want != NULL && strcmp(want, "opct.channels") == 0;
+        release(&r);
+    }
+#undef NEXT
+    check(valid > 500 && invalid > 300 && remapped > 50, "generated jclx boxes, valid and not", NULL);
+}
+
+/* A creg of 4,200 entries in 4,200 replicas, more than 2^24 past the bytes
+ * of the file: no verdict. */
+static void check_creg_replicas(void) {
+    enum { TIMES = 4200 };
+    bytes r = {NULL, 0, 0}, b;
+    const char *error;
+    size_t at, jclx, jplh, creg, x;
+    int i;
+    add(&r, &JPCH);
+    for (i = 0; i <= TIMES; i++) add(&r, &JP2C);
+    jplh = begin(&r, "jplh");
+    put_creg(&r, 0, 1);
+    end(&r, jplh);
+    jclx = begin_jclx(&r, TIMES, 1, 1);
+    add(&r, &JPCH);
+    x = 32 + RREQ.n + JPX_JP2H.n + r.n;
+    jplh = begin(&r, "jplh");
+    creg = begin(&r, "creg");
+    u16(&r, 1); u16(&r, 1);
+    for (i = 0; i < TIMES; i++) { u16(&r, 1); u16(&r, 0x0101); u16(&r, 0); }
+    end(&r, creg);
+    box(&r, "cdef", "\0\1\0\0\0\0\0\1", 8);
+    end(&r, jplh);
+    end(&r, jclx);
+    b = jpx_with(&r);
+    error = jpx_headers(&b, &at);
+    expect("a large creg in many replicas", error, at, "creg.replica-limit", x);
+    release(&b);
+    release(&r);
+}
+
 static void check_jpx_header_boxes(void) {
     bytes r = {NULL, 0, 0}, b;
     const char *error;
@@ -1444,7 +1648,7 @@ static void check_jpx_header_boxes(void) {
     add(&r, &JP2C);
     x = 32 + RREQ.n + JPX_JP2H.n + r.n;
     box(&r, "jplh", NULL, 0);
-    box(&r, "jplh", "\0\0\0\x0C" "creg\0\0\0\0", 12);
+    box(&r, "jplh", "\0\0\0\x12" "creg\0\x01\0\x01\0\0\x01\x01\0\0", 18);
     b = jpx_with(&r);
     error = jpx_headers(&b, &at);
     expect("creg in one jplh of two", error, at, "jpx.creg", x);
@@ -1556,11 +1760,13 @@ static size_t sot(bytes *b, unsigned isot, unsigned tpsot, unsigned tnsot) {
 }
 static void sot_end(bytes *b, size_t at) { set32(b, at + 6, (uint32_t)(b->n - at)); }
 
-/* A tile-part: SOT, PLT of one packet of `data` bytes, SOD, data. */
+/* A tile-part: SOT, PLT of one packet of `data` bytes (none for 0), SOD,
+ * data. */
 static void tile_part(bytes *b, unsigned isot, unsigned tpsot, unsigned tnsot, size_t data) {
     size_t at = sot(b, isot, tpsot, tnsot), i;
     uint64_t v = data;
-    plt(b, 0, &v, 1);
+    if (data != 0)
+        plt(b, 0, &v, 1);
     u16(b, HV_SOD);
     for (i = 0; i < data; i++)
         u8(b, 0x5A);
@@ -1766,7 +1972,8 @@ static void check_codestreams(void) {
             qcd(&b);
             for (j = 0; j < cases[k].n; j++) {
                 starts[j] = b.n;
-                tile_part(&b, cases[k].parts[j][0], cases[k].parts[j][1], cases[k].parts[j][2], 1);
+                tile_part(&b, cases[k].parts[j][0], cases[k].parts[j][1], cases[k].parts[j][2],
+                          cases[k].parts[j][1] == 0);      /* one packet a tile */
             }
             u16(&b, HV_EOC);
             ncallocs = 0;
@@ -2070,21 +2277,18 @@ static void check_codestreams(void) {
                i == 2 ? NULL : "invalid PLT", t + 12);
     }
 
-    /* The packet count, where the main COD lays the packets out and every
-     * tile-part lists them: one entry more than the packets (1 per
-     * component). Not with a COC or POC in the main header, a COD, COC or
-     * POC in a tile-part header, an image origin (the tile origin is
-     * within it), a tile smaller than the image, or a sub-sampled
-     * component. The cases: 0 counted; 1, 2 main COC, POC; 3, 4, 5 tile
-     * COD, COC, POC; 6, 7 XOsiz, YOsiz; 8, 9 XTsiz, YTsiz; 10 counted, 2
-     * components; 11, 12, 13 XRsiz of the first, YRsiz of the second, both
-     * of the second. */
-    for (i = 0; i < 14; i++) {
+    /* The packet count of a tile: its packets (1 per component), and one
+     * entry more. The cases: 0 plain; 1, 2 main COC, POC; 3, 4, 5 tile
+     * COD, COC, POC; 6, 7 XOsiz, YOsiz; 8, 9 XTsiz, YTsiz, the excess in
+     * the second tile; 10 2 components; 11, 12, 13 XRsiz of the first,
+     * YRsiz of the second, both of the second. */
+    for (i = 0; i < 28; i++) {
         uint32_t f[8] = {4, 4, 0, 0, 4, 4, 0, 0};
         uint8_t xr[2] = {1, 1}, yr[2] = {1, 1};
         uint64_t v[3] = {1, 1, 1};
-        int ncomps = i >= 10 ? 2 : 1, listed = i == 0 || i == 10;
-        size_t t;
+        int extra = i >= 14, ncomps = i % 14 >= 10 ? 2 : 1;
+        size_t t, first, k = i;
+        i %= 14;
         clear(&b);
         if (i == 6 || i == 7) {
             f[i - 4] = 1;               /* XOsiz or YOsiz */
@@ -2113,25 +2317,23 @@ static void check_codestreams(void) {
             seg(&b, HV_COC, "\x00\x00\x00\x04\x04\x00\x01", 7);
         if (i == 5)
             seg(&b, HV_POC, "\x00\x00\x00\x01\x01\x00\x01", 7);
-        plt(&b, 0, v, ncomps + 1);
+        first = i == 8 || i == 9 ? 1 : (size_t)(ncomps + extra);
+        plt(&b, 0, v, (int)first);
         u16(&b, HV_SOD);
-        put(&b, "\x5A\x5A\x5A", (size_t)ncomps + 1);
+        put(&b, "\x5A\x5A\x5A", first);
         sot_end(&b, t);
         if (i == 8 || i == 9) {
-            /* B.11 requires the second tile too; this case concerns the
-             * deliberately unchecked packet count of a multi-tile image. */
             t = sot(&b, 1, 0, 1);
-            plt(&b, 0, v, ncomps + 1);
+            plt(&b, 0, v, ncomps + extra);
             u16(&b, HV_SOD);
-            put(&b, "\x5A\x5A\x5A", (size_t)ncomps + 1);
+            put(&b, "\x5A\x5A\x5A", (size_t)(ncomps + extra));
             sot_end(&b, t);
         }
         u16(&b, HV_EOC);
         error = cs_check(&b, 0, &at);
-        if (listed)
-            expect("one entry more than the packets", error, at, "plt.packet-count", b.n - 2);
-        else
-            check(error == NULL, "one entry more than the packets, not counted", error);
+        expect(extra ? "one entry more than the packets" : "one entry per packet", error, at,
+               extra ? "plt.packet-count" : NULL, t);
+        i = k;
     }
 
     /* The first marker other than SOC; SOP and EPH in the main header; a
@@ -2252,9 +2454,13 @@ static void check_codestreams(void) {
      * COM. */
     {
         uint64_t v[2] = {3, 0};
+        uint32_t f[8] = {4, 4, 0, 0, 4, 4, 0, 0};
         size_t t, first = 0;
         clear(&b);
-        main_header(&b, 4, 4);
+        u16(&b, HV_SOC);
+        siz(&b, f, 1, NULL, NULL);
+        seg(&b, HV_COD, "\x00\x00\x00\x02\x00\x00\x04\x04\x00\x01", 10);    /* 2 layers */
+        qcd(&b);
         for (i = 0; i < 2; i++) {
             t = sot(&b, 0, (unsigned)i, 2);
             if (i == 0)
@@ -2613,6 +2819,275 @@ static bytes gap_stream(const gap_case *c) {
     return b;
 }
 
+/* 400 tiles of 8,192 or 8,191 layers, by a COD of their own, under a main
+ * POC of 8,192 changes, the k-th to layer k + 1: valid whatever the order of
+ * the tiles, and not with a tile of 8,193 layers. */
+static void check_main_poc_tiles(void) {
+    enum { TILES = 400, CHANGES = 8192 };
+    const uint32_t f[8] = {16 * TILES, 16, 0, 0, 16, 16, 0, 0};
+    bytes poc = {NULL, 0, 0};
+    int form, i;
+    for (i = 1; i <= CHANGES; i++) {        /* RSpoc 0, CSpoc 0, LYEpoc, REpoc 33, CEpoc 1, LRCP */
+        u16(&poc, 0);
+        u16(&poc, (unsigned)i);
+        put(&poc, "\x21\x01", 3);
+    }
+    for (form = 0; form < 4; form++) {      /* alternating, grouped, grouped the other way */
+        bytes b = {NULL, 0, 0};
+        const char *error;
+        size_t at, last = 0;
+        u16(&b, HV_SOC);
+        siz(&b, f, 1, NULL, NULL);
+        cod(&b);
+        qcd(&b);
+        seg(&b, HV_POC, poc.d, poc.n);
+        for (i = 0; i < TILES; i++) {
+            uint8_t body[] = {0, 0, 0, 0, 0, 0, 4, 4, 0, 1};
+            int fewer = form == 1 ? i >= TILES / 2 : form == 2 ? i < TILES / 2 : i % 2;
+            unsigned layers = CHANGES - (fewer != 0);
+            if (form == 3 && i == TILES - 1) layers = CHANGES + 1;
+            body[2] = (uint8_t)(layers >> 8);
+            body[3] = (uint8_t)layers;
+            last = sot(&b, (unsigned)i, 0, 1);
+            seg(&b, HV_COD, body, sizeof body);
+            u16(&b, HV_SOD);
+            sot_end(&b, last);
+        }
+        u16(&b, HV_EOC);
+        error = cs_check(&b, 0, &at);
+        expect("a main POC over tiles of two numbers of layers", error, at,
+               form == 3 ? "poc.coverage" : NULL, form == 3 ? last : 0);
+        release(&b);
+    }
+    release(&poc);
+}
+
+/* 4,200 tiles of 100 layers and 4,096 components, one with all its 409,600
+ * packets, empty and a byte each (T.800 B.10.3), the first or the last.
+ * Component 0 has NL 1 by a main COC, whose resolution 1 the main POC leaves
+ * out, and NL 0 by each tile's: every tile needs a pass over the components,
+ * more of them than poc.coverage-limit allows for a codestream of fewer
+ * bytes. Valid in either order. */
+static void check_main_poc_order(void) {
+    enum { TILES = 4200, COMPONENTS = 4096, LAYERS = 100, DATA = LAYERS * COMPONENTS };
+    const uint32_t f[8] = {16 * TILES, 16, 0, 0, 16, 16, 0, 0};
+    uint8_t *data = calloc(DATA, 1);
+    int last, i;
+    if (data == NULL) abort();
+    for (last = 0; last < 2; last++) {
+        bytes b = {NULL, 0, 0};
+        const char *error;
+        size_t at;
+        u16(&b, HV_SOC);
+        siz(&b, f, COMPONENTS, NULL, NULL);
+        seg(&b, HV_COD, "\0\0\0\x64\0\0\4\4\0\1", 10);    /* cod's, with 100 layers */
+        seg(&b, HV_QCD, "\x40\x40\x40\x40\x40", 5);
+        seg(&b, HV_COC, "\0\0\0\1\4\4\0\1", 8);
+        /* RSpoc 0, CSpoc 0, LYEpoc 100, REpoc 1, CEpoc 4,096, LRCP */
+        seg(&b, HV_POC, "\0\0\0\0\x64\1\x10\0\0", 9);
+        for (i = 0; i < TILES; i++) {
+            size_t part = sot(&b, (unsigned)i, 0, 1);
+            seg(&b, HV_COC, "\0\0\0\0\4\4\0\1", 8);
+            u16(&b, HV_SOD);
+            if (i == (last ? TILES - 1 : 0)) put(&b, data, DATA);
+            sot_end(&b, part);
+        }
+        u16(&b, HV_EOC);
+        error = cs_check(&b, 0, &at);
+        expect(last ? "a main POC, the last tile with data" : "a main POC, the first tile with data",
+               error, at, NULL, 0);
+        release(&b);
+    }
+    free(data);
+}
+
+/* A tile of up to four packets in up to four tile-parts, with EPH signalled:
+ * only the last packet may be without one (T.800 B.11), also alone in its
+ * tile-part or before tile-parts without data. The packets are a header of
+ * a zero byte each, with an SOP or not. */
+static void check_cut_packets(void) {
+#define WHOLE "\x00\xFF\x92"
+#define SOP(n) "\xFF\x91\x00\x04\x00" n
+    static const struct {
+        const char *what;
+        struct { const char *data; size_t n; int packets; } part[4];    /* packets: in its PLT */
+        int bad;                    /* the tile-part at fault, or -1 */
+    } cases[] = {
+#define PART(d, packets) {d, sizeof (d) - 1, packets}
+        {"the last packet cut, alone", {PART(WHOLE, 1), PART(WHOLE, 1), PART("\x00", 1)}, -1},
+        {"with an SOP", {PART(SOP("\x00") WHOLE, 1), PART(SOP("\x01") "\x00", 1)}, -1},
+        {"without a PLT", {PART(WHOLE, 0), PART("\x00", 0)}, -1},
+        {"then tile-parts without data", {PART(WHOLE, 1), PART("\x00", 1), PART("", 0), PART("", 0)},
+         -1},
+        {"then data", {PART(WHOLE, 1), PART("\x00", 1), PART(WHOLE, 1)}, 2},
+        {"then none and then data", {PART(WHOLE, 0), PART("\x00", 0), PART("", 0), PART("\x00", 0)},
+         3},
+        {"two packets without an EPH, by the PLT", {PART(WHOLE, 1), PART("\x00\x00", 2)}, 1},
+        {"two packets without an EPH, by the SOP",
+         {PART(SOP("\x00") WHOLE, 1), PART(SOP("\x01") "\x00" SOP("\x02") "\x00", 0)}, 1},
+        {"no EPH in the tile", {PART("\x00", 1)}, -1},
+        {"no EPH in the tile, without a PLT", {PART("\x00", 0)}, -1},
+        {"no EPH in the first tile-part, then data", {PART("\x00", 0), PART(WHOLE, 0)}, 1},
+#undef PART
+    };
+    size_t k;
+    int i;
+    for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+        const uint32_t f[8] = {4, 4, 0, 0, 4, 4, 0, 0};
+        const uint64_t half[] = {1, 1};
+        bytes b = {NULL, 0, 0};
+        const char *error;
+        size_t at, bad = 0;
+        u16(&b, HV_SOC);
+        siz(&b, f, 1, NULL, NULL);
+        seg(&b, HV_COD, "\x06\x00\x00\x04\x00\x00\x04\x04\x00\x01", 10);   /* SOP, EPH; 4 layers */
+        qcd(&b);
+        for (i = 0; i < 4 && cases[k].part[i].data != NULL; i++) {
+            const uint64_t all = cases[k].part[i].n;
+            size_t start = sot(&b, 0, (unsigned)i, 0);
+            if (cases[k].part[i].packets != 0)
+                plt(&b, 0, cases[k].part[i].packets == 1 ? &all : half, cases[k].part[i].packets);
+            u16(&b, HV_SOD);
+            if (i == cases[k].bad) bad = start;
+            put(&b, cases[k].part[i].data, cases[k].part[i].n);
+            sot_end(&b, start);
+        }
+        u16(&b, HV_EOC);
+        error = cs_check(&b, 0, &at);
+        expect(cases[k].what, error, at, cases[k].bad < 0 ? NULL : "codestream.eph-missing", bad);
+        release(&b);
+    }
+#undef SOP
+#undef WHOLE
+}
+
+/* SOP and EPH against the packets of the PLT (T.800 A.7.3, A.8), in a tile of
+ * eight packets in up to three tile-parts, the headers in the data or in a
+ * PPT. */
+static void check_marker_packets(void) {
+#define SOP(n) "\xFF\x91\x00\x04\x00" n
+#define EPH "\xFF\x92"
+    enum { SOPS = 2, EPHS = 4, PPT = 8, SPLIT = 16 };
+    static const struct {
+        const char *what;
+        int form;           /* what COD signals, the headers in a PPT, and a PLT segment
+                             * for each entry, the last one first */
+        struct { const char *data; size_t n; const char *plt; size_t entries; } part[3];
+        const char *want;
+        int bad;            /* the tile-part at fault */
+    } cases[] = {
+#define PART(d, lengths) {d, sizeof (d) - 1, lengths, sizeof (lengths) - 1}
+        /* The EPH of each packet. */
+        {"an EPH in the second packet alone", EPHS, {PART("\0\0" EPH, "\1\3")},
+         "codestream.eph-missing", 0},
+        {"an EPH in the first packet alone", EPHS, {PART("\0" EPH "\0", "\3\1")}, NULL, 0},
+        {"none in the second of three", EPHS, {PART("\0" EPH "\0\0" EPH, "\3\1\3")},
+         "codestream.eph-missing", 0},
+        {"an EPH over two packets", EPHS, {PART("\0" EPH "\0" EPH, "\2\4")},
+         "codestream.eph-missing", 0},
+        {"two EPH in a packet", EPHS, {PART("\0" EPH "\0" EPH, "\6")}, "codestream.eph-repeated", 0},
+        {"PLT segments out of order", EPHS | SPLIT, {PART("\0" EPH "\0\0" EPH "\0", "\4\3\1")},
+         NULL, 0},
+        {"PLT segments out of order, an EPH missing", EPHS | SPLIT,
+         {PART("\0" EPH "\0\0" EPH "\0", "\3\1\4")}, "codestream.eph-missing", 0},
+        /* Nsop: the index of the packet. */
+        {"Nsop 2 for the third packet", SOPS, {PART("\0\0" SOP("\2") "\0", "\1\1\7")}, NULL, 0},
+        {"Nsop 1 for the third packet", SOPS, {PART("\0\0" SOP("\1") "\0", "\1\1\7")},
+         "sop.sequence", 0},
+        {"Nsop 3 for the third packet", SOPS, {PART("\0\0" SOP("\3") "\0", "\1\1\7")},
+         "sop.sequence", 0},
+        {"Nsop over two PLTs", SOPS, {PART("\0\0", "\1\1"), PART("\0" SOP("\3") "\0", "\1\7")},
+         NULL, 0},
+        {"Nsop from the second PLT alone", SOPS,
+         {PART("\0\0", "\1\1"), PART("\0" SOP("\1") "\0", "\1\7")}, "sop.sequence", 1},
+        {"Nsop after a PLT, without one", SOPS, {PART("\0\0", "\1\1"), PART(SOP("\2") "\0", "")},
+         NULL, 0},
+        {"Nsop past the packet after a PLT", SOPS,
+         {PART("\0\0", "\1\1"), PART(SOP("\3") "\0", "")}, "sop.sequence", 1},
+        {"Nsop after a tile-part without a PLT", SOPS,
+         {PART("\0\0\0", ""), PART("\0" SOP("\4") "\0\0" SOP("\6") "\0", "\1\7\1\7")}, NULL, 0},
+        {"Nsop below the packets before it", SOPS,
+         {PART("\0\0\0", ""), PART("\0" SOP("\1") "\0", "\1\7")}, "sop.sequence", 1},
+        {"Nsop from an SOP two packets before", SOPS,
+         {PART("\0\0\0", ""), PART("\0" SOP("\4") "\0\0" SOP("\5") "\0", "\1\7\1\7")},
+         "sop.sequence", 1},
+        {"Nsop of an earlier tile-part's SOP", SOPS,
+         {PART(SOP("\0") "\0", ""), PART("\0" SOP("\1") "\0", "")}, "sop.sequence", 1},
+        {"Nsop past an unmarked packet", SOPS,
+         {PART(SOP("\0") "\0", ""), PART("\0" SOP("\2") "\0", "")}, NULL, 0},
+        /* An SOP is in front of a packet. */
+        {"an SOP in a packet", SOPS, {PART("\0\0" SOP("\1") "\0", "\1\10")}, "sop.position", 0},
+        {"an SOP over two packets", SOPS, {PART("\0" SOP("\1") "\0", "\1\3\4")}, "sop.position", 0},
+        /* Lengths that count the SOP, and that do not. */
+        {"SOP in the lengths", SOPS | EPHS,
+         {PART(SOP("\0") "\0" EPH "\0" EPH SOP("\2") "\0", "\11\3\7")}, NULL, 0},
+        {"SOP not in the lengths", SOPS | EPHS,
+         {PART(SOP("\0") "\0" EPH "\0" EPH SOP("\2") "\0", "\3\3\1")}, NULL, 0},
+        {"SOP not in the lengths, an EPH missing", SOPS | EPHS,
+         {PART(SOP("\0") "\0\0" EPH SOP("\2") "\0" EPH, "\1\3\3")}, "codestream.eph-missing", 0},
+        {"SOP not in the lengths, a wrong Nsop", SOPS, {PART("\0\0" SOP("\1") "\0", "\1\1\1")},
+         "sop.sequence", 0},
+        {"SOP not in the lengths, one in a packet", SOPS, {PART("\0\0" SOP("\1") "\0", "\1\2")},
+         "sop.position", 0},
+        {"two SOP for a packet", SOPS, {PART(SOP("\0") SOP("\1") "\0", "\1")}, "sop.position", 0},
+        {"no length for an SOP", SOPS, {PART("\0" SOP("\1"), "\1")}, "plt.coverage", 0},
+        /* Packed headers: a packet without a body is not in the data. */
+        {"packed, Nsop 1 at the start", SOPS | PPT, {PART(SOP("\1") "\0", "")}, NULL, 0},
+        {"packed, Nsop 1 after data", SOPS | PPT, {PART("\0" SOP("\1") "\0", "")}, NULL, 0},
+        {"packed, Nsop 0 after data", SOPS | PPT, {PART("\0" SOP("\0") "\0", "")}, "sop.sequence", 0},
+        {"packed, Nsop 0 after data of another tile-part", SOPS | PPT,
+         {PART("\0", ""), PART(SOP("\0") "\0", "")}, "sop.sequence", 1},
+        {"packed, Nsop 2 after a zero length", SOPS | PPT,
+         {PART("\0" SOP("\2") "\0", "\1\0\7")}, NULL, 0},
+        {"packed, Nsop 1 after a zero length", SOPS | PPT,
+         {PART("\0" SOP("\1") "\0", "\1\0\7")}, "sop.sequence", 0},
+        {"packed, a zero length left out", SOPS | PPT, {PART("\0" SOP("\2") "\0", "\1\7")}, NULL, 0},
+        {"packed, zero lengths alone", SOPS | PPT, {PART("", "\0\0"), PART(SOP("\1") "\0", "\7")},
+         "sop.sequence", 1},
+        {"packed, an SOP for a zero length", SOPS | PPT,
+         {PART(SOP("\0") SOP("\1") "\0", "\0\1")}, NULL, 0},
+#undef PART
+    };
+    size_t k, j;
+    int i;
+    for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+        const uint32_t f[8] = {4, 4, 0, 0, 4, 4, 0, 0};
+        uint8_t body[] = {0, 0, 0, 8, 0, 0, 4, 4, 0, 1};    /* 8 layers */
+        const int form = cases[k].form;
+        bytes b = {NULL, 0, 0};
+        const char *error;
+        size_t at, bad = 0;
+        body[0] = (uint8_t)(form & (SOPS | EPHS));
+        u16(&b, HV_SOC);
+        siz(&b, f, 1, NULL, NULL);
+        seg(&b, HV_COD, body, sizeof body);
+        qcd(&b);
+        for (i = 0; i < 3 && cases[k].part[i].data != NULL; i++) {
+            const size_t n = cases[k].part[i].entries;
+            uint64_t lengths[8];
+            size_t start = sot(&b, 0, (unsigned)i, 0);
+            for (j = 0; j < n; j++)
+                lengths[j] = (uint8_t)cases[k].part[i].plt[j];
+            if (form & SPLIT)
+                for (j = 0; j < n; j++)
+                    plt(&b, (unsigned)(2 * (n - 1 - j)), &lengths[n - 1 - j], 1);
+            else if (n != 0)
+                plt(&b, 0, lengths, (int)n);
+            if (form & PPT) seg(&b, HV_PPT, "\0\0\0\0\0\0\0\0\0", 9);
+            u16(&b, HV_SOD);
+            if (i == cases[k].bad) bad = start;
+            put(&b, cases[k].part[i].data, cases[k].part[i].n);
+            sot_end(&b, start);
+        }
+        u16(&b, HV_EOC);
+        error = cs_check(&b, 0, &at);
+        expect(cases[k].what, error, at, cases[k].want, cases[k].want != NULL ? bad : 0);
+        release(&b);
+    }
+#undef EPH
+#undef SOP
+}
+
 /* The rules of hv_segments, and of the main header's profiles, on
  * segments the corpus does not carry: component indices and progression
  * changes of two bytes (Csiz 257, whose main header ends at 833), tile-part
@@ -2762,6 +3237,8 @@ static void check_box_gaps(void) {
 
     clear(&r);                          /* Ncs 2: its codestream and the inner j2cx's */
     add(&r, &JPCH);
+    add(&r, &JPCH);
+    add(&r, &JPCH);
     add(&r, &JP2C);
     j = begin(&r, "j2cx");
     box(&r, "j2ci", "\0\0\0\x02\0\0\0\0", 8);
@@ -2850,6 +3327,7 @@ static void check_box_depth(void) {
             for (fault = 0; fault < 3; fault++) {
                 clear(&r);
                 add(&r, &JPCH);
+                if (kind) add(&r, &JPCH);   /* the header of its codestream */
                 add(&r, &JP2C);
                 for (i = 0; i < depth; i++) {
                     starts[i] = begin(&r, kind ? "j2cx" : "asoc");
@@ -2887,6 +3365,7 @@ static void check_box_depth(void) {
     /* An ftbl at the last supported level: its fragment must still be
      * checked after the tree succeeds. DR 0 with no mdat is invalid. */
     clear(&r);
+    add(&r, &JPCH);
     add(&r, &JPCH);
     add(&r, &JP2C);
     for (i = 0; i < HV_BOX_DEPTH_MAX - 1; i++) {
@@ -2941,10 +3420,11 @@ static void check_fragment_lists(void) {
         const char *error;
         char what[80];
         add(&r, &JPCH); add(&r, &JP2C);
+        add(&r, &JPCH);         /* a header for the second codestream */
         if (nested) {
             j2cx = begin(&r, "j2cx");
             box(&r, "j2ci", "\0\0\0\x01\0\0\0\0", 8);
-        } else add(&r, &JPCH); /* a header for the second top-level stream */
+        }
         ftbl = begin(&r, "ftbl"); flst = begin(&r, "flst");
         u16(&r, cases[k].nf);
         for (i = 0; i < cases[k].tuples; i++) {
@@ -2976,6 +3456,7 @@ static void check_rule_functions(void) {
     hv_siz siz;
     hv_segments s;
     hv_component component;
+    Component sampling = {0};
     hv_header jplh;
     uint64_t end = 0;
 
@@ -2984,6 +3465,8 @@ static void check_rule_functions(void) {
     fixed.csiz = 1;
     memset(&siz, 0, sizeof siz);
     siz.fixed = &fixed;
+    sampling.xrsiz = sampling.yrsiz = 1;
+    siz.components = &sampling;
     siz.ncomponents = 1;
     hv_segments_init(&s, &siz, &component, 0);
     check(hv_segments_main(&s, HV_COM, NULL, NULL, (const uint8_t *)"", 0) == NULL,
@@ -3090,6 +3573,12 @@ static void check_plt_repeated(void) {
                   hv_plt_end(&more, 3) != NULL && strcmp(more.error, "plt.packet-count") == 0 &&
                   hv_plt_end(&invalid, 0) != NULL && strcmp(invalid.error, "codestream.packet-count") == 0,
                   "precomputed packet count exact boundaries", NULL);
+            /* B.11: the standard layer lets a tile drop its last packets. */
+            check(hv_rule_plt_packets(&r.count, 3, 0) == NULL &&
+                  hv_rule_plt_packets(&r.count, 2, 0) == NULL &&
+                  hv_rule_plt_packets(&r.count, 1, 0) != NULL &&
+                  hv_rule_plt_packets(&r.count, 3, 1) != NULL,
+                  "dropped packets only at the standard layer", NULL);
         } else {
             check(hv_plt_end(&r, 1) != NULL && strcmp(r.error, "plt.zero-length") == 0,
                   "padding cannot replace an expected packet", r.error);
@@ -3605,6 +4094,9 @@ int main(int argc, char **argv) {
     check_links();
     check_jp2_headers();
     check_jpx_header_boxes();
+    check_many_channels();
+    check_jclx_layers();
+    check_creg_replicas();
     check_rreqs();
     check_marker_framing();
     check_selected_header();
@@ -3619,6 +4111,10 @@ int main(int argc, char **argv) {
     check_plt_repeated();
     check_plt_packets();
     check_segment_gaps();
+    check_main_poc_tiles();
+    check_main_poc_order();
+    check_cut_packets();
+    check_marker_packets();
     check_box_gaps();
     check_box_depth();
     check_fragment_lists();
