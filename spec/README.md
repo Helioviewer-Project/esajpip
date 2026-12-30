@@ -287,43 +287,38 @@ Run this workflow when a model or harness changes, or when updating the
 compiler pin. Everything runs offline. Run these commands from the repository
 root.
 
-1. Get an asn1scc repository containing the commit pinned in `spec/VERSION`.
-   Its checked-out branch and working tree do not matter: the build script
-   exports that upstream commit to a clean tree, builds the unmodified
-   compiler in Linux Docker, and runs the relevant upstream regressions:
+The default compiler is `spec/asn1c/` (written in Blood; toolchain version
+pinned in `spec/asn1c/BLOOD_VERSION`). Upstream `asn1scc` (pinned in
+`spec/VERSION`) remains available as an optional Docker oracle via `--asn1scc`.
+
+1. With `blood` in `PATH` (version matching `spec/asn1c/BLOOD_VERSION`), run
+   the compiler unit tests and regenerate the reader's C11 code:
 
    ```sh
-   spec/build-asn1scc.sh ~/git/asn1scc esajpip-asn1scc
+   (cd spec/asn1c && blood check && blood lint && blood test)
+   sh jpeg2000/generate.sh
    ```
 
-   Advance the pin only deliberately, then regenerate and review the corpus
-   in the same change.
-2. Regenerate the reader's code with the same compiler:
+   `jpeg2000/generate.sh` runs `spec/asn1c` by default (or `$ASN1C` if set to
+   a prebuilt binary). Pass `--asn1scc` (or set `ASN1SCC` / `ASN1SCC_IMAGE`)
+   only when running the upstream `asn1scc` oracle (built with
+   `spec/build-asn1scc.sh ~/git/asn1scc esajpip-asn1scc`).
+2. Run the generation and harness gate:
 
    ```sh
-   ASN1SCC_IMAGE=esajpip-asn1scc jpeg2000/generate.sh
+   sh spec/check-model.sh --blood --vectors
    ```
 
-   `jpeg2000/generate.sh` runs the compiler in that Docker image unless
-   `ASN1SCC` names a local copy of the same unmodified upstream build, using
-   a compatible .NET 10 runtime, for example
-   `ASN1SCC="dotnet $HOME/jhv/asn1scc-bin/asn1scc/asn1scc.dll"`.
-   `check-model.sh` ignores `ASN1SCC`: it runs `jpeg2000/generate.sh --check`
-   with the image it builds the corpus with, so that both come from one
-   compiler.
-3. Run the complete generation and harness gate:
-
-   ```sh
-   ASN1SCC_IMAGE=esajpip-asn1scc spec/check-model.sh
-   ```
-
-   This checks that `jpeg2000/generated/` matches the model, so regenerate it
-   before running the gate, and then has OpenJPEG's `opj_decompress` (on
-   the host; `OPJ_DECOMPRESS` names another) decode every standard-valid
-   vector: each it rejects must be on a limit of OpenJPEG's the script
-   lists, with the error OpenJPEG gives, and each listed limit must have a
-   vector. `spec/check-model.sh --static` runs the checks that need no
-   compiler; it takes a second.
+   `--blood` (the default when `ASN1SCC_IMAGE` is unset) runs static checks,
+   `asn1c check`, `jpeg2000/generate.sh --blood --check` with the same `asn1c`
+   binary, emits the whole-file C11 model and runs `harness/vectors.c` under
+   ASan/UBSan, and emits the whole-file Blood package (`emit-blood-all` +
+   `harness/acn_maps.blood`) and runs `blood check`, `blood lint`, and corpus
+   round-trips. Omit `--vectors` to also run `harness/writers.c` and
+   OpenJPEG's `opj_decompress` (on the host; `OPJ_DECOMPRESS` names another).
+   `spec/check-model.sh --static` runs only the checks that need no compiler;
+   it takes a second. To run the upstream `asn1scc` Docker oracle for the
+   whole-file corpus instead, pass `--asn1scc` (or set `ASN1SCC_IMAGE`).
 
    To retain the generated corpus, pass an empty output directory. The
    script refuses a directory that is not empty, so it cannot regenerate

@@ -1,0 +1,973 @@
+namespace asn1c
+
+priv fn parse_pair(slug: str, asn1_src: str, acn_src: str) -> ModulePair fails { CompileError } {
+    let a1 = parse_asn1("$slug.asn1", asn1_src)?
+    let a2 = parse_acn("$slug.acn", acn_src)?
+    ModulePair { slug: slug.clone(), asn1: move a1, acn: move a2 }
+}
+
+test "int_val bounds and encodings" {
+    assert IntVal.fits_pos_int(.NonNeg(0), 8)
+    assert IntVal.fits_pos_int(.NonNeg(255), 8)
+    assert !IntVal.fits_pos_int(.NonNeg(256), 8)
+    assert !IntVal.fits_pos_int(.Neg(-1), 8)
+    assert IntVal.fits_pos_int(.NonNeg(18446744073709551615), 64)
+
+    assert IntVal.fits_twos_comp(.Neg(-128), 8)
+    assert IntVal.fits_twos_comp(.NonNeg(127), 8)
+    assert !IntVal.fits_twos_comp(.Neg(-129), 8)
+    assert !IntVal.fits_twos_comp(.NonNeg(128), 8)
+
+    let wide = [IntRange { lo: .NonNeg(0), hi: .NonNeg(4294967294) }]
+    let narrow = [IntRange { lo: .NonNeg(0), hi: .NonNeg(0) }]
+    let too_wide = [IntRange { lo: .NonNeg(0), hi: .NonNeg(4294967295) }]
+    assert ranges_subset_of(narrow, wide)
+    assert !ranges_subset_of(too_wide, wide)
+}
+
+test "lexer handles comments, hyphenated idents, negatives, bit/hex strings" {
+    let src = "-- comment\nSiz-Profile ::= INTEGER (-128..127) '1'B 'FFD9'H\n"
+    let toks = tokenize("test.asn1", src)?
+    assert toks.len() == 11
+    assert toks[0].kind == .Ident("Siz-Profile")
+    assert toks[1].kind == .Assign
+    assert toks[2].kind == .Ident("INTEGER")
+    assert toks[4].kind == .Int(.Neg(-128))
+    assert toks[5].kind == .DotDot
+    assert toks[6].kind == .Int(.NonNeg(127))
+    assert toks[8].kind == .BitStr("1")
+    assert toks[9].kind == .HexStr("FFD9")
+    assert toks[10].kind == .Eof
+}
+
+test "detects integer range exceeding bit width" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+EXPORTS ALL;
+BadInt ::= INTEGER (0..256)
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+BadInt [encoding pos-int, size 8]
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 1
+    assert report.diagnostics[0].msg.contains("does not fit in 8-bit")
+}
+
+test "detects profile widening base range" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+EXPORTS ALL;
+Base ::= SEQUENCE { x INTEGER (1..100) }
+Sub ::= Base (WITH COMPONENTS { ..., x (0..100) })
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+Base [] { x [encoding pos-int, size 8] }
+Sub [] { x [encoding pos-int, size 8] }
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 1
+    assert report.diagnostics[0].msg.contains("widens base")
+}
+
+test "detects marker dispatch gap and overlap" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+EXPORTS ALL;
+MyMarkerCode ::= INTEGER (1..3)
+Seg ::= SEQUENCE {
+    code MyMarkerCode,
+    a INTEGER (0..255) OPTIONAL,
+    b INTEGER (0..255) OPTIONAL
+}
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+MyMarkerCode [encoding pos-int, size 8]
+Seg [] {
+    code [],
+    a [present-when code == 1, encoding pos-int, size 8],
+    b [present-when code == 2, encoding pos-int, size 8]
+}
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 1
+    assert report.diagnostics[0].msg.contains("matched 0 fields")
+}
+
+test "detects duplicate CHOICE tag and bad other sentinel" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+EXPORTS ALL;
+BoxType ::= INTEGER (0..4294967295)
+P ::= CHOICE {
+    a OCTET STRING (SIZE (0..4)),
+    b OCTET STRING (SIZE (0..4)),
+    other OCTET STRING (SIZE (0..4))
+}
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+P <BoxType:tbox> [] {
+    a [present-when tbox == 100],
+    b [present-when tbox == 100],
+    other [present-when tbox == 200]
+}
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 2
+}
+
+test "detects recursive type cycle" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+EXPORTS ALL;
+A ::= SEQUENCE { b B }
+B ::= SEQUENCE { a A }
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+A [] { b [] }
+B [] { a [] }
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() >= 1
+    assert report.diagnostics[0].msg.contains("recursive type cycle")
+}
+
+test "parses and validates real esajpip spec directory" {
+    provide { std.sys.Host } {
+        let modules = load_spec_dir("..")?
+        assert modules.len() == 4
+        let report = resolve_and_check(move modules)
+        assert report.diagnostics.len() == 0
+        assert report.summary.module_count == 4
+        assert report.summary.type_count >= 130
+        assert report.summary.int_width_checks > 0
+        assert report.summary.profile_narrowing_checks > 0
+        assert report.summary.marker_dispatch_checks == 4
+        assert report.summary.choice_tag_checks == 9
+
+        // Verify the exact PDU list from jpeg2000/generate.sh resolves cleanly
+        let pdus: Vec<str> = [
+            "BoxHeader", "MarkerCode", "SegmentLength", "SotSegment",
+            "CodSegment", "QcdSegment", "SizFixed", "Component", "Zplt", "Iplt", "Rcom",
+            "Qcd", "ComponentIndex", "ComponentIndex-Wide", "CocStyle", "RgnStyle",
+            "PocChange", "PocChange-Wide", "TlmHeader", "Ttlm", "Ttlm-Wide", "Ptlm", "Ptlm-Wide",
+            "Zplm", "Zppm", "Zppt", "CrgEntry",
+            "SizFixed-Profile", "MainMarkerCode-Profile", "TileMarkerCode-Profile",
+            "DataReferenceCount", "UrlHeader", "FragmentCount", "Fragment",
+            "RreqHeader", "RreqStandardFeature", "RreqVendorFeature", "FeatureCount", "NlstEntry",
+            "UuidCount", "UuidId", "CrefType",
+            "FtypHeader", "Brand",
+            "Ihdr", "BitDepth", "ColrHeader", "PclrCounts", "CmapEntry",
+            "CdefCount", "CdefEntry", "Resolution",
+        ]
+        let closure = compute_pdu_closure(report.model, pdus.view_of())?
+        assert closure.len() >= pdus.len()
+
+        // Emit C11 for the full generate.sh PDU closure and verify key layout constants
+        let emitted = emit_c11_pdus(report.model, pdus.view_of())?
+        assert emitted.len() == 16
+        let found_cod = false
+        let found_qcd = false
+        let found_box = false
+        let found_siz = false
+        let found_iplt = false
+        for f in emitted {
+            if f.name == "j2k-codestream.h" {
+                assert f.content.contains("#define CodSegment_REQUIRED_BYTES_FOR_ACN_ENCODING 45")
+                assert f.content.contains("#define QcdSegment_REQUIRED_BYTES_FOR_ACN_ENCODING 197")
+                found_cod = true
+                found_qcd = true
+            }
+            if f.name == "jpeg2000-io.h" {
+                assert f.content.contains("#define BoxHeader_REQUIRED_BYTES_FOR_ACN_ENCODING 16")
+                assert f.content.contains("#define RreqHeader_REQUIRED_BYTES_FOR_ACN_ENCODING 19")
+                assert f.content.contains("#define RreqStandardFeature_REQUIRED_BYTES_FOR_ACN_ENCODING 10")
+                assert f.content.contains("#define RreqVendorFeature_REQUIRED_BYTES_FOR_ACN_ENCODING 24")
+                found_box = true
+            }
+            if f.name == "j2k-headers.h" {
+                assert f.content.contains("#define SizFixed_REQUIRED_BYTES_FOR_ACN_ENCODING 36")
+                assert f.content.contains("#define Component_REQUIRED_BYTES_FOR_ACN_ENCODING 3")
+                assert f.content.contains("#define Iplt_REQUIRED_BYTES_FOR_ACN_ENCODING 10")
+                found_siz = true
+                found_iplt = true
+            }
+        }
+        assert found_cod && found_qcd && found_box && found_siz && found_iplt
+
+        // Lower whole-file model once (all 139 types across all 4 modules) and verify both C11 and Blood emitters
+        let all_prog = lower_all(report.model)?
+        let all_files = emit_c11_program(all_prog)?
+        assert all_files.len() == 16
+        let has_jp2_family = false
+        let checked_safe_deduced = false
+        for f in all_files {
+            if f.name == "jp2-boxes.h" {
+                assert f.content.contains("TopPayload_jp2c_PRESENT")
+                assert f.content.contains("Jp2Family_REQUIRED_BYTES_FOR_ACN_ENCODING")
+                assert f.content.contains("typedef char DataEntryUrl_loc[1025];")
+                has_jp2_family = true
+            }
+            if f.name == "jp2-boxes.c" {
+                // Signed fields initialize to 0 when 0 is in range; no count*8L overflow; bounded strnlen
+                assert f.content.contains("pVal->nCount = 1;")
+                assert f.content.contains("INT64_C(0)")
+                assert !f.content.contains("count * 8L")
+                assert f.content.contains("Asn1c_Strnlen")
+                checked_safe_deduced = true
+            }
+            if f.name == "j2k-headers.c" {
+                assert f.content.contains("pVal->spqcd.nCount = 1;")
+            }
+        }
+        assert has_jp2_family && checked_safe_deduced
+
+        // Emit Blood package from the same lowered model
+        let blood_files = emit_blood_program(all_prog, "j2k_wire", "j2k_wire")?
+        assert blood_files.len() == 6
+        let saw_pkg = false
+        let saw_rt = false
+        let saw_hdr = false
+        let saw_cs = false
+        let saw_boxes = false
+        let saw_io = false
+        for f in blood_files {
+            if f.name == "package.blood" {
+                assert f.content.contains("Package { name: \"j2k_wire\" }")
+                saw_pkg = true
+            }
+            if f.name == "src/asn1rt.blood" {
+                assert f.content.contains("pub struct BitWriter")
+                assert f.content.contains("pub struct BitReader")
+                assert f.content.contains("pub enum CodecError")
+                saw_rt = true
+            }
+            if f.name == "src/j2k_headers.blood" {
+                assert f.content.contains("pub const SizFixed_MAX_BYTES: u64 = 36")
+                assert f.content.contains("pub const Iplt_MAX_BYTES: u64 = 10")
+                assert f.content.contains("pub fn SizFixed_Profile_is_valid(val: SizFixed) -> bool")
+                saw_hdr = true
+            }
+            if f.name == "src/j2k_codestream.blood" {
+                assert f.content.contains("pub const CodSegment_MAX_BYTES: u64 = 45")
+                assert f.content.contains("pub const QcdSegment_MAX_BYTES: u64 = 197")
+                saw_cs = true
+            }
+            if f.name == "src/jp2_boxes.blood" {
+                assert f.content.contains("pub enum TopPayload")
+                assert f.content.contains("Jp2c(Codestream)")
+                assert f.content.contains("pub fn Jp2Family_decode")
+                saw_boxes = true
+            }
+            if f.name == "src/jpeg2000_io.blood" {
+                assert f.content.contains("pub const BoxHeader_MAX_BYTES: u64 = 16")
+                assert f.content.contains("pub const RreqHeader_MAX_BYTES: u64 = 19")
+                saw_io = true
+            }
+        }
+        assert saw_pkg && saw_rt && saw_hdr && saw_cs && saw_boxes && saw_io
+    }
+}
+
+priv fn expect_lower_err(asn1: str, acn: str, want_substr: str) fails { CompileError } {
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    let err_msg = try {
+        let _ = lower_all(report.model)?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert !err_msg.is_empty()
+    assert err_msg.contains(want_substr)
+}
+
+test "lower rejects unsupported constructs instead of silently emitting wrong C" {
+    // 1. INTEGER with no encoding in a SEQUENCE
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [] }\nEND\n",
+        "missing ACN 'encoding'",
+    )?
+    // 2. SEQUENCE OF anonymous INTEGER
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { xs SEQUENCE (SIZE (0..4)) OF INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { xs [size deduced] }\nEND\n",
+        "inline element type",
+    )?
+    // 3. Inline OCTET STRING in CHOICE
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nC ::= CHOICE { a OCTET STRING (SIZE (0..4)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nEND\n",
+        "inline CHOICE alternative",
+    )?
+    // 4. 8-bit determinant too small for SIZE (0..300)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { d OCTET STRING (SIZE (0..300)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { n INTEGER [encoding pos-int, size 8], d [size n] }\nEND\n",
+        "cannot represent max size 300",
+    )?
+    // 5. Unused inserted INTEGER determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { unused INTEGER [encoding pos-int, size 8], x [encoding pos-int, size 8] }\nEND\n",
+        "unused inserted determinant",
+    )?
+    // 6. OPTIONAL without present-when
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8] }\nEND\n",
+        "OPTIONAL field requires ACN 'present-when'",
+    )?
+    // 7. Conflicting field encoding override on Ref
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nU ::= INTEGER (0..255)\nS ::= SEQUENCE { x U }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nU [encoding pos-int, size 8]\nS [] { x [encoding pos-int, size 16, endianness big] }\nEND\n",
+        "unexpected ACN property",
+    )?
+    // 8. Element ACN properties inside { ... } refused by parser
+    let parse_err = try {
+        let _ = parse_acn("m.acn", "M DEFINITIONS ::= BEGIN\nS [] { xs [size n] { <ml> [size 8] } }\nEND\n")?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert parse_err.contains("element ACN properties")
+}
+
+test "emits signed present-when, true-value 0B, and count mapping-function cleanly" {
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+S ::= SEQUENCE {
+    s INTEGER (-128..127),
+    v INTEGER (0..255) OPTIONAL,
+    b BOOLEAN,
+    d OCTET STRING (SIZE (0..10))
+}
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+S [] {
+    s [encoding twos-complement, size 8],
+    v [present-when s < 0, encoding pos-int, size 8],
+    b [true-value '0'B],
+    n INTEGER [encoding pos-int, size 8, mapping-function lenmap],
+    d [size n]
+}
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 0
+    let files = emit_c11_all(report.model)?
+    let found = false
+    for f in files {
+        if f.name == "m.c" {
+            assert f.content.contains("pVal->s < INT64_C(0)")
+            assert f.content.contains("!(pVal->b)")
+            assert f.content.contains("!raw_b")
+            assert f.content.contains("lenmap_encode(det_n)")
+            assert f.content.contains("lenmap_decode(det_n)")
+            found = true
+        }
+    }
+    assert found
+}
+
+test "static checks catch inline WITH COMPONENTS typo, duplicate ACN field, subtype drift, and C collisions" {
+    // Inline WITH COMPONENTS typo on SEQUENCE
+    let mp1 = parse_pair(
+        "m1",
+        "M1 DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nN ::= SEQUENCE { entity INTEGER (0..2) } (WITH COMPONENTS { entty (0) })\nEND\n",
+        "M1 DEFINITIONS ::= BEGIN\nN [] { entity [encoding pos-int, size 8] }\nEND\n",
+    )?
+    let r1 = resolve_and_check([move mp1])
+    assert r1.diagnostics.len() == 1
+    assert r1.diagnostics[0].msg.contains("unknown field 'entty'")
+
+    // Duplicate ACN field
+    let mp2 = parse_pair(
+        "m2",
+        "M2 DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M2 DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8], x [encoding pos-int, size 8] }\nEND\n",
+    )?
+    let r2 = resolve_and_check([move mp2])
+    assert r2.diagnostics.len() == 1
+    assert r2.diagnostics[0].msg.contains("duplicate field 'x'")
+
+    // Subtype ACN encoding drift
+    let mp3 = parse_pair(
+        "m3",
+        "M3 DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= SEQUENCE { x INTEGER (1..100) }\nP ::= B (WITH COMPONENTS { ..., x (1..50) })\nEND\n",
+        "M3 DEFINITIONS ::= BEGIN\nB [] { x [encoding pos-int, size 8] }\nP [] { x [encoding pos-int, size 16, endianness big] }\nEND\n",
+    )?
+    let r3 = resolve_and_check([move mp3])
+    assert r3.diagnostics.len() == 1
+    assert r3.diagnostics[0].msg.contains("restated encoding differs")
+
+    // Cross-module C-name collision
+    let ma = parse_pair(
+        "ma",
+        "MA DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nFoo-Bar ::= INTEGER (0..255)\nEND\n",
+        "MA DEFINITIONS ::= BEGIN\nFoo-Bar [encoding pos-int, size 8]\nEND\n",
+    )?
+    let mb = parse_pair(
+        "mb",
+        "MB DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nFoo_Bar ::= INTEGER (0..255)\nEND\n",
+        "MB DEFINITIONS ::= BEGIN\nFoo_Bar [encoding pos-int, size 8]\nEND\n",
+    )?
+    let r4 = resolve_and_check([move ma, move mb])
+    assert r4.diagnostics.len() == 1
+    assert r4.diagnostics[0].msg.contains("C identifier collision 'Foo_Bar'")
+}
+
+test "I1 rejects silently dropped ACN properties" {
+    // mapping-function on ordinary INTEGER field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8, mapping-function mf] }\nEND\n",
+        "unexpected ACN property 'mapping-function'",
+    )?
+    // size 16 alone on a Ref whose type already has ACN
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nU ::= INTEGER (0..255)\nS ::= SEQUENCE { x U }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nU [encoding pos-int, size 8]\nS [] { x [size 16] }\nEND\n",
+        "unexpected ACN property 'size'",
+    )?
+    // true-value on Ref whose type already has ACN
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= BOOLEAN\nS ::= SEQUENCE { b B }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [true-value '1'B]\nS [] { b [true-value '0'B] }\nEND\n",
+        "unexpected ACN property 'true-value'",
+    )?
+    // present-when on non-OPTIONAL field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { a INTEGER (0..1), b INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { a [encoding pos-int, size 8], b [encoding pos-int, size 8, present-when a == 1] }\nEND\n",
+        "unexpected ACN property 'present-when'",
+    )?
+    // [size 8] on fixed SIZE (16) OCTET STRING
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { k OCTET STRING (SIZE (16)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { k [size 8] }\nEND\n",
+        "fixed-size OCTET STRING (16 bytes) cannot have mismatched ACN size",
+    )?
+    // duplicate size property
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8, size 16] }\nEND\n",
+        "duplicate 'size' property",
+    )?
+    // width override on inserted typed determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nC ::= INTEGER (0..255)\nS ::= SEQUENCE { d OCTET STRING (SIZE (0..10)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nC [encoding pos-int, size 8]\nS [] { n C [size 16], d [size n] }\nEND\n",
+        "cannot override ACN encoding/size",
+    )?
+}
+
+test "I2 enforces non-partial WITH COMPONENTS and rejects inline field WITH COMPONENTS" {
+    // Inline WITH COMPONENTS on a SEQUENCE field is rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nA ::= SEQUENCE { x INTEGER (0..10) }\nS ::= SEQUENCE { a A (WITH COMPONENTS { x (1..5) }) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nA [] { x [encoding pos-int, size 8] }\nS [] { a [] }\nEND\n",
+        "inline WITH COMPONENTS",
+    )?
+    // Non-partial WITH COMPONENTS (no ...) rejects unlisted OPTIONAL fields
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+B ::= SEQUENCE {
+    x INTEGER (0..10),
+    y INTEGER (0..10) OPTIONAL
+}
+Sub ::= B (WITH COMPONENTS { x (1..5) })
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+B [] {
+    x [encoding pos-int, size 8],
+    y [encoding pos-int, size 8, present-when x == 1]
+}
+Sub [] {
+    x [encoding pos-int, size 8],
+    y [encoding pos-int, size 8, present-when x == 1]
+}
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 0
+    let files = emit_c11_all(report.model)?
+    let found = false
+    for f in files {
+        if f.name == "m.c" {
+            assert f.content.contains("if (alt_ok && pVal->exist.y) { alt_ok = FALSE; }")
+            found = true
+        }
+    }
+    assert found
+}
+
+test "I3 rejects unresolved references, bad calling forms, and aliased determinants" {
+    // Codec call to type with no codec
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nNoCodec ::= SEQUENCE { x INTEGER (0..10) }\nS ::= SEQUENCE { a NoCodec }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { a [] }\nEND\n",
+        "unsupported ASN.1 field type",
+    )?
+    // size n referencing an ASN.1 field rather than an inserted determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { n INTEGER (0..10), d OCTET STRING (SIZE (0..10)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { n [encoding pos-int, size 8], d [size n] }\nEND\n",
+        "not an ASN.1 field",
+    )?
+    // present-when on an inserted determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..1), d OCTET STRING (SIZE (0..10)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8], n INTEGER [encoding pos-int, size 8, present-when x == 1], d [size n] }\nEND\n",
+        "unexpected ACN property 'present-when'",
+    )?
+    // SIZE constraint on fixed-size OCTET STRING in WITH COMPONENTS
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= SEQUENCE { k OCTET STRING (SIZE (16)) }\nSub ::= B (WITH COMPONENTS { k (SIZE (8)) })\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [] { k [] }\nSub [] { k [] }\nEND\n",
+        "fixed-size OCTET STRING",
+    )?
+    // Alias of a CHOICE
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nA ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a A }\nCAlias ::= C\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nA [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nEND\n",
+        "alias of a CHOICE",
+    )?
+    // present-when a.bits where inserted BOOLEAN is named `more`
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nElem ::= SEQUENCE { v INTEGER (0..127) }\nS ::= SEQUENCE { a Elem, b Elem OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nElem [] { more BOOLEAN [], v [encoding pos-int, size 7] }\nS [] { a [], b [present-when a.bits] }\nEND\n",
+        "is not an inserted BOOLEAN determinant",
+    )?
+    // Two inserted BOOLEANs in one SEQUENCE
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nElem ::= SEQUENCE { v INTEGER (0..63) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nElem [] { m1 BOOLEAN [], m2 BOOLEAN [], v [encoding pos-int, size 6] }\nEND\n",
+        "more than 1 inserted BOOLEAN",
+    )?
+    // Two fields depending on the same prev.more
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nElem ::= SEQUENCE { v INTEGER (0..127) }\nS ::= SEQUENCE { a Elem, b Elem OPTIONAL, c Elem OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nElem [] { more BOOLEAN [], v [encoding pos-int, size 7] }\nS [] { a [], b [present-when a.more], c [present-when a.more] }\nEND\n",
+        "multiple fields depend on 'a.more'",
+    )?
+}
+
+test "I4 handles reversed CHOICE params and rejects bad tags, missing size, and shared CONTAINING len" {
+    // Reversed <len, tag> parameter order emits correct argument positions (tag_param_idx=1, len_param_idx=0)
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+Tag ::= INTEGER (0..255)
+Body ::= SEQUENCE { x INTEGER (0..255) }
+C ::= CHOICE { a Body }
+S ::= SEQUENCE { p C }
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+Tag [encoding pos-int, size 8]
+Body [] { x [encoding pos-int, size 8] }
+C <INTEGER:l, Tag:t> [] { a [present-when t == 7, size l] }
+S [] {
+    t Tag [],
+    l INTEGER [encoding pos-int, size 8],
+    p <l, t> []
+}
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 0
+    let prog = lower_all(report.model)?
+    let checked = false
+    for lt in prog.types {
+        if lt.name == "C" {
+            if lt.codec is .Some(.Choice { tag_param_idx, len_param_idx, .. }) {
+                assert tag_param_idx == 1
+                assert len_param_idx == 0
+                checked = true
+            }
+        }
+    }
+    assert checked
+
+    // Missing size <len> on CHOICE alternative
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nTag ::= INTEGER (0..255)\nBody ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a Body }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nTag [encoding pos-int, size 8]\nBody [] { x [encoding pos-int, size 8] }\nC <Tag:t, INTEGER:l> [] { a [present-when t == 1] }\nEND\n",
+        "requires 'size <len_param>'",
+    )?
+    // Tag too wide for 8-bit determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nTag ::= INTEGER (0..255)\nBody ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a Body }\nS ::= SEQUENCE { p C }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nTag [encoding pos-int, size 8]\nBody [] { x [encoding pos-int, size 8] }\nC <Tag:t, INTEGER:l> [] { a [present-when t == 300, size l] }\nS [] { t Tag [], l INTEGER [encoding pos-int, size 8], p <t, l> [] }\nEND\n",
+        "does not fit in 8-bit determinant",
+    )?
+    // Two CONTAINING fields sharing one length determinant
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= SEQUENCE { x INTEGER (0..255) }\nS ::= SEQUENCE { a OCTET STRING (CONTAINING B), b OCTET STRING (CONTAINING B) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [] { x [encoding pos-int, size 8] }\nS [] { n INTEGER [encoding pos-int, size 8], a [size n], b [size n] }\nEND\n",
+        "cannot be shared by multiple fields",
+    )?
+}
+
+test "I5 and I6 check integer safety, INT64_MIN, runtime overflow guard, and SeqOf param check" {
+    // Alias with narrower ACN encoding rejected by static check
+    let mp_narrow = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nBig ::= INTEGER (0..255)\nSmall ::= Big\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nBig [encoding pos-int, size 8]\nSmall [encoding pos-int, size 4]\nEND\n",
+    )?
+    let r_narrow = resolve_and_check([move mp_narrow])
+    assert r_narrow.diagnostics.len() >= 1
+    assert r_narrow.diagnostics[0].msg.contains("does not fit in 4-bit")
+
+    // Unconstrained INTEGER rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nU ::= INTEGER\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nU [encoding pos-int, size 8]\nEND\n",
+        "unconstrained INTEGER",
+    )?
+    // twos-complement on unsigned range rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nU ::= INTEGER (0..100)\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nU [encoding twos-complement, size 8]\nEND\n",
+        "twos-complement encoding requires a signed INTEGER range",
+    )?
+    // INT64_MIN literal + parameterized SEQUENCE OF emits CheckPrmCount + runtime overflow guard
+    let asn1 = """
+M DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+Item ::= SEQUENCE { v INTEGER (-9223372036854775808..-1) }
+List ::= SEQUENCE { xs SEQUENCE (SIZE (0..4)) OF Item }
+END
+"""
+    let acn = """
+M DEFINITIONS ::= BEGIN
+Item [] { v [encoding twos-complement, size 64, endianness big] }
+List <INTEGER:n> [] { xs [size n] }
+END
+"""
+    let mp = parse_pair("m", asn1, acn)?
+    let report = resolve_and_check([move mp])
+    assert report.diagnostics.len() == 0
+    let files = emit_c11_all(report.model)?
+    let saw_min = false
+    let saw_prm_check = false
+    let saw_overflow_guard = false
+    for f in files {
+        if f.name == "m.c" {
+            if f.content.contains("(-INT64_C(9223372036854775807) - 1)") {
+                saw_min = true
+            }
+            if f.content.contains("if (ret && (asn1SccUint)pVal->xs.nCount != det_n) { ret = FALSE; }") {
+                saw_prm_check = true
+            }
+        }
+        if f.name == "asn1crt_encoding_acn.c" {
+            if f.content.contains("if (v > max_v)") {
+                saw_overflow_guard = true
+            }
+        }
+    }
+    assert saw_min && saw_prm_check && saw_overflow_guard
+}
+
+test "M1-M6 edge cases: valid sparse optional, C keywords, CHOICE padding, lexer literals, deduced order, optional count" {
+    // Single optional field and 0..2^64-1 range do not trap or falsely reject
+    let mp_m1 = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..18446744073709551615), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 64, endianness big], v [encoding pos-int, size 8, present-when x == 1] }\nEND\n",
+    )?
+    let r_m1 = resolve_and_check([move mp_m1])
+    assert r_m1.diagnostics.len() == 0
+
+    // C keyword field name and S-x vs S.x collision rejected
+    let mp_kw = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { int INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { int [encoding pos-int, size 8] }\nEND\n",
+    )?
+    let r_kw = resolve_and_check([move mp_kw])
+    assert r_kw.diagnostics.len() >= 1
+    assert r_kw.diagnostics[0].msg.contains("not a valid C identifier")
+
+    let mp_col = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS-x ::= INTEGER (0..255)\nS ::= SEQUENCE { x OCTET STRING (SIZE (0..4)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS-x [encoding pos-int, size 8]\nS [] { x [size deduced] }\nEND\n",
+    )?
+    let r_col = resolve_and_check([move mp_col])
+    assert r_col.diagnostics.len() >= 1
+    assert r_col.diagnostics[0].msg.contains("C identifier collision 'S_x'")
+
+    // CHOICE max_bits rounds alternative to byte boundary
+    let mp_m3 = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nTag ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..127) }\nC ::= CHOICE { a B }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nTag [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 7] }\nC <Tag:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nEND\n",
+    )?
+    let r_m3 = resolve_and_check([move mp_m3])
+    let prog_m3 = lower_all(r_m3.model)?
+    let saw_c = false
+    for lt in prog_m3.types {
+        if lt.name == "C" {
+            assert lt.max_bits == 8
+            saw_c = true
+        }
+    }
+    assert saw_c
+
+    // Invalid bit/hex string literals rejected by lexer
+    let bad_bit = try {
+        let _ = tokenize("t.acn", "'102'B")?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert bad_bit.contains("invalid bit string")
+
+    let bad_hex = try {
+        let _ = tokenize("t.acn", "'ABC'H")?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert bad_hex.contains("even number of hex digits")
+
+    // size deduced before another field rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { d OCTET STRING (SIZE (0..4)), tail INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { d [size deduced], tail [encoding pos-int, size 8] }\nEND\n",
+        "must be the last field",
+    )?
+
+    // Count determinant sizing an OPTIONAL field rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { flag INTEGER (0..1), d OCTET STRING (SIZE (0..4)) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { flag [encoding pos-int, size 8], n INTEGER [encoding pos-int, size 8], d [size n, present-when flag == 1] }\nEND\n",
+        "cannot size an OPTIONAL field",
+    )?
+}
+
+test "Critical 1-3 and Important 4-9 regressions are rejected cleanly" {
+    // Critical 1a: CHOICE p <t, t> (same det for tag and len)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a B }\nS ::= SEQUENCE { p C }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nS [] { t T [], p <t, t> [] }\nEND\n",
+        "must be distinct",
+    )?
+    // Critical 1b: p <t, l>, q <l, t> (cross-swapped sharing)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a B }\nS ::= SEQUENCE { p C, q C }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nS [] { t T [], l T [], p <t, l> [], q <l, t> [] }\nEND\n",
+        "cannot be shared across fields",
+    )?
+    // Critical 1c: CHOICE length also sizing a CONTAINING field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a B }\nS ::= SEQUENCE { p C, q OCTET STRING (CONTAINING B) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nS [] { t T [], l INTEGER [encoding pos-int, size 8], p <t, l> [], q [size l] }\nEND\n",
+        "CHOICE length determinant cannot also size another field",
+    )?
+    // Critical 1d: CHOICE length also sizing an OCTET STRING
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { a B }\nS ::= SEQUENCE { p C, d OCTET STRING (SIZE (0..10)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { a [present-when t == 1, size l] }\nS [] { t T [], l INTEGER [encoding pos-int, size 8], p <t, l> [], d [size l] }\nEND\n",
+        "CHOICE length determinant cannot also size another field",
+    )?
+    // Critical 2a: nested `size deduced` before trailing field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nI ::= SEQUENCE { d OCTET STRING (SIZE (0..4)) }\nS ::= SEQUENCE { i I, tail INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nI [] { d [size deduced] }\nS [] { i [], tail [encoding pos-int, size 8] }\nEND\n",
+        "ending in 'size deduced' must be the last field",
+    )?
+    // Critical 2b: SEQUENCE OF type ending in `size deduced`
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nI ::= SEQUENCE { d OCTET STRING (SIZE (0..4)) }\nS ::= SEQUENCE { xs SEQUENCE (SIZE (0..4)) OF I }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nI [] { d [size deduced] }\nS [] { n INTEGER [encoding pos-int, size 8], xs [size n] }\nEND\n",
+        "element type ending in 'size deduced'",
+    )?
+    // Critical 3a: top-level ACN props on SEQUENCE
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [size 16] { x [encoding pos-int, size 8] }\nEND\n",
+        "SEQUENCE ACN definition cannot have top-level properties",
+    )?
+    // Critical 3b: ACN params on primitive type
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nU ::= INTEGER (0..255)\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nU <INTEGER:n> [encoding pos-int, size 8]\nEND\n",
+        "ACN parameters are only supported on SEQUENCE and CHOICE",
+    )?
+    // Critical 3c: elem_args on non-SEQUENCE OF field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS <INTEGER:n> [] { x [] { <n> [] } }\nEND\n",
+        "element ACN arguments are only supported on SEQUENCE OF",
+    )?
+    // Important 4: present-when referencing an OPTIONAL field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { a INTEGER (0..1), b INTEGER (0..1) OPTIONAL, c INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { a [encoding pos-int, size 8], b [encoding pos-int, size 8, present-when a == 1], c [encoding pos-int, size 8, present-when b == 1] }\nEND\n",
+        "present-when cannot reference OPTIONAL field 'b'",
+    )?
+    // Important 5: parameter-sized OPTIONAL field
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { a INTEGER (0..1), d OCTET STRING (SIZE (0..10)) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS <INTEGER:n> [] { a [encoding pos-int, size 8], d [size n, present-when a == 1] }\nEND\n",
+        "parameter-sized OPTIONAL field is not supported",
+    )?
+    // Important 8a: Blood reserved type name `Vec`
+    let mp_vec = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nVec ::= SEQUENCE { x INTEGER (0..255) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nVec [] { x [encoding pos-int, size 8] }\nEND\n",
+    )?
+    let r_vec = resolve_and_check([move mp_vec])
+    let err_vec = try {
+        let _ = emit_blood_all(r_vec.model)?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert err_vec.contains("reserved Blood/runtime identifier")
+
+    // Important 8b: CHOICE variant normalizing to `Self`
+    let mp_self = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nT ::= INTEGER (0..255)\nB ::= SEQUENCE { x INTEGER (0..255) }\nC ::= CHOICE { self B }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nT [encoding pos-int, size 8]\nB [] { x [encoding pos-int, size 8] }\nC <T:t, INTEGER:l> [] { self [present-when t == 1, size l] }\nEND\n",
+    )?
+    let r_self = resolve_and_check([move mp_self])
+    let err_self = try {
+        let _ = emit_blood_all(r_self.model)?
+        ""
+    } catch {
+        CompileError { diag } => diag.msg,
+    }
+    assert err_self.contains("is a reserved keyword")
+
+    // Important 8c: normalized determinant collision (`a-b` vs `a_b`)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { d1 OCTET STRING (SIZE (0..4)), d2 OCTET STRING (SIZE (0..4)) }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { a-b INTEGER [encoding pos-int, size 8], a_b INTEGER [encoding pos-int, size 8], d1 [size a-b], d2 [size a_b] }\nEND\n",
+        "collides after identifier normalization",
+    )?
+}
+
+test "present-when signedness/literal bounds and SIZE validation/zero-length C11 emission" {
+    // 1. Unsigned field compared to negative literal must be rejected (both operand orders)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8], v [encoding pos-int, size 8, present-when x == -1] }\nEND\n",
+        "negative literal compared against unsigned field",
+    )?
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (0..255), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding pos-int, size 8], v [encoding pos-int, size 8, present-when -1 == x] }\nEND\n",
+        "negative literal compared against unsigned field",
+    )?
+
+    // 2. Signed field compared to u64 literal > INT64_MAX must be rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x INTEGER (-128..127), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [encoding twos-complement, size 8], v [encoding pos-int, size 8, present-when x == 18446744073709551615] }\nEND\n",
+        "overflows 64-bit signed comparison",
+    )?
+
+    // 3. Signed field compared against unsigned field must be rejected
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { s INTEGER (-128..127), u INTEGER (0..255), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { s [encoding twos-complement, size 8], u [encoding pos-int, size 8], v [encoding pos-int, size 8, present-when s == u] }\nEND\n",
+        "cannot compare signed and unsigned fields",
+    )?
+
+    // 4. Negative SIZE bound rejected in both resolve_and_check and lower_all
+    let mp_neg = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= OCTET STRING (SIZE (-1..2))\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [size deduced]\nEND\n",
+    )?
+    let r_neg = resolve_and_check([move mp_neg])
+    assert r_neg.diagnostics.len() >= 1 && r_neg.diagnostics[0].msg.contains("negative bound")
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= OCTET STRING (SIZE (-1..2))\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [size deduced]\nEND\n",
+        "negative bound",
+    )?
+
+    // 5. Huge SIZE upper bound (u64::MAX) rejected cleanly without integer-overflow trap
+    let mp_huge = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= OCTET STRING (SIZE (0..18446744073709551615))\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [size deduced]\nEND\n",
+    )?
+    let r_huge = resolve_and_check([move mp_huge])
+    assert r_huge.diagnostics.len() >= 1 && r_huge.diagnostics[0].msg.contains("exceeds INT_MAX")
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nB ::= OCTET STRING (SIZE (0..18446744073709551615))\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nB [size deduced]\nEND\n",
+        "exceeds INT_MAX",
+    )?
+
+    // 6. SIZE(0..0) emits valid ISO C11 `arr[1]` (never `arr[0]`)
+    let mp_zero = parse_pair(
+        "m",
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nEl ::= INTEGER (0..255)\nZFix ::= OCTET STRING (SIZE (0))\nZVar ::= OCTET STRING (SIZE (0..0 | 0..0))\nS ::= SEQUENCE { a OCTET STRING (SIZE (0)), b OCTET STRING (SIZE (0..0 | 0..0)), c SEQUENCE (SIZE (0..0)) OF El }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nEl [encoding pos-int, size 8]\nZFix []\nZVar [size deduced]\nS [] { n INTEGER [encoding pos-int, size 8], a [], b [size n], c [size n] }\nEND\n",
+    )?
+    let r_zero = resolve_and_check([move mp_zero])
+    assert r_zero.diagnostics.len() == 0
+    let files = emit_c11_all(r_zero.model)?
+    let checked_h = false
+    for f in files {
+        if f.name == "m.h" {
+            assert !f.content.contains("arr[0]")
+            assert f.content.contains("arr[1]")
+            checked_h = true
+        }
+    }
+    assert checked_h
+
+    // 7. Nested SIZE product overflowing 64-bit max_bits rejected cleanly (no trap in emit)
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nEl ::= OCTET STRING (SIZE (2147483647))\nS ::= SEQUENCE { a SEQUENCE (SIZE (0..2147483647)) OF El }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nEl []\nS [] { n INTEGER [encoding pos-int, size 32], a [size n] }\nEND\n",
+        "overflows 64-bit limit",
+    )?
+
+    // 8. Non-INTEGER operand in present-when comparison rejected cleanly
+    expect_lower_err(
+        "M DEFINITIONS AUTOMATIC TAGS ::= BEGIN\nS ::= SEQUENCE { x OCTET STRING (SIZE (1)), v INTEGER (0..255) OPTIONAL }\nEND\n",
+        "M DEFINITIONS ::= BEGIN\nS [] { x [], v [encoding pos-int, size 8, present-when x == -1] }\nEND\n",
+        "must be an INTEGER field",
+    )?
+}

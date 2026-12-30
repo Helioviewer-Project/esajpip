@@ -1,0 +1,1403 @@
+namespace asn1c
+
+pub struct ModulePair {
+    pub slug: str
+    pub asn1: Asn1Module
+    pub acn: AcnModule
+}
+
+pub struct TypeEntry {
+    pub module_slug: str
+    pub module_name: str
+    pub asn1_file: str
+    pub name: str
+    pub asn1: Asn1Type
+    pub acn: Option<AcnTypeDef>
+    pub line: u64
+}
+
+pub struct ResolvedModel {
+    pub modules: Vec<ModulePair>
+    pub types: Vec<TypeEntry>
+    pub by_name: Map<str, u64>
+    pub mod_scopes: Map<str, Map<str, u64>>
+}
+
+@derive(Copy)
+pub struct CheckSummary {
+    pub module_count: u64
+    pub type_count: u64
+    pub int_width_checks: u64
+    pub profile_narrowing_checks: u64
+    pub marker_dispatch_checks: u64
+    pub choice_tag_checks: u64
+}
+
+pub struct CheckReport {
+    pub model: ResolvedModel
+    pub diagnostics: Vec<Diagnostic>
+    pub summary: CheckSummary
+}
+
+priv fn add_diag(mut diags: Vec<Diagnostic>, file: str, line: u64, msg: str) {
+    diags.push(Diagnostic { file: file.clone(), line, col: 1, msg: msg.clone() })
+}
+
+priv fn is_builtin_acn_type(name: str) -> bool {
+    name == "INTEGER" || name == "BOOLEAN" || name == "NULL"
+}
+
+pub fn resolve_in_mod(model: ResolvedModel, mod_name: str, type_name: str) -> Option<u64> {
+    match model.mod_scopes.get_view(mod_name) {
+        .Some(scope) => scope.get_cloned(type_name),
+        .None => .None,
+    }
+}
+
+/// Follow plain type aliases and WITH COMPONENTS subtypes to the underlying definition.
+pub fn unwrap_base_type(model: ResolvedModel, idx: u64) -> Option<u64> {
+    let cur = idx
+    let hops: u64 = 0
+    while hops < 32 {
+        let entry = model.types[cur]
+        match entry.asn1 {
+            .Ref { name, .. } => {
+                match resolve_in_mod(model, entry.module_name, name) {
+                    .Some(next) => {
+                        cur = next
+                        hops += 1
+                    },
+                    .None => return .None,
+                }
+            },
+            _ => return .Some(cur),
+        }
+    }
+    .None
+}
+
+priv fn collect_asn1_refs(ty: Asn1Type, mut out: Vec<str>) {
+    match ty {
+        .Integer | .Boolean | .Null | .Ia5String => {},
+        .OctetString { containing, .. } => {
+            if containing is .Some(t) {
+                out.push(t.clone())
+            }
+        },
+        .Sequence { fields, with_components } => {
+            for f in fields {
+                collect_asn1_refs(f.ty, mut out)
+            }
+            for wc in with_components {
+                for item in wc.items {
+                    collect_fc_refs(item.constraint, mut out)
+                }
+            }
+        },
+        .SequenceOf { elem, .. } => {
+            collect_asn1_refs(elem, mut out)
+        },
+        .Choice { alts } => {
+            for a in alts {
+                collect_asn1_refs(a.ty, mut out)
+            }
+        },
+        .Ref { name, with_components } => {
+            out.push(name.clone())
+            for wc in with_components {
+                for item in wc.items {
+                    collect_fc_refs(item.constraint, mut out)
+                }
+            }
+        },
+    }
+}
+
+priv fn collect_fc_refs(fc: FieldConstraint, mut out: Vec<str>) {
+    match fc {
+        .TypeRef(t) => out.push(t.clone()),
+        .WithComponentType(t) => out.push(t.clone()),
+        _ => {},
+    }
+}
+
+priv fn collect_acn_refs(acn: AcnTypeDef, mut out: Vec<str>) {
+    for p in acn.params {
+        if !is_builtin_acn_type(p.ty) {
+            out.push(p.ty.clone())
+        }
+    }
+    for f in acn.fields {
+        if f.inserted_type is .Some(t) {
+            if !is_builtin_acn_type(t) {
+                out.push(t.clone())
+            }
+        }
+    }
+}
+
+priv fn check_no_cycles(model: ResolvedModel, mut diags: Vec<Diagnostic>) {
+    let n = model.types.len()
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let state = Vec.filled<u8>(n, 0)
+    for start in 0..n {
+        if state[start] == 0 {
+            dfs_cycle(model, start, mut state, mut diags)
+        }
+    }
+}
+
+priv fn dfs_cycle(model: ResolvedModel, u: u64, mut state: Vec<u8>, mut diags: Vec<Diagnostic>) {
+    state[u] = 1
+    let entry = model.types[u]
+    let refs: Vec<str> = []
+    collect_asn1_refs(entry.asn1, mut refs)
+    if entry.acn is .Some(acn) {
+        collect_acn_refs(acn, mut refs)
+    }
+    for rname in refs {
+        if resolve_in_mod(model, entry.module_name, rname) is .Some(v) {
+            if state[v] == 1 {
+                add_diag(mut diags, entry.asn1_file, entry.line, "recursive type cycle involving '${entry.name}' -> '$rname'")
+            } else if state[v] == 0 {
+                dfs_cycle(model, v, mut state, mut diags)
+            }
+        }
+    }
+    state[u] = 2
+}
+
+// ============================================================================
+// ACN property helpers
+// ============================================================================
+
+pub fn find_int_encoding(props: [AcnProp]) -> Option<(AcnEncoding, u64)> {
+    let enc: Option<AcnEncoding> = .None
+    let bits: Option<u64> = .None
+    for p in props {
+        match p {
+            .Encoding(e) => enc = .Some(e),
+            .SizeConst(n) => bits = .Some(n),
+            _ => {},
+        }
+    }
+    match (enc, bits) {
+        (.Some(e), .Some(b)) => .Some((e, b)),
+        _ => .None,
+    }
+}
+
+pub fn find_present_when(props: [AcnProp]) -> Option<AcnExpr> {
+    for p in props {
+        if p is .PresentWhen(e) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_ranges_fit_encoding(
+    file: str,
+    line: u64,
+    label: str,
+    ranges: [IntRange],
+    enc: AcnEncoding,
+    bits: u64,
+    mut diags: Vec<Diagnostic>,
+) {
+    for r in ranges {
+        let lo_ok = match enc {
+            .PosInt => IntVal.fits_pos_int(r.lo, bits),
+            .TwosComplement => IntVal.fits_twos_comp(r.lo, bits),
+            .Ascii => false,
+        }
+        let hi_ok = match enc {
+            .PosInt => IntVal.fits_pos_int(r.hi, bits),
+            .TwosComplement => IntVal.fits_twos_comp(r.hi, bits),
+            .Ascii => false,
+        }
+        if !lo_ok || !hi_ok {
+            let lo_s = IntVal.format(r.lo)
+            let hi_s = IntVal.format(r.hi)
+            add_diag(mut diags, file, line, "$label: range $lo_s..$hi_s does not fit in $bits-bit encoding")
+        }
+    }
+}
+
+/// Evaluate an ACN `present-when` expression given a single integer variable binding.
+pub fn eval_acn_expr_int(expr: AcnExpr, var_name: str, val: IntVal) -> Option<bool> {
+    match expr {
+        .Not(sub) => {
+            match eval_acn_expr_int(sub, var_name, val) {
+                .Some(b) => .Some(!b),
+                .None => .None,
+            }
+        },
+        .And { lhs, rhs } => {
+            match (eval_acn_expr_int(lhs, var_name, val), eval_acn_expr_int(rhs, var_name, val)) {
+                (.Some(a), .Some(b)) => .Some(a && b),
+                _ => .None,
+            }
+        },
+        .Or { lhs, rhs } => {
+            match (eval_acn_expr_int(lhs, var_name, val), eval_acn_expr_int(rhs, var_name, val)) {
+                (.Some(a), .Some(b)) => .Some(a || b),
+                _ => .None,
+            }
+        },
+        .Cmp { op, lhs, rhs } => {
+            let lv = eval_acn_atom_int(lhs, var_name, val)
+            let rv = eval_acn_atom_int(rhs, var_name, val)
+            match (lv, rv) {
+                (.Some(a), .Some(b)) => {
+                    let ok = match op {
+                        .Eq => a == b,
+                        .Ne => a != b,
+                        .Lt => IntVal.lt(a, b),
+                        .Le => IntVal.le(a, b),
+                        .Gt => IntVal.lt(b, a),
+                        .Ge => IntVal.le(b, a),
+                    }
+                    .Some(ok)
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_acn_atom_int(expr: AcnExpr, var_name: str, val: IntVal) -> Option<IntVal> {
+    match expr {
+        .IntLit(v) => .Some(v),
+        .Path(parts) => {
+            if parts.len() == 1 && parts[0] == var_name {
+                .Some(val)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn collect_expr_paths(expr: AcnExpr, mut out: Vec<Vec<str>>) {
+    match expr {
+        .Path(parts) => out.push(parts.clone()),
+        .IntLit(_) => {},
+        .Not(sub) => collect_expr_paths(sub, mut out),
+        .And { lhs, rhs } | .Or { lhs, rhs } => {
+            collect_expr_paths(lhs, mut out)
+            collect_expr_paths(rhs, mut out)
+        },
+        .Cmp { lhs, rhs, .. } => {
+            collect_expr_paths(lhs, mut out)
+            collect_expr_paths(rhs, mut out)
+        },
+    }
+}
+
+/// Extract simple `var == CONST` tag comparison (for CHOICE alternatives).
+priv fn extract_eq_const(expr: AcnExpr) -> Option<(str, u64)> {
+    if expr is .Cmp { op: .Eq, lhs, rhs } {
+        match (lhs, rhs) {
+            (.Path(parts), .IntLit(.NonNeg(v))) => {
+                if parts.len() == 1 {
+                    return .Some((parts[0].clone(), v))
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn check_size_ranges(
+    file: str,
+    line: u64,
+    label: str,
+    ranges: [IntRange],
+    mut diags: Vec<Diagnostic>,
+) {
+    if ranges.len() == 0 {
+        add_diag(mut diags, file, line, "'$label': empty SIZE constraint")
+        return
+    }
+    for r in ranges {
+        match (r.lo, r.hi) {
+            (.NonNeg(a), .NonNeg(b)) => {
+                if a > b {
+                    add_diag(mut diags, file, line, "'$label': SIZE constraint lower bound exceeds upper bound")
+                } else if b > 2147483647 {
+                    add_diag(mut diags, file, line, "'$label': SIZE upper bound $b exceeds INT_MAX")
+                }
+            },
+            _ => {
+                add_diag(mut diags, file, line, "'$label': SIZE constraint cannot have negative bound")
+            },
+        }
+    }
+}
+
+priv fn check_type_entry(
+    model: ResolvedModel,
+    idx: u64,
+    mut diags: Vec<Diagnostic>,
+    mut summary: CheckSummary,
+) {
+    let entry = model.types[idx]
+
+    // 0. Validate SIZE constraints on top-level type and SEQUENCE fields
+    if extract_size_ranges(entry.asn1) is .Some(rs) {
+        check_size_ranges(entry.asn1_file, entry.line, entry.name, rs.view_of(), mut diags)
+    }
+    if entry.asn1 is .Sequence { fields, .. } {
+        for f in fields {
+            if extract_size_ranges(f.ty) is .Some(rs) {
+                check_size_ranges(entry.asn1_file, f.line, "${entry.name}.${f.name}", rs.view_of(), mut diags)
+            }
+        }
+    }
+
+    // 1. Verify all ASN.1 type references resolve in this module's scope
+    let refs: Vec<str> = []
+    collect_asn1_refs(entry.asn1, mut refs)
+    for rname in refs {
+        if resolve_in_mod(model, entry.module_name, rname) is .None {
+            add_diag(mut diags, entry.asn1_file, entry.line, "type '${entry.name}': unresolved reference '$rname'")
+        }
+    }
+
+    // 2. Verify all ACN type references resolve
+    if entry.acn is .Some(acn) {
+        let arefs: Vec<str> = []
+        collect_acn_refs(acn, mut arefs)
+        for rname in arefs {
+            if resolve_in_mod(model, entry.module_name, rname) is .None {
+                add_diag(mut diags, entry.asn1_file, acn.line, "ACN '${entry.name}': unresolved type '$rname'")
+            }
+        }
+    }
+
+    // 3. Top-level INTEGER (and INTEGER-alias) bit-width check
+    if entry.acn is .Some(acn) {
+        if find_int_encoding(acn.props.view_of()) is .Some((enc, bits)) {
+            if resolve_int_ranges(model, entry.module_name, entry.asn1) is .Some(ranges) {
+                summary.int_width_checks += 1
+                check_ranges_fit_encoding(
+                    entry.asn1_file,
+                    entry.line,
+                    entry.name,
+                    ranges.view_of(),
+                    enc,
+                    bits,
+                    mut diags,
+                )
+            }
+        }
+    }
+
+    // 4. WITH COMPONENTS checks (both on Ref subtypes and inline on SEQUENCE like NlstEntry)
+    match entry.asn1 {
+        .Sequence { fields, with_components } => {
+            if with_components.len() > 0 {
+                check_with_components(
+                    model,
+                    entry,
+                    entry,
+                    fields.view_of(),
+                    with_components.view_of(),
+                    mut diags,
+                    mut summary,
+                )
+            }
+        },
+        .Ref { name: base_name, with_components } => {
+            if with_components.len() > 0 {
+                if resolve_in_mod(model, entry.module_name, base_name) is .Some(base_idx) {
+                    if unwrap_base_type(model, base_idx) is .Some(real_base_idx) {
+                        let base_entry = model.types[real_base_idx]
+                        if base_entry.asn1 is .Sequence { fields: base_fields, .. } {
+                            check_with_components(
+                                model,
+                                entry,
+                                base_entry,
+                                base_fields.view_of(),
+                                with_components.view_of(),
+                                mut diags,
+                                mut summary,
+                            )
+                            // Check restated ACN encoding matches base type's ACN encoding
+                            check_subtype_acn_parity(entry, base_entry, mut diags)
+                        } else {
+                            add_diag(
+                                mut diags,
+                                entry.asn1_file,
+                                entry.line,
+                                "'${entry.name}': WITH COMPONENTS applied to non-SEQUENCE '$base_name'",
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+
+    // 5. SEQUENCE / CHOICE alignment with ACN body + field checks
+    if entry.acn is .Some(acn) {
+        if acn.has_body {
+            if unwrap_base_type(model, idx) is .Some(real_idx) {
+                let real_entry = model.types[real_idx]
+                match real_entry.asn1 {
+                    .Sequence { fields, .. } => {
+                        check_sequence_acn(
+                            model,
+                            entry,
+                            fields.view_of(),
+                            acn,
+                            mut diags,
+                            mut summary,
+                        )
+                    },
+                    .Choice { alts } => {
+                        check_choice_acn(
+                            model,
+                            entry,
+                            alts.view_of(),
+                            acn,
+                            mut diags,
+                            mut summary,
+                        )
+                    },
+                    _ => {
+                        add_diag(
+                            mut diags,
+                            entry.asn1_file,
+                            acn.line,
+                            "ACN '${entry.name}' has field body for non-SEQUENCE/CHOICE type",
+                        )
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn find_asn1_field(fields: [Asn1Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_choice_alt(alts: [ChoiceAlt], name: str) -> Option<u64> {
+    for i in 0..alts.len() {
+        if alts[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_with_components(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    base_entry: TypeEntry,
+    base_fields: [Asn1Field],
+    wcs: [WithComponentsAlt],
+    mut diags: Vec<Diagnostic>,
+    mut summary: CheckSummary,
+) {
+    for alt in wcs {
+        for item in alt.items {
+            match find_asn1_field(base_fields, item.field) {
+                .None => {
+                    add_diag(
+                        mut diags,
+                        entry.asn1_file,
+                        item.line,
+                        "'${entry.name}': WITH COMPONENTS names unknown field '${item.field}' of '${base_entry.name}'",
+                    )
+                },
+                .Some(fi) => {
+                    let bf = base_fields[fi]
+                    summary.profile_narrowing_checks += 1
+                    match item.constraint {
+                        .IntRanges(sub_rs) => {
+                            let base_rs = resolve_int_ranges(model, base_entry.module_name, bf.ty)
+                            match base_rs {
+                                .Some(brs) => {
+                                    if !ranges_subset_of(sub_rs.view_of(), brs.view_of()) {
+                                        add_diag(
+                                            mut diags,
+                                            entry.asn1_file,
+                                            item.line,
+                                            "'${entry.name}.${item.field}': range constraint widens base '${base_entry.name}'",
+                                        )
+                                    }
+                                },
+                                .None => {
+                                    add_diag(
+                                        mut diags,
+                                        entry.asn1_file,
+                                        item.line,
+                                        "'${entry.name}.${item.field}': integer range applied to non-INTEGER field",
+                                    )
+                                },
+                            }
+                        },
+                        .Size(sub_sz) => {
+                            check_size_ranges(entry.asn1_file, item.line, "${entry.name}.${item.field}", sub_sz.view_of(), mut diags)
+                            let base_sz = extract_size_ranges(bf.ty)
+                            match base_sz {
+                                .Some(bsz) => {
+                                    if !ranges_subset_of(sub_sz.view_of(), bsz.view_of()) {
+                                        add_diag(
+                                            mut diags,
+                                            entry.asn1_file,
+                                            item.line,
+                                            "'${entry.name}.${item.field}': SIZE constraint widens base '${base_entry.name}'",
+                                        )
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .BoolVal(_) => {
+                            if !(bf.ty is .Boolean) {
+                                add_diag(
+                                    mut diags,
+                                    entry.asn1_file,
+                                    item.line,
+                                    "'${entry.name}.${item.field}': BOOLEAN constraint applied to non-BOOLEAN field",
+                                )
+                            }
+                        },
+                        .TypeRef(sub_name) => {
+                            if bf.ty is .Ref { name: bf_name, .. } {
+                                if resolve_in_mod(model, entry.module_name, sub_name) is .Some(sub_idx) {
+                                    if resolve_in_mod(model, base_entry.module_name, bf_name) is .Some(bf_idx) {
+                                        if unwrap_base_type(model, sub_idx) != unwrap_base_type(model, bf_idx) {
+                                            add_diag(
+                                                mut diags,
+                                                entry.asn1_file,
+                                                item.line,
+                                                "'${entry.name}.${item.field}': subtype '$sub_name' does not match base field type '$bf_name'",
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                add_diag(
+                                    mut diags,
+                                    entry.asn1_file,
+                                    item.line,
+                                    "'${entry.name}.${item.field}': type constraint '$sub_name' applied to non-named field type",
+                                )
+                            }
+                        },
+                        .WithComponentType(sub_name) => {
+                            if bf.ty is .SequenceOf { elem: .Ref { name: en, .. }, .. } {
+                                if resolve_in_mod(model, entry.module_name, sub_name) is .Some(sub_idx) {
+                                    if resolve_in_mod(model, base_entry.module_name, en) is .Some(en_idx) {
+                                        if unwrap_base_type(model, sub_idx) != unwrap_base_type(model, en_idx) {
+                                            add_diag(
+                                                mut diags,
+                                                entry.asn1_file,
+                                                item.line,
+                                                "'${entry.name}.${item.field}': WITH COMPONENT '$sub_name' does not match element type '$en'",
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                add_diag(
+                                    mut diags,
+                                    entry.asn1_file,
+                                    item.line,
+                                    "'${entry.name}.${item.field}': WITH COMPONENT applied to non-SEQUENCE OF field",
+                                )
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn check_subtype_acn_parity(entry: TypeEntry, base_entry: TypeEntry, mut diags: Vec<Diagnostic>) {
+    match (entry.acn, base_entry.acn) {
+        (.Some(sub_acn), .Some(base_acn)) if sub_acn.has_body && base_acn.has_body => {
+            for sf in sub_acn.fields {
+                if sf.inserted_type.is_none() {
+                    for bf in base_acn.fields {
+                        if bf.name == sf.name && bf.inserted_type.is_none() {
+                            match (find_int_encoding(sf.props.view_of()), find_int_encoding(bf.props.view_of())) {
+                                (.Some((se, sb)), .Some((be, bb))) => {
+                                    if se != be || sb != bb {
+                                        add_diag(
+                                            mut diags,
+                                            entry.asn1_file,
+                                            sf.line,
+                                            "ACN '${entry.name}.${sf.name}': restated encoding differs from base '${base_entry.name}'",
+                                        )
+                                    }
+                                },
+                                _ => {},
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn resolve_int_ranges(model: ResolvedModel, mod_name: str, ty: Asn1Type) -> Option<Vec<IntRange>> {
+    match ty {
+        .Integer { ranges } => .Some(ranges.clone()),
+        .Ref { name, .. } => {
+            if resolve_in_mod(model, mod_name, name) is .Some(idx) {
+                if unwrap_base_type(model, idx) is .Some(base_idx) {
+                    let b = model.types[base_idx]
+                    if b.asn1 is .Integer { ranges } {
+                        return .Some(ranges.clone())
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn extract_size_ranges(ty: Asn1Type) -> Option<Vec<IntRange>> {
+    match ty {
+        .OctetString { size, .. } => size.clone(),
+        .Ia5String { size } => size.clone(),
+        .SequenceOf { size, .. } => size.clone(),
+        _ => .None,
+    }
+}
+
+priv fn check_sequence_acn(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    asn1_fields: [Asn1Field],
+    acn: AcnTypeDef,
+    mut diags: Vec<Diagnostic>,
+    mut summary: CheckSummary,
+) {
+    let seen_asn1: Set<str> = Set.new()
+    let in_scope: Set<str> = Set.new()
+    let field_types: Map<str, str> = Map.new()
+
+    for p in acn.params {
+        let _ = in_scope.insert(p.name.clone())
+    }
+
+    for af in acn.fields {
+        let is_inserted = af.inserted_type.is_some()
+        if is_inserted {
+            if in_scope.contains(af.name) {
+                add_diag(
+                    mut diags,
+                    entry.asn1_file,
+                    af.line,
+                    "ACN '${entry.name}': duplicate determinant '${af.name}'",
+                )
+            }
+            let _ = in_scope.insert(af.name.clone())
+        } else {
+            match find_asn1_field(asn1_fields, af.name) {
+                .None => {
+                    add_diag(
+                        mut diags,
+                        entry.asn1_file,
+                        af.line,
+                        "ACN '${entry.name}': field '${af.name}' not found in ASN.1 SEQUENCE",
+                    )
+                },
+                .Some(fi) => {
+                    let bf = asn1_fields[fi]
+                    if seen_asn1.contains(af.name) {
+                        add_diag(
+                            mut diags,
+                            entry.asn1_file,
+                            af.line,
+                            "ACN '${entry.name}': duplicate field '${af.name}'",
+                        )
+                    }
+                    let _ = seen_asn1.insert(af.name.clone())
+                    let _ = in_scope.insert(af.name.clone())
+                    if bf.ty is .Ref { name: rname, .. } {
+                        field_types.insert(af.name.clone(), rname.clone())
+                    }
+
+                    // Bit-width check on field INTEGER
+                    if find_int_encoding(af.props.view_of()) is .Some((enc, bits)) {
+                        if resolve_int_ranges(model, entry.module_name, bf.ty) is .Some(rs) {
+                            summary.int_width_checks += 1
+                            check_ranges_fit_encoding(
+                                entry.asn1_file,
+                                af.line,
+                                "${entry.name}.${af.name}",
+                                rs.view_of(),
+                                enc,
+                                bits,
+                                mut diags,
+                            )
+                        }
+                    }
+
+                    // Always check ACN parameter arity (catches missing args as well as wrong count)
+                    check_child_args(model, entry, bf.ty, af, in_scope, mut diags)
+                    if bf.ty is .SequenceOf { elem, .. } {
+                        check_elem_args(model, entry, elem, af, in_scope, mut diags)
+                    }
+                },
+            }
+        }
+
+        // Check ACN properties referencing fields in scope
+        for prop in af.props {
+            match prop {
+                .SizeField(sname) => {
+                    if !in_scope.contains(sname) {
+                        add_diag(
+                            mut diags,
+                            entry.asn1_file,
+                            af.line,
+                            "ACN '${entry.name}.${af.name}': size determinant '$sname' not in scope",
+                        )
+                    }
+                },
+                .PresentWhen(expr) => {
+                    let paths: Vec<Vec<str>> = []
+                    collect_expr_paths(expr, mut paths)
+                    for path in paths {
+                        if path.len() >= 1 {
+                            let root = path[0]
+                            if !in_scope.contains(root) {
+                                add_diag(
+                                    mut diags,
+                                    entry.asn1_file,
+                                    af.line,
+                                    "ACN '${entry.name}.${af.name}': present-when references unknown '$root'",
+                                )
+                            } else if path.len() == 2 {
+                                // Validate dotted path like `b0.more` against target type's ACN fields
+                                if field_types.get_view(root) is .Some(target_ty_name) {
+                                    check_dotted_member(model, entry, target_ty_name, path[1], af.line, mut diags)
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Ensure every ASN.1 field is covered by the ACN body
+    for f in asn1_fields {
+        if !seen_asn1.contains(f.name) {
+            add_diag(
+                mut diags,
+                entry.asn1_file,
+                f.line,
+                "ACN '${entry.name}': missing ASN.1 field '${f.name}'",
+            )
+        }
+    }
+
+    // Check marker-dispatch pattern (first field is constrained INTEGER, remaining OPTIONAL fields have present-when)
+    check_marker_dispatch(model, entry, asn1_fields, acn, mut diags, mut summary)
+}
+
+priv fn check_dotted_member(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    target_ty_name: str,
+    member: str,
+    line: u64,
+    mut diags: Vec<Diagnostic>,
+) {
+    if resolve_in_mod(model, entry.module_name, target_ty_name) is .Some(tidx) {
+        let te = model.types[tidx]
+        if te.acn is .Some(tacn) {
+            for f in tacn.fields {
+                if f.name == member {
+                    return
+                }
+            }
+            add_diag(
+                mut diags,
+                entry.asn1_file,
+                line,
+                "ACN '${entry.name}': dotted member '$target_ty_name.$member' not found",
+            )
+        }
+    }
+}
+
+priv fn check_child_args(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    field_ty: Asn1Type,
+    af: AcnField,
+    in_scope: Set<str>,
+    mut diags: Vec<Diagnostic>,
+) {
+    for a in af.args {
+        if !in_scope.contains(a) {
+            add_diag(mut diags, entry.asn1_file, af.line, "ACN '${entry.name}.${af.name}': arg '$a' not in scope")
+        }
+    }
+    if field_ty is .Ref { name: tname, .. } {
+        if resolve_in_mod(model, entry.module_name, tname) is .Some(tidx) {
+            let te = model.types[tidx]
+            let expected: u64 = match te.acn {
+                .Some(tacn) => tacn.params.len(),
+                .None => 0,
+            }
+            if af.args.len() != expected {
+                add_diag(
+                    mut diags,
+                    entry.asn1_file,
+                    af.line,
+                    "ACN '${entry.name}.${af.name}': passed ${af.args.len()} args to '$tname', expected $expected",
+                )
+            }
+        }
+    }
+}
+
+priv fn check_elem_args(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    elem_ty: Asn1Type,
+    af: AcnField,
+    in_scope: Set<str>,
+    mut diags: Vec<Diagnostic>,
+) {
+    for a in af.elem_args {
+        if !in_scope.contains(a) {
+            add_diag(mut diags, entry.asn1_file, af.line, "ACN '${entry.name}.${af.name}': element arg '$a' not in scope")
+        }
+    }
+    if elem_ty is .Ref { name: tname, .. } {
+        if resolve_in_mod(model, entry.module_name, tname) is .Some(tidx) {
+            let te = model.types[tidx]
+            let expected: u64 = match te.acn {
+                .Some(tacn) => tacn.params.len(),
+                .None => 0,
+            }
+            if af.elem_args.len() != expected {
+                add_diag(
+                    mut diags,
+                    entry.asn1_file,
+                    af.line,
+                    "ACN '${entry.name}.${af.name}': passed ${af.elem_args.len()} element args to '$tname', expected $expected",
+                )
+            }
+        }
+    }
+}
+
+/// For marker-dispatch SEQUENCEs (MainSegment, TileSegment and -Profile variants),
+/// prove every value in `code`'s allowed integer set activates exactly one OPTIONAL field.
+priv fn check_marker_dispatch(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    asn1_fields: [Asn1Field],
+    acn: AcnTypeDef,
+    mut diags: Vec<Diagnostic>,
+    mut summary: CheckSummary,
+) {
+    if asn1_fields.len() < 2 {
+        return
+    }
+    let first = asn1_fields[0]
+    if first.optional || first.name != "code" {
+        return
+    }
+    // Only enforce exhaustive marker-dispatch coverage on *MarkerCode* tables;
+    // generic OPTIONAL fields (e.g. `{x, v OPTIONAL present-when x == 1}`) are allowed
+    // to have discriminant values that select no optional field.
+    match first.ty {
+        .Ref { name, .. } if name.contains("MarkerCode") => {},
+        _ => return,
+    }
+    // Check that all remaining ASN.1 fields are OPTIONAL and have present-when in ACN
+    let conds: Vec<AcnExpr> = []
+    for i in 1..asn1_fields.len() {
+        if !asn1_fields[i].optional {
+            return
+        }
+    }
+    if acn.fields.len() < 2 {
+        return
+    }
+    for i in 1..acn.fields.len() {
+        let af = acn.fields[i]
+        if af.inserted_type.is_some() {
+            return
+        }
+        match find_present_when(af.props.view_of()) {
+            .Some(e) => conds.push(move e),
+            .None => return,
+        }
+    }
+    if conds.len() == 0 {
+        return
+    }
+    let ranges = match resolve_int_ranges(model, entry.module_name, first.ty) {
+        .Some(rs) => rs,
+        .None => return,
+    }
+    // Only exhaustively check bounded 16-bit-or-smaller code domains (e.g. marker codes)
+    let total_points: u64 = 0
+    for r in ranges {
+        match (r.lo, r.hi) {
+            (.NonNeg(a), .NonNeg(b)) => {
+                if b - a >= 65536 {
+                    return
+                }
+                let span = b - a + 1
+                if total_points + span > 65536 {
+                    return
+                }
+                total_points += span
+            },
+            _ => return,
+        }
+    }
+    if total_points == 0 || ranges.len() == 0 {
+        return
+    }
+    // Ensure the first condition actually depends on `first.name` (excludes ColrHeader-like cases? No, ColrHeader has 4 fields where first 3 are non-optional so already returned above!)
+    if eval_acn_expr_int(conds[0], first.name, ranges[0].lo) is .None {
+        return
+    }
+
+    summary.marker_dispatch_checks += 1
+    for r in ranges {
+        match (r.lo, r.hi) {
+            (.NonNeg(lo), .NonNeg(hi)) => {
+                let v = lo
+                while v <= hi {
+                    let hits: u64 = 0
+                    for c in conds {
+                        match eval_acn_expr_int(c, first.name, .NonNeg(v)) {
+                            .Some(true) => hits += 1,
+                            .Some(false) => {},
+                            .None => {
+                                add_diag(
+                                    mut diags,
+                                    entry.asn1_file,
+                                    entry.line,
+                                    "'${entry.name}': could not evaluate present-when for ${first.name}=$v",
+                                )
+                                return
+                            },
+                        }
+                    }
+                    if hits != 1 {
+                        add_diag(
+                            mut diags,
+                            entry.asn1_file,
+                            entry.line,
+                            "'${entry.name}': ${first.name}=$v matched $hits fields (expected exactly 1)",
+                        )
+                        return
+                    }
+                    if v == hi {
+                        break
+                    }
+                    v += 1
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn check_choice_acn(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    alts: [ChoiceAlt],
+    acn: AcnTypeDef,
+    mut diags: Vec<Diagnostic>,
+    mut summary: CheckSummary,
+) {
+    let seen_alts: Set<str> = Set.new()
+    let seen_tags: Map<u64, str> = Map.new()
+    let in_scope: Set<str> = Set.new()
+
+    for p in acn.params {
+        let _ = in_scope.insert(p.name.clone())
+    }
+
+    let checked_tags = false
+    for af in acn.fields {
+        if find_choice_alt(alts, af.name) is .None {
+            add_diag(
+                mut diags,
+                entry.asn1_file,
+                af.line,
+                "ACN CHOICE '${entry.name}': unknown alternative '${af.name}'",
+            )
+            continue
+        }
+        if seen_alts.contains(af.name) {
+            add_diag(
+                mut diags,
+                entry.asn1_file,
+                af.line,
+                "ACN CHOICE '${entry.name}': duplicate alternative '${af.name}'",
+            )
+            continue
+        }
+        let _ = seen_alts.insert(af.name.clone())
+        for prop in af.props {
+            match prop {
+                .SizeField(sname) => {
+                    if !in_scope.contains(sname) {
+                        add_diag(
+                            mut diags,
+                            entry.asn1_file,
+                            af.line,
+                            "ACN CHOICE '${entry.name}.${af.name}': size '$sname' not in scope",
+                        )
+                    }
+                },
+                .PresentWhen(expr) => {
+                    if extract_eq_const(expr) is .Some((vname, tag)) {
+                        checked_tags = true
+                        if !in_scope.contains(vname) {
+                            add_diag(
+                                mut diags,
+                                entry.asn1_file,
+                                af.line,
+                                "ACN CHOICE '${entry.name}.${af.name}': selector '$vname' not in scope",
+                            )
+                        }
+                        if seen_tags.get_view(tag) is .Some(prev) {
+                            add_diag(
+                                mut diags,
+                                entry.asn1_file,
+                                af.line,
+                                "ACN CHOICE '${entry.name}': duplicate tag $tag on '${af.name}' and '$prev'",
+                            )
+                        } else {
+                            seen_tags.insert(tag, af.name.clone())
+                        }
+                        // Convention in spec/jp2-boxes.acn: `other` sentinel is 'abcd' (0x61626364 = 1633837924)
+                        if af.name == "other" && tag != 1633837924 {
+                            add_diag(
+                                mut diags,
+                                entry.asn1_file,
+                                af.line,
+                                "ACN CHOICE '${entry.name}.other': expected sentinel 1633837924 ('abcd'), got $tag",
+                            )
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    for a in alts {
+        if !seen_alts.contains(a.name) {
+            add_diag(
+                mut diags,
+                entry.asn1_file,
+                a.line,
+                "ACN CHOICE '${entry.name}': missing alternative '${a.name}'",
+            )
+        }
+    }
+
+    if checked_tags {
+        summary.choice_tag_checks += 1
+    }
+    let _ = model
+}
+
+/// Resolve modules in import order and run all static model checks.
+pub fn resolve_and_check(move modules: Vec<ModulePair>) -> CheckReport {
+    let diags: Vec<Diagnostic> = []
+    let types: Vec<TypeEntry> = []
+    let by_name: Map<str, u64> = Map.new()
+    let c_names: Map<str, str> = Map.new()
+    let mod_exports: Map<str, Map<str, u64>> = Map.new()
+    let mod_scopes: Map<str, Map<str, u64>> = Map.new()
+
+    // Pass 1: register all types per module and attach matching ACN defs
+    for mp in modules {
+        if mp.asn1.name != mp.acn.name {
+            add_diag(
+                mut diags,
+                mp.acn.file,
+                1,
+                "ACN module name '${mp.acn.name}' does not match ASN.1 module name '${mp.asn1.name}'",
+            )
+        }
+
+        // Index ACN defs by name
+        let acn_map: Map<str, u64> = Map.new()
+        for ai in 0..mp.acn.defs.len() {
+            let ad = mp.acn.defs[ai]
+            if acn_map.contains(ad.name) {
+                add_diag(mut diags, mp.acn.file, ad.line, "duplicate ACN definition '${ad.name}'")
+            } else {
+                acn_map.insert(ad.name.clone(), ai)
+            }
+        }
+
+        let exports: Map<str, u64> = Map.new()
+        let scope: Map<str, u64> = Map.new()
+
+        // Bind imports from previously loaded modules
+        for imp in mp.asn1.imports {
+            match mod_exports.get_view(imp.from_module) {
+                .None => {
+                    add_diag(
+                        mut diags,
+                        mp.asn1.file,
+                        imp.line,
+                        "IMPORTS from unknown or later module '${imp.from_module}'",
+                    )
+                },
+                .Some(src_exp) => {
+                    for iname in imp.names {
+                        match src_exp.get_cloned(iname) {
+                            .Some(tidx) => {
+                                scope.insert(iname.clone(), tidx)
+                            },
+                            .None => {
+                                add_diag(
+                                    mut diags,
+                                    mp.asn1.file,
+                                    imp.line,
+                                    "imported symbol '$iname' not found in '${imp.from_module}'",
+                                )
+                            },
+                        }
+                    }
+                },
+            }
+        }
+
+        // Register local ASN.1 definitions
+        let used_acn: Set<str> = Set.new()
+        for def in mp.asn1.defs {
+            if exports.contains(def.name) {
+                add_diag(mut diags, mp.asn1.file, def.line, "duplicate ASN.1 type '${def.name}'")
+                continue
+            }
+            let acn_opt: Option<AcnTypeDef> = match acn_map.get_cloned(def.name) {
+                .Some(ai) => {
+                    let _ = used_acn.insert(def.name.clone())
+                    .Some(mp.acn.defs[ai].clone())
+                },
+                .None => .None,
+            }
+            let tidx = types.len()
+            types.push(TypeEntry {
+                module_slug: mp.slug.clone(),
+                module_name: mp.asn1.name.clone(),
+                asn1_file: mp.asn1.file.clone(),
+                name: def.name.clone(),
+                asn1: def.body.clone(),
+                acn: move acn_opt,
+                line: def.line,
+            })
+            exports.insert(def.name.clone(), tidx)
+            scope.insert(def.name.clone(), tidx)
+            let cname = def.name.replace("-", "_")
+            if c_names.get_view(cname) is .Some(prev_owner) {
+                add_diag(
+                    mut diags,
+                    mp.asn1.file,
+                    def.line,
+                    "C identifier collision '$cname' between '${mp.asn1.name}' and '$prev_owner'",
+                )
+            } else {
+                c_names.insert(cname.clone(), mp.asn1.name.clone())
+            }
+            // Register inline field helper typedefs (e.g. S_x) and check C-safe field names
+            if def.body is .Sequence { fields, .. } {
+                for f in fields {
+                    if is_c_keyword(f.name) || f.name.contains("-") {
+                        add_diag(
+                            mut diags,
+                            mp.asn1.file,
+                            f.line,
+                            "'${def.name}.${f.name}': field name is not a valid C identifier",
+                        )
+                    }
+                    let needs_helper = match f.ty {
+                        .Integer | .OctetString { containing: .None, .. } | .Ia5String | .SequenceOf => true,
+                        _ => false,
+                    }
+                    if needs_helper {
+                        let helper_c = "${cname}_${f.name}"
+                        if c_names.get_view(helper_c) is .Some(prev_owner) {
+                            add_diag(
+                                mut diags,
+                                mp.asn1.file,
+                                f.line,
+                                "C identifier collision '$helper_c' between '${def.name}.${f.name}' and '$prev_owner'",
+                            )
+                        } else {
+                            c_names.insert(move helper_c, "${def.name}.${f.name}")
+                        }
+                    }
+                }
+            }
+            if def.body is .Choice { alts } {
+                for a in alts {
+                    if is_c_keyword(a.name) || a.name.contains("-") {
+                        add_diag(
+                            mut diags,
+                            mp.asn1.file,
+                            a.line,
+                            "'${def.name}.${a.name}': CHOICE alternative name is not a valid C identifier",
+                        )
+                    }
+                }
+            }
+            if !by_name.contains(def.name) {
+                by_name.insert(def.name.clone(), tidx)
+            }
+        }
+
+        // Flag orphan ACN definitions with no ASN.1 type in this module
+        for ad in mp.acn.defs {
+            if !used_acn.contains(ad.name) {
+                add_diag(
+                    mut diags,
+                    mp.acn.file,
+                    ad.line,
+                    "ACN definition '${ad.name}' has no matching ASN.1 type in '${mp.asn1.name}'",
+                )
+            }
+        }
+
+        mod_exports.insert(mp.asn1.name.clone(), move exports)
+        mod_scopes.insert(mp.asn1.name.clone(), move scope)
+    }
+
+    let mod_count = modules.len()
+    let type_count = types.len()
+    let model = ResolvedModel {
+        modules: move modules,
+        types: move types,
+        by_name: move by_name,
+        mod_scopes: move mod_scopes,
+    }
+
+    // Pass 2: cycle detection + per-type validation
+    check_no_cycles(model, mut diags)
+
+    let summary = CheckSummary {
+        module_count: mod_count,
+        type_count,
+        int_width_checks: 0,
+        profile_narrowing_checks: 0,
+        marker_dispatch_checks: 0,
+        choice_tag_checks: 0,
+    }
+
+    for i in 0..model.types.len() {
+        check_type_entry(model, i, mut diags, mut summary)
+    }
+
+    CheckReport { model: move model, diagnostics: move diags, summary }
+}
+
+priv fn is_c_keyword(name: str) -> bool {
+    name == "auto" || name == "break" || name == "case" || name == "char" ||
+    name == "const" || name == "continue" || name == "default" || name == "do" ||
+    name == "double" || name == "else" || name == "enum" || name == "extern" ||
+    name == "float" || name == "for" || name == "goto" || name == "if" ||
+    name == "inline" || name == "int" || name == "long" || name == "register" ||
+    name == "restrict" || name == "return" || name == "short" || name == "signed" ||
+    name == "sizeof" || name == "static" || name == "struct" || name == "switch" ||
+    name == "typedef" || name == "union" || name == "unsigned" || name == "void" ||
+    name == "volatile" || name == "while"
+}
+
+/// Compute the transitive closure of reachable PDU types (like `asn1scc -icdPdus`),
+/// returned in topological dependency order (dependencies before dependents).
+pub fn compute_pdu_closure(model: ResolvedModel, root_names: [str]) -> Vec<u64> fails { CompileError } {
+    let visited: Set<u64> = Set.new()
+    let order: Vec<u64> = []
+    for rname in root_names {
+        match model.by_name.get_cloned(rname) {
+            .Some(idx) => visit_pdu(model, idx, mut visited, mut order),
+            .None => fail fail_at("pdus", 0, 0, "unknown PDU type '$rname'"),
+        }
+    }
+    order
+}
+
+/// Compute topological dependency order for every type in the model by index
+/// (never loses types if names collide).
+pub fn compute_all_closure(model: ResolvedModel) -> Vec<u64> {
+    let visited: Set<u64> = Set.new()
+    let order: Vec<u64> = []
+    for idx in 0..model.types.len() {
+        visit_pdu(model, idx, mut visited, mut order)
+    }
+    order
+}
+
+priv fn visit_pdu(model: ResolvedModel, idx: u64, mut visited: Set<u64>, mut order: Vec<u64>) {
+    if visited.contains(idx) {
+        return
+    }
+    let _ = visited.insert(idx)
+    let entry = model.types[idx]
+    let refs: Vec<str> = []
+    collect_asn1_refs(entry.asn1, mut refs)
+    if entry.acn is .Some(acn) {
+        collect_acn_refs(acn, mut refs)
+    }
+    for rname in refs {
+        if resolve_in_mod(model, entry.module_name, rname) is .Some(dep) {
+            visit_pdu(model, dep, mut visited, mut order)
+        }
+    }
+    order.push(idx)
+}
+
+/// Load all modules listed in `<spec_dir>/modules`.
+pub fn load_spec_dir(spec_dir: str) -> Vec<ModulePair> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, CompileError } {
+    let mod_file = std.path.join(spec_dir, "modules")
+    let raw = std.sys.Fs.read_text(mod_file)?
+    let out: Vec<ModulePair> = []
+    for line in raw.lines() {
+        let stripped = line.trim()
+        if stripped.is_empty() || stripped.starts_with("#") {
+            continue
+        }
+        let asn1_path = std.path.join(spec_dir, "$stripped.asn1")
+        let acn_path = std.path.join(spec_dir, "$stripped.acn")
+        let asn1_src = std.sys.Fs.read_text(asn1_path)?
+        let acn_src = std.sys.Fs.read_text(acn_path)?
+        let asn1 = parse_asn1(asn1_path, asn1_src)?
+        let acn = parse_acn(acn_path, acn_src)?
+        out.push(ModulePair { slug: stripped.clone(), asn1: move asn1, acn: move acn })
+    }
+    out
+}

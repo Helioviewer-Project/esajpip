@@ -1,0 +1,2401 @@
+namespace asn1c
+
+// ============================================================================
+// Lowered, backend-neutral wire IR.
+//
+// - All type references are indices (`type_idx: u64`) into `LoweredProgram.types`
+//   (no C-mangled names, guards, or enum prefixes in the IR).
+// - Every ACN property is explicitly consumed via `PropBag`; leftover or
+//   duplicate properties fail with `CompileError`.
+// - Every determinant has an explicit `DetSource` (Local vs Param) and `DetRole`,
+//   and parameter-count checks are explicit `WireStep.CheckPrmCount` steps.
+// ============================================================================
+
+pub struct MappingDecl {
+    pub name: str
+    pub need_encode: bool
+    pub need_decode: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum TypedCmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub enum TypedExpr {
+    IntLit { val: IntVal, signed: bool }
+    FieldRef { field: str, signed: bool }
+    Not(TypedExpr)
+    And { lhs: TypedExpr, rhs: TypedExpr }
+    Or { lhs: TypedExpr, rhs: TypedExpr }
+    Cmp { op: TypedCmpOp, lhs: TypedExpr, rhs: TypedExpr }
+}
+
+pub enum FieldPresence {
+    Always
+    Expr(TypedExpr)
+    DottedBool { prev_field: str }
+}
+
+@derive(Eq, Show)
+pub enum DetSource {
+    Local(str)
+    Param(str)
+}
+
+pub enum DetRole {
+    ChoiceTag { decode_map: Option<str> }
+    ChoiceLen { map_fn: Option<str> }
+    ContainingLen { map_fn: Option<str> }
+}
+
+pub enum FieldWire {
+    Int { signed: bool, bits: u64 }
+    Bool { true_bit: bool }
+    Null { pattern: Option<str> }
+    FixedBytes { len: u64 }
+    VarBytesDeduced { min: u64, max: u64 }
+    VarBytesSized { det: DetSource, min: u64, max: u64 }
+    Ia5Term { min: u64, max: u64, term_hex: str }
+    SeqOfDeduced { elem_idx: u64, min: u64, max: u64 }
+    SeqOfTerm { elem_idx: u64, min: u64, max: u64, term_hex: str }
+    SeqOfSized { elem_idx: u64, det: DetSource, elem_prm: Option<DetSource>, min: u64, max: u64 }
+    CallCodec { target_idx: u64 }
+}
+
+pub enum WireStep {
+    CheckChainOrder { prev_field: str, next_field: str }
+    CheckPrmCount { field_name: str, param_name: str }
+    InsertedNull { pattern: str }
+    InsertedDetBool { det_name: str, true_bit: bool }
+    ReserveDet {
+        det_name: str
+        bits: u64
+        role: DetRole
+        check_type_idx: Option<u64>
+    }
+    CountDet {
+        det_name: str
+        bits: u64
+        map_fn: Option<str>
+        check_type_idx: Option<u64>
+        sized_fields: Vec<str>
+    }
+    Field {
+        field_name: str
+        optional: bool
+        presence: FieldPresence
+        wire: FieldWire
+    }
+    FieldDetBool {
+        field_name: str
+        optional: bool
+        presence: FieldPresence
+        target_idx: u64
+        next_field: str
+    }
+    ContainingField {
+        field_name: str
+        optional: bool
+        presence: FieldPresence
+        target_idx: u64
+        det_name: str
+        det_bits: u64
+        det_map: Option<str>
+        det_check_idx: Option<u64>
+    }
+    ChoiceField {
+        field_name: str
+        optional: bool
+        presence: FieldPresence
+        choice_idx: u64
+        tag_det: str
+        tag_bits: u64
+        tag_check_idx: Option<u64>
+        len_det: str
+        len_bits: u64
+        len_map: Option<str>
+        len_check_idx: Option<u64>
+    }
+}
+
+pub enum SeqCalling {
+    Standard
+    DetBoolOut { det_name: str }
+    PrmUInt { param_name: str }
+}
+
+pub struct ChoiceWireAlt {
+    pub name: str
+    pub target_idx: u64
+    pub tag: u64
+}
+
+pub enum TypeCodec {
+    Prim(FieldWire)
+    Seq { calling: SeqCalling, steps: Vec<WireStep> }
+    Choice { tag_param_idx: u64, len_param_idx: u64, alts: Vec<ChoiceWireAlt> }
+}
+
+pub enum LoweredWcItem {
+    IntRanges { field: str, optional: bool, signed: bool, ranges: Vec<IntRange> }
+    BoolVal { field: str, optional: bool, value: bool }
+    SizeBytes { field: str, optional: bool, ranges: Vec<IntRange> }
+    SizeIa5 { field: str, optional: bool, max: u64, ranges: Vec<IntRange> }
+    TypeRef { field: str, optional: bool, target_idx: u64 }
+    ElemType { field: str, optional: bool, elem_idx: u64 }
+}
+
+pub struct LoweredWcAlt {
+    pub items: Vec<LoweredWcItem>
+    pub absent_fields: Vec<str>
+}
+
+pub enum FieldDeclKind {
+    InlineInt { signed: bool, ranges: Vec<IntRange>, init_val: IntVal }
+    Bool
+    Null
+    FixedBytes { len: u64 }
+    VarBytes { min: u64, max: u64, ranges: Vec<IntRange> }
+    Ia5String { min: u64, max: u64, ranges: Vec<IntRange> }
+    SeqOf { elem_idx: u64, min: u64, max: u64, ranges: Vec<IntRange> }
+    Named { target_idx: u64 }
+}
+
+pub struct LoweredField {
+    pub name: str
+    pub optional: bool
+    pub kind: FieldDeclKind
+}
+
+pub struct LoweredChoiceAlt {
+    pub name: str
+    pub target_idx: u64
+}
+
+pub enum TypeDecl {
+    Int { signed: bool, ranges: Vec<IntRange>, init_val: IntVal }
+    Bool
+    Null
+    FixedBytes { len: u64 }
+    VarBytes { min: u64, max: u64, ranges: Vec<IntRange> }
+    Alias { base_idx: u64, constraints: Vec<LoweredWcAlt> }
+    Seq { fields: Vec<LoweredField>, has_optional: bool, constraints: Vec<LoweredWcAlt> }
+    Choice { alts: Vec<LoweredChoiceAlt> }
+}
+
+pub struct LoweredType {
+    pub idx: u64
+    pub module_slug: str
+    pub name: str
+    pub decl: TypeDecl
+    pub codec: Option<TypeCodec>
+    pub max_bits: u64
+}
+
+pub struct LoweredModule {
+    pub slug: str
+    pub name: str
+    pub imported_slugs: Vec<str>
+    pub mapping_decls: Vec<MappingDecl>
+    pub type_indices: Vec<u64>
+}
+
+pub struct LoweredProgram {
+    pub modules: Vec<LoweredModule>
+    pub types: Vec<LoweredType>
+}
+
+// ============================================================================
+// Strict ACN property consumer (rejects duplicate or unconsumed properties)
+// ============================================================================
+
+priv struct PropBag {
+    file: str
+    line: u64
+    label: str
+    props: Vec<AcnProp>
+    used: Vec<bool>
+}
+
+priv fn PropBag.new(file: str, line: u64, label: str, props: [AcnProp]) -> PropBag {
+    let copied: Vec<AcnProp> = []
+    for p in props {
+        copied.push(p.clone())
+    }
+    let used = Vec.filled<bool>(copied.len(), false)
+    PropBag { file: file.clone(), line, label: label.clone(), props: move copied, used: move used }
+}
+
+priv fn PropBag.take_unique<T>(mut bag: PropBag, prop_label: str, extract: AcnProp -> Option<T>) -> Option<T> fails { CompileError } {
+    let found: Option<T> = .None
+    for i in 0..bag.props.len() {
+        if !bag.used[i] {
+            if extract(bag.props[i]) is .Some(val) {
+                if found.is_some() {
+                    fail fail_at(bag.file, bag.line, 1, "${bag.label}: duplicate '$prop_label' property")
+                }
+                bag.used[i] = true
+                found = .Some(move val)
+            }
+        }
+    }
+    found
+}
+
+priv fn PropBag.take_encoding(mut bag: PropBag) -> Option<AcnEncoding> fails { CompileError } {
+    bag.take_unique("encoding") { p => if p is .Encoding(e) { .Some(e) } else { .None } }?
+}
+
+priv fn PropBag.take_endianness_big(mut bag: PropBag) -> bool fails { CompileError } {
+    (bag.take_unique("endianness") { p => if p is .EndiannessBig { .Some(true) } else { .None } }?).is_some()
+}
+
+priv enum SizeProp {
+    Const(u64)
+    Field(str)
+    Deduced
+    NullTerminated
+}
+
+priv fn PropBag.take_size(mut bag: PropBag) -> Option<SizeProp> fails { CompileError } {
+    bag.take_unique("size") { p =>
+        match p {
+            .SizeConst(n) => .Some(.Const(n)),
+            .SizeField(s) => .Some(.Field(s.clone())),
+            .SizeDeduced => .Some(.Deduced),
+            .SizeNullTerminated => .Some(.NullTerminated),
+            _ => .None,
+        }
+    }?
+}
+
+priv fn PropBag.take_true_value(mut bag: PropBag) -> Option<str> fails { CompileError } {
+    bag.take_unique("true-value") { p => if p is .TrueValue(s) { .Some(s.clone()) } else { .None } }?
+}
+
+priv fn PropBag.take_pattern(mut bag: PropBag) -> Option<str> fails { CompileError } {
+    bag.take_unique("pattern") { p => if p is .Pattern(s) { .Some(s.clone()) } else { .None } }?
+}
+
+priv fn PropBag.take_term_pattern(mut bag: PropBag) -> Option<str> fails { CompileError } {
+    bag.take_unique("termination-pattern") { p => if p is .TerminationPattern(s) { .Some(s.clone()) } else { .None } }?
+}
+
+priv fn PropBag.take_mapping_fn(mut bag: PropBag) -> Option<str> fails { CompileError } {
+    bag.take_unique("mapping-function") { p => if p is .MappingFunction(s) { .Some(s.clone()) } else { .None } }?
+}
+
+priv fn PropBag.take_present_when(mut bag: PropBag) -> Option<AcnExpr> fails { CompileError } {
+    bag.take_unique("present-when") { p => if p is .PresentWhen(e) { .Some(e.clone()) } else { .None } }?
+}
+
+priv fn prop_name(p: AcnProp) -> str {
+    match p {
+        .Encoding(_) => "encoding",
+        .SizeConst(_) | .SizeField(_) | .SizeDeduced | .SizeNullTerminated => "size",
+        .EndiannessBig => "endianness",
+        .TrueValue(_) => "true-value",
+        .Pattern(_) => "pattern",
+        .TerminationPattern(_) => "termination-pattern",
+        .MappingFunction(_) => "mapping-function",
+        .PresentWhen(_) => "present-when",
+    }
+}
+
+priv fn PropBag.finish(bag: PropBag) fails { CompileError } {
+    for i in 0..bag.props.len() {
+        if !bag.used[i] {
+            let pname = prop_name(bag.props[i])
+            fail fail_at(bag.file, bag.line, 1, "${bag.label}: unsupported or unexpected ACN property '$pname'")
+        }
+    }
+}
+
+// ============================================================================
+// Shared numeric & query helpers
+// ============================================================================
+
+pub fn ranges_are_signed(ranges: [IntRange]) -> bool {
+    for r in ranges {
+        if r.lo is .Neg(_) || r.hi is .Neg(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Prefer 0 when 0 is in range (matches asn1scc for signed fields like -128..127),
+/// otherwise use the lowest bound of the first range.
+pub fn choose_init_int(ranges: [IntRange]) -> IntVal {
+    if ranges.len() == 0 {
+        return .NonNeg(0)
+    }
+    if ranges_contain(ranges, .NonNeg(0)) {
+        .NonNeg(0)
+    } else {
+        ranges[0].lo
+    }
+}
+
+priv const MAX_SIZE_BOUND: u64 = 2147483647
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn validate_size_ranges(
+    file: str,
+    line: u64,
+    label: str,
+    ranges: [IntRange],
+) -> (u64, u64) fails { CompileError } {
+    if ranges.len() == 0 {
+        fail fail_at(file, line, 1, "$label: empty SIZE constraint")
+    }
+    let lo_v: u64 = std.u64.MAX
+    let hi_v: u64 = 0
+    for r in ranges {
+        let a: u64 = match r.lo {
+            .NonNeg(v) => v,
+            .Neg(_) => fail fail_at(file, line, 1, "$label: SIZE constraint cannot have negative bound"),
+        }
+        let b: u64 = match r.hi {
+            .NonNeg(v) => v,
+            .Neg(_) => fail fail_at(file, line, 1, "$label: SIZE constraint cannot have negative bound"),
+        }
+        if a > b {
+            fail fail_at(file, line, 1, "$label: SIZE constraint lower bound exceeds upper bound")
+        }
+        if b > MAX_SIZE_BOUND {
+            fail fail_at(file, line, 1, "$label: SIZE upper bound $b exceeds INT_MAX")
+        }
+        if a < lo_v {
+            lo_v = a
+        }
+        if b > hi_v {
+            hi_v = b
+        }
+    }
+    (lo_v, hi_v)
+}
+
+pub fn ranges_min_max_u64(ranges: [IntRange]) -> (u64, u64) {
+    if ranges.len() == 0 {
+        return (0, 0)
+    }
+    let lo_v: u64 = match ranges[0].lo {
+        .NonNeg(x) => x,
+        .Neg(_) => 0,
+    }
+    let hi_v: u64 = match ranges[0].hi {
+        .NonNeg(x) => x,
+        .Neg(_) => 0,
+    }
+    for r in ranges {
+        if r.lo is .NonNeg(a) {
+            if a < lo_v {
+                lo_v = a
+            }
+        }
+        if r.hi is .NonNeg(b) {
+            if b > hi_v {
+                hi_v = b
+            }
+        }
+    }
+    (lo_v, hi_v)
+}
+
+pub fn is_fixed_octet_string(size: Option<Vec<IntRange>>) -> Option<u64> {
+    match size {
+        .Some(rs) => {
+            if rs.len() == 1 {
+                match (rs[0].lo, rs[0].hi) {
+                    (.NonNeg(a), .NonNeg(b)) if a == b => .Some(a),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn max_u64_for_bits(bits: u64) -> u64 {
+    if bits == 0 {
+        0
+    } else if bits >= 64 {
+        18446744073709551615
+    } else {
+        let one: u64 = 1
+        (one << bits) - 1
+    }
+}
+
+priv fn find_inserted_bool_names(acn: AcnTypeDef) -> Vec<str> {
+    let names: Vec<str> = []
+    for f in acn.fields {
+        if f.inserted_type is .Some(t) {
+            if t == "BOOLEAN" {
+                names.push(f.name.clone())
+            }
+        }
+    }
+    names
+}
+
+priv fn peek_size_field(props: [AcnProp]) -> Option<str> {
+    for p in props {
+        if p is .SizeField(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn peek_dotted_bool_dep(props: [AcnProp]) -> Option<(str, str)> {
+    for p in props {
+        if p is .PresentWhen(.Path(parts)) {
+            if parts.len() == 2 {
+                return .Some((parts[0].clone(), parts[1].clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn peek_term_pattern(props: [AcnProp]) -> Option<str> {
+    for p in props {
+        if p is .TerminationPattern(hex) {
+            return .Some(hex.clone())
+        }
+    }
+    .None
+}
+
+priv fn peek_pattern(props: [AcnProp]) -> Option<str> {
+    for p in props {
+        if p is .Pattern(bits) {
+            return .Some(bits.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Max bit-length calculation (for REQUIRED_BYTES_FOR_ACN_ENCODING)
+// ============================================================================
+
+priv fn calc_type_max_bits(
+    model: ResolvedModel,
+    mod_name: str,
+    ty: Asn1Type,
+    field_props: [AcnProp],
+) -> u64 {
+    match ty {
+        .Integer => {
+            match find_int_encoding(field_props) {
+                .Some((_, bits)) => bits,
+                .None => 0,
+            }
+        },
+        .Boolean => 1,
+        .Null => {
+            match peek_pattern(field_props) {
+                .Some(bits) => bits.len(),
+                .None => 0,
+            }
+        },
+        .OctetString { size, containing } => {
+            match containing {
+                .Some(target) => {
+                    match resolve_in_mod(model, mod_name, target) {
+                        .Some(tidx) => {
+                            let bits = calc_entry_max_bits(model, tidx)
+                            sat_mul_u64(sat_add_u64(bits, 7) / 8, 8)
+                        },
+                        .None => 0,
+                    }
+                },
+                .None => {
+                    match size {
+                        .Some(rs) => {
+                            let (_, hi) = ranges_min_max_u64(rs.view_of())
+                            sat_mul_u64(hi, 8)
+                        },
+                        .None => 0,
+                    }
+                },
+            }
+        },
+        .Ia5String { size } => {
+            let max_chars: u64 = match size {
+                .Some(rs) => {
+                    let (_, hi) = ranges_min_max_u64(rs.view_of())
+                    hi
+                },
+                .None => 0,
+            }
+            let term_bytes: u64 = match peek_term_pattern(field_props) {
+                .Some(hex) => hex.len() / 2,
+                .None => 1,
+            }
+            sat_mul_u64(sat_add_u64(max_chars, term_bytes), 8)
+        },
+        .SequenceOf { size, elem } => {
+            let max_elems: u64 = match size {
+                .Some(rs) => {
+                    let (_, hi) = ranges_min_max_u64(rs.view_of())
+                    hi
+                },
+                .None => 0,
+            }
+            let term_bits: u64 = match peek_term_pattern(field_props) {
+                .Some(hex) => sat_mul_u64(hex.len() / 2, 8),
+                .None => 0,
+            }
+            sat_add_u64(sat_mul_u64(max_elems, calc_type_max_bits(model, mod_name, elem, [])), term_bits)
+        },
+        .Choice { alts } => {
+            let best: u64 = 0
+            for a in alts {
+                let raw_bits = calc_type_max_bits(model, mod_name, a.ty, [])
+                // CHOICE alternatives are padded to a whole byte boundary
+                let padded = sat_mul_u64(sat_add_u64(raw_bits, 7) / 8, 8)
+                if padded > best {
+                    best = padded
+                }
+            }
+            best
+        },
+        .Ref { name, .. } => {
+            match resolve_in_mod(model, mod_name, name) {
+                .Some(tidx) => {
+                    let base_bits = calc_entry_max_bits(model, tidx)
+                    if base_bits > 0 {
+                        base_bits
+                    } else if find_int_encoding(field_props) is .Some((_, bits)) {
+                        bits
+                    } else {
+                        0
+                    }
+                },
+                .None => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn calc_entry_max_bits(model: ResolvedModel, idx: u64) -> u64 {
+    let entry = model.types[idx]
+    let real_idx = unwrap_base_type(model, idx) ?? idx
+    let real_entry = model.types[real_idx]
+
+    match real_entry.asn1 {
+        .Sequence { fields, .. } => {
+            let acn_opt: Option<AcnTypeDef> = match entry.acn {
+                .Some(a) => .Some(a.clone()),
+                .None => real_entry.acn.clone(),
+            }
+            match acn_opt {
+                .Some(acn) => {
+                    let total: u64 = 0
+                    for af in acn.fields {
+                        match af.inserted_type {
+                            .Some(ity) => {
+                                if ity == "BOOLEAN" {
+                                    total = sat_add_u64(total, 1)
+                                } else if ity == "NULL" {
+                                    if peek_pattern(af.props.view_of()) is .Some(bits) {
+                                        total = sat_add_u64(total, bits.len())
+                                    }
+                                } else if find_int_encoding(af.props.view_of()) is .Some((_, bits)) {
+                                    total = sat_add_u64(total, bits)
+                                } else if resolve_in_mod(model, entry.module_name, ity) is .Some(tidx) {
+                                    total = sat_add_u64(total, calc_entry_max_bits(model, tidx))
+                                }
+                            },
+                            .None => {
+                                for f in fields {
+                                    if f.name == af.name {
+                                        total = sat_add_u64(total, calc_type_max_bits(model, real_entry.module_name, f.ty, af.props.view_of()))
+                                        break
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    total
+                },
+                .None => 0,
+            }
+        },
+        _ => {
+            let props: Vec<AcnProp> = match entry.acn {
+                .Some(a) => a.props.clone(),
+                .None => [],
+            }
+            calc_type_max_bits(model, real_entry.module_name, real_entry.asn1, props.view_of())
+        },
+    }
+}
+
+// ============================================================================
+// Codec calling-convention metadata pre-pass
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum ExpectedCalling {
+    None
+    Standard
+    DetBool
+    PrmUInt
+    ChoicePrm
+}
+
+priv fn entry_calling_form(model: ResolvedModel, idx: u64) -> ExpectedCalling {
+    let entry = model.types[idx]
+    let real_idx = unwrap_base_type(model, idx) ?? idx
+    let real_entry = model.types[real_idx]
+    match entry.acn {
+        .Some(acn) => {
+            match real_entry.asn1 {
+                .Choice => .ChoicePrm,
+                .Sequence => {
+                    if acn.params.len() > 0 {
+                        .PrmUInt
+                    } else if find_inserted_bool_names(acn).len() > 0 {
+                        .DetBool
+                    } else {
+                        .Standard
+                    }
+                },
+                _ => .Standard,
+            }
+        },
+        .None => {
+            match entry.asn1 {
+                .OctetString { size, containing: .None } => {
+                    if is_fixed_octet_string(size).is_some() {
+                        .Standard
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn resolve_type_idx(
+    model: ResolvedModel,
+    mod_name: str,
+    file: str,
+    line: u64,
+    label: str,
+    type_name: str,
+) -> u64 fails { CompileError } {
+    match resolve_in_mod(model, mod_name, type_name) {
+        .Some(idx) => idx,
+        .None => fail fail_at(file, line, 1, "$label: unresolved type '$type_name'"),
+    }
+}
+
+priv fn require_calling(
+    model: ResolvedModel,
+    target_idx: u64,
+    want: ExpectedCalling,
+    file: str,
+    line: u64,
+    label: str,
+) fails { CompileError } {
+    let got = entry_calling_form(model, target_idx)
+    if got != want {
+        let tname = model.types[target_idx].name
+        fail fail_at(file, line, 1, "$label: type '$tname' has incompatible codec calling convention")
+    }
+}
+
+// ============================================================================
+// Typed present-when lowering
+// ============================================================================
+
+priv fn field_is_signed_int(model: ResolvedModel, mod_name: str, fields: [Asn1Field], fname: str) -> Option<bool> {
+    for f in fields {
+        if f.name == fname {
+            if resolve_int_ranges(model, mod_name, f.ty) is .Some(rs) {
+                return .Some(ranges_are_signed(rs.view_of()))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn lower_typed_expr(
+    model: ResolvedModel,
+    mod_name: str,
+    file: str,
+    line: u64,
+    label: str,
+    fields: [Asn1Field],
+    expr: AcnExpr,
+) -> TypedExpr fails { CompileError } {
+    match expr {
+        .Not(sub) => {
+            let s = lower_typed_expr(model, mod_name, file, line, label, fields, sub)?
+            .Not(move s)
+        },
+        .And { lhs, rhs } => {
+            let l = lower_typed_expr(model, mod_name, file, line, label, fields, lhs)?
+            let r = lower_typed_expr(model, mod_name, file, line, label, fields, rhs)?
+            .And { lhs: move l, rhs: move r }
+        },
+        .Or { lhs, rhs } => {
+            let l = lower_typed_expr(model, mod_name, file, line, label, fields, lhs)?
+            let r = lower_typed_expr(model, mod_name, file, line, label, fields, rhs)?
+            .Or { lhs: move l, rhs: move r }
+        },
+        .Cmp { op, lhs, rhs } => {
+            let cop = match op {
+                .Eq => TypedCmpOp.Eq,
+                .Ne => TypedCmpOp.Ne,
+                .Lt => TypedCmpOp.Lt,
+                .Le => TypedCmpOp.Le,
+                .Gt => TypedCmpOp.Gt,
+                .Ge => TypedCmpOp.Ge,
+            }
+            let lhs_signed: Option<bool> = match lhs {
+                .Path(parts) if parts.len() == 1 => field_is_signed_int(model, mod_name, fields, parts[0]),
+                _ => .None,
+            }
+            let rhs_signed: Option<bool> = match rhs {
+                .Path(parts) if parts.len() == 1 => field_is_signed_int(model, mod_name, fields, parts[0]),
+                _ => .None,
+            }
+            let cmp_signed = match (lhs_signed, rhs_signed) {
+                (.Some(a), .Some(b)) => {
+                    if a != b {
+                        fail fail_at(file, line, 1, "$label: cannot compare signed and unsigned fields")
+                    }
+                    a
+                },
+                (.Some(a), .None) => a,
+                (.None, .Some(b)) => b,
+                (.None, .None) => (lhs is .IntLit(.Neg(_))) || (rhs is .IntLit(.Neg(_))),
+            }
+            let l = lower_typed_atom(model, mod_name, file, line, label, fields, lhs, cmp_signed)?
+            let r = lower_typed_atom(model, mod_name, file, line, label, fields, rhs, cmp_signed)?
+            .Cmp { op: cop, lhs: move l, rhs: move r }
+        },
+        _ => fail fail_at(file, line, 1, "$label: unsupported present-when expression"),
+    }
+}
+
+priv fn lower_typed_atom(
+    model: ResolvedModel,
+    mod_name: str,
+    file: str,
+    line: u64,
+    label: str,
+    fields: [Asn1Field],
+    expr: AcnExpr,
+    signed: bool,
+) -> TypedExpr fails { CompileError } {
+    match expr {
+        .IntLit(v) => {
+            if !signed && (v is .Neg(_)) {
+                fail fail_at(file, line, 1, "$label: negative literal compared against unsigned field")
+            }
+            if signed {
+                if v is .NonNeg(n) && n > 9223372036854775807u64 {
+                    fail fail_at(file, line, 1, "$label: integer literal $n overflows 64-bit signed comparison")
+                }
+            }
+            .IntLit { val: v, signed }
+        },
+        .Path(parts) => {
+            if parts.len() != 1 {
+                fail fail_at(file, line, 1, "$label: dotted path not supported inside comparison")
+            }
+            let fname = parts[0]
+            let found_f: Option<Asn1Field> = for f in fields {
+                if f.name == fname {
+                    break .Some(f.clone())
+                }
+            } else {
+                .None
+            }
+            match found_f {
+                .None => fail fail_at(file, line, 1, "$label: present-when comparison references non-ASN.1 field '$fname'"),
+                .Some(f) if f.optional => fail fail_at(file, line, 1, "$label: present-when cannot reference OPTIONAL field '$fname'"),
+                .Some(f) => {
+                    if resolve_int_ranges(model, mod_name, f.ty).is_none() {
+                        fail fail_at(file, line, 1, "$label: present-when comparison operand '$fname' must be an INTEGER field")
+                    }
+                    .FieldRef { field: fname.clone(), signed }
+                },
+            }
+        },
+        _ => fail fail_at(file, line, 1, "$label: unsupported operand in present-when comparison"),
+    }
+}
+
+// ============================================================================
+// WITH COMPONENTS lowering (enforces partial=false and rejects fixed-octet SIZE)
+// ============================================================================
+
+priv fn lower_with_components(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    base_entry: TypeEntry,
+    base_fields: [Asn1Field],
+    wcs: [WithComponentsAlt],
+) -> Vec<LoweredWcAlt> fails { CompileError } {
+    let out: Vec<LoweredWcAlt> = []
+    for alt in wcs {
+        let items: Vec<LoweredWcItem> = []
+        let mentioned: Set<str> = Set.new()
+        for item in alt.items {
+            let _ = mentioned.insert(item.field.clone())
+            let bf_opt: Option<Asn1Field> = for f in base_fields {
+                if f.name == item.field {
+                    break .Some(f.clone())
+                }
+            } else {
+                .None
+            }
+            let bf = match bf_opt {
+                .Some(f) => f,
+                .None => fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}': WITH COMPONENTS references unknown field '${item.field}'"),
+            }
+            let lowered_item = match item.constraint {
+                .IntRanges(rs) => {
+                    let base_rs = resolve_int_ranges(model, base_entry.module_name, bf.ty)
+                    let signed = match base_rs {
+                        .Some(brs) => ranges_are_signed(brs.view_of()),
+                        .None => fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}.${item.field}': integer range on non-INTEGER field"),
+                    }
+                    LoweredWcItem.IntRanges { field: item.field.clone(), optional: bf.optional, signed, ranges: rs.clone() }
+                },
+                .BoolVal(b) => {
+                    if !(bf.ty is .Boolean) {
+                        fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}.${item.field}': boolean constraint on non-BOOLEAN field")
+                    }
+                    LoweredWcItem.BoolVal { field: item.field.clone(), optional: bf.optional, value: b }
+                },
+                .Size(rs) => {
+                    let _ = validate_size_ranges(entry.asn1_file, item.line, "${entry.name}.${item.field}", rs.view_of())?
+                    match bf.ty {
+                        .Ia5String { size } => {
+                            let (_, max_sz): (u64, u64) = match size {
+                                .Some(brs) => ranges_min_max_u64(brs.view_of()),
+                                .None => (0, 0),
+                            }
+                            LoweredWcItem.SizeIa5 { field: item.field.clone(), optional: bf.optional, max: max_sz, ranges: rs.clone() }
+                        },
+                        .OctetString { size, containing: .None } => {
+                            if is_fixed_octet_string(size).is_some() {
+                                fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}.${item.field}': SIZE constraint on fixed-size OCTET STRING is not supported")
+                            }
+                            LoweredWcItem.SizeBytes { field: item.field.clone(), optional: bf.optional, ranges: rs.clone() }
+                        },
+                        .SequenceOf => {
+                            LoweredWcItem.SizeBytes { field: item.field.clone(), optional: bf.optional, ranges: rs.clone() }
+                        },
+                        _ => fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}.${item.field}': SIZE constraint on unsized field"),
+                    }
+                },
+                .TypeRef(tname) => {
+                    let tidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, item.line, "${entry.name}.${item.field}", tname)?
+                    LoweredWcItem.TypeRef { field: item.field.clone(), optional: bf.optional, target_idx: tidx }
+                },
+                .WithComponentType(tname) => {
+                    if !(bf.ty is .SequenceOf) {
+                        fail fail_at(entry.asn1_file, item.line, 1, "'${entry.name}.${item.field}': WITH COMPONENT on non-SEQUENCE OF field")
+                    }
+                    let eidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, item.line, "${entry.name}.${item.field}", tname)?
+                    LoweredWcItem.ElemType { field: item.field.clone(), optional: bf.optional, elem_idx: eidx }
+                },
+            }
+            items.push(move lowered_item)
+        }
+        // When `...` is omitted (partial == false), unlisted OPTIONAL fields must be absent
+        let absent_fields: Vec<str> = []
+        if !alt.partial {
+            for f in base_fields {
+                if f.optional && !mentioned.contains(f.name) {
+                    absent_fields.push(f.name.clone())
+                }
+            }
+        }
+        out.push(LoweredWcAlt { items: move items, absent_fields: move absent_fields })
+    }
+    out
+}
+
+// ============================================================================
+// Determinant source resolution
+// ============================================================================
+
+priv fn resolve_det_source(
+    det_name: str,
+    local_dets: Set<str>,
+    prm_dets: Set<str>,
+    file: str,
+    line: u64,
+    label: str,
+) -> DetSource fails { CompileError } {
+    if local_dets.contains(det_name) {
+        .Local(det_name.clone())
+    } else if prm_dets.contains(det_name) {
+        .Param(det_name.clone())
+    } else {
+        fail fail_at(file, line, 1, "$label: size determinant '$det_name' must be an inserted ACN determinant or ACN parameter (not an ASN.1 field)")
+    }
+}
+
+/// Returns true iff decoding `model.types[idx]` consumes to the end of its
+/// current container via `size deduced` (directly or through its trailing field).
+/// CONTAINING and CHOICE arms bound their own regions so they return false.
+priv fn type_ends_in_deduced(model: ResolvedModel, idx: u64) -> bool {
+    let real_idx = unwrap_base_type(model, idx) ?? idx
+    let entry = model.types[idx]
+    let real_entry = model.types[real_idx]
+    let acn = match entry.acn {
+        .Some(a) => a,
+        .None => return false,
+    }
+    match real_entry.asn1 {
+        .Sequence { fields, .. } => {
+            if acn.fields.len() == 0 {
+                return false
+            }
+            let last_af = acn.fields[acn.fields.len() - 1]
+            if last_af.inserted_type.is_some() {
+                return false
+            }
+            for p in last_af.props {
+                if p is .SizeDeduced {
+                    return true
+                }
+            }
+            for f in fields {
+                if f.name == last_af.name {
+                    match f.ty {
+                        .OctetString { containing: .Some(_), .. } => return false,
+                        .Ref { name, .. } => {
+                            if resolve_in_mod(model, real_entry.module_name, name) is .Some(tidx) {
+                                return type_ends_in_deduced(model, tidx)
+                            }
+                            return false
+                        },
+                        _ => return false,
+                    }
+                }
+            }
+            false
+        },
+        _ => {
+            for p in acn.props {
+                if p is .SizeDeduced {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+// ============================================================================
+// Primitive / field wire lowering with strict PropBag consumption
+// ============================================================================
+
+priv fn lower_field_wire(
+    model: ResolvedModel,
+    mod_name: str,
+    file: str,
+    line: u64,
+    label: str,
+    ty: Asn1Type,
+    mut bag: PropBag,
+    elem_args: [str],
+    local_dets: Set<str>,
+    prm_dets: Set<str>,
+    is_last_field: bool,
+) -> FieldWire fails { CompileError } {
+    let wire = match ty {
+        .Integer { ranges } => {
+            if ranges.len() == 0 {
+                fail fail_at(file, line, 1, "$label: unconstrained INTEGER is not supported")
+            }
+            let enc = match bag.take_encoding()? {
+                .Some(e) => e,
+                .None => fail fail_at(file, line, 1, "$label: INTEGER is missing ACN 'encoding'"),
+            }
+            let bits = match bag.take_size()? {
+                .Some(.Const(n)) => n,
+                _ => fail fail_at(file, line, 1, "$label: INTEGER requires constant 'size N'"),
+            }
+            let _ = bag.take_endianness_big()?
+            if bits == 0 || bits > 64 {
+                fail fail_at(file, line, 1, "$label: unsupported integer bit width $bits")
+            }
+            let is_signed = ranges_are_signed(ranges.view_of())
+            match enc {
+                .PosInt => {
+                    if is_signed {
+                        fail fail_at(file, line, 1, "$label: pos-int encoding on signed INTEGER")
+                    }
+                    for r in ranges {
+                        if !IntVal.fits_pos_int(r.lo, bits) || !IntVal.fits_pos_int(r.hi, bits) {
+                            fail fail_at(file, line, 1, "$label: INTEGER range does not fit in $bits-bit pos-int")
+                        }
+                    }
+                    .Int { signed: false, bits }
+                },
+                .TwosComplement => {
+                    if !is_signed {
+                        fail fail_at(file, line, 1, "$label: twos-complement encoding requires a signed INTEGER range")
+                    }
+                    for r in ranges {
+                        if !IntVal.fits_twos_comp(r.lo, bits) || !IntVal.fits_twos_comp(r.hi, bits) {
+                            fail fail_at(file, line, 1, "$label: INTEGER range does not fit in $bits-bit twos-complement")
+                        }
+                    }
+                    .Int { signed: true, bits }
+                },
+                .Ascii => fail fail_at(file, line, 1, "$label: ASCII encoding not supported on INTEGER"),
+            }
+        },
+        .Boolean => {
+            let tb = match bag.take_true_value()? {
+                .Some(bits) => {
+                    if bits == "1" {
+                        true
+                    } else if bits == "0" {
+                        false
+                    } else {
+                        fail fail_at(file, line, 1, "$label: unsupported multi-bit true-value '$bits'B")
+                    }
+                },
+                .None => true,
+            }
+            .Bool { true_bit: tb }
+        },
+        .Null => {
+            let pat = bag.take_pattern()?
+            .Null { pattern: move pat }
+        },
+        .OctetString { size, containing } => {
+            match containing {
+                .Some(target) => {
+                    let tidx = resolve_type_idx(model, mod_name, file, line, label, target)?
+                    require_calling(model, tidx, .Standard, file, line, label)?
+                    .CallCodec { target_idx: tidx }
+                },
+                .None => {
+                    let rs = match size {
+                        .Some(r) => r,
+                        .None => fail fail_at(file, line, 1, "$label: unbounded OCTET STRING is not supported"),
+                    }
+                    let (min_sz, max_sz) = validate_size_ranges(file, line, label, rs.view_of())?
+                    if rs.len() == 1 && min_sz == max_sz {
+                        // Allow `[size N]` on fixed octets ONLY when N matches the fixed size (e.g. UuidId [size 16])
+                        if bag.take_size()? is .Some(sp) {
+                            match sp {
+                                .Const(k) if k == min_sz => {},
+                                _ => fail fail_at(file, line, 1, "$label: fixed-size OCTET STRING ($min_sz bytes) cannot have mismatched ACN size"),
+                            }
+                        }
+                        .FixedBytes { len: min_sz }
+                    } else {
+                        match bag.take_size()? {
+                            .Some(.Deduced) => {
+                                if !is_last_field {
+                                    fail fail_at(file, line, 1, "$label: 'size deduced' must be the last field of its container")
+                                }
+                                .VarBytesDeduced { min: min_sz, max: max_sz }
+                            },
+                            .Some(.Field(det)) => {
+                                let src = resolve_det_source(det, local_dets, prm_dets, file, line, label)?
+                                .VarBytesSized { det: move src, min: min_sz, max: max_sz }
+                            },
+                            _ => fail fail_at(file, line, 1, "$label: variable OCTET STRING requires 'size deduced' or 'size <det>'"),
+                        }
+                    }
+                },
+            }
+        },
+        .Ia5String { size } => {
+            let (min_sz, max_sz): (u64, u64) = match size {
+                .Some(rs) => validate_size_ranges(file, line, label, rs.view_of())?,
+                .None => fail fail_at(file, line, 1, "$label: unbounded IA5String is not supported"),
+            }
+            if bag.take_encoding()? is .Some(enc) {
+                if enc != .Ascii {
+                    fail fail_at(file, line, 1, "$label: IA5String only supports ASCII encoding")
+                }
+            }
+            match bag.take_size()? {
+                .Some(.NullTerminated) => {},
+                _ => fail fail_at(file, line, 1, "$label: IA5String requires 'size null-terminated'"),
+            }
+            let hex = match bag.take_term_pattern()? {
+                .Some(h) => h,
+                .None => fail fail_at(file, line, 1, "$label: IA5String requires 'termination-pattern'"),
+            }
+            .Ia5Term { min: min_sz, max: max_sz, term_hex: move hex }
+        },
+        .SequenceOf { size, elem } => {
+            let (min_sz, max_sz): (u64, u64) = match size {
+                .Some(rs) => validate_size_ranges(file, line, label, rs.view_of())?,
+                .None => fail fail_at(file, line, 1, "$label: unbounded SEQUENCE OF is not supported"),
+            }
+            let elem_idx = match elem {
+                .Ref { name: ename, with_components } => {
+                    if with_components.len() > 0 {
+                        fail fail_at(file, line, 1, "$label: inline WITH COMPONENTS on SEQUENCE OF element is not supported")
+                    }
+                    resolve_type_idx(model, mod_name, file, line, label, ename)?
+                },
+                _ => fail fail_at(file, line, 1, "$label: SEQUENCE OF inline anonymous element type is not supported"),
+            }
+            if type_ends_in_deduced(model, elem_idx) {
+                fail fail_at(file, line, 1, "$label: SEQUENCE OF element type ending in 'size deduced' is not supported")
+            }
+            if elem_args.len() > 1 {
+                fail fail_at(file, line, 1, "$label: SEQUENCE OF with more than 1 element ACN argument is not supported")
+            }
+            let elem_prm: Option<DetSource> = if elem_args.len() == 1 {
+                require_calling(model, elem_idx, .PrmUInt, file, line, label)?
+                let src = resolve_det_source(elem_args[0], local_dets, prm_dets, file, line, label)?
+                .Some(move src)
+            } else {
+                require_calling(model, elem_idx, .Standard, file, line, label)?
+                .None
+            }
+            match bag.take_size()? {
+                .Some(.Deduced) => {
+                    if !is_last_field {
+                        fail fail_at(file, line, 1, "$label: 'size deduced' must be the last field of its container")
+                    }
+                    if elem_prm.is_some() {
+                        fail fail_at(file, line, 1, "$label: element arguments on 'size deduced' SEQUENCE OF are not supported")
+                    }
+                    .SeqOfDeduced { elem_idx, min: min_sz, max: max_sz }
+                },
+                .Some(.NullTerminated) => {
+                    if elem_prm.is_some() {
+                        fail fail_at(file, line, 1, "$label: element arguments on null-terminated SEQUENCE OF are not supported")
+                    }
+                    let hex = match bag.take_term_pattern()? {
+                        .Some(h) => h,
+                        .None => fail fail_at(file, line, 1, "$label: null-terminated SEQUENCE OF requires 'termination-pattern'"),
+                    }
+                    .SeqOfTerm { elem_idx, min: min_sz, max: max_sz, term_hex: move hex }
+                },
+                .Some(.Field(det)) => {
+                    let src = resolve_det_source(det, local_dets, prm_dets, file, line, label)?
+                    .SeqOfSized { elem_idx, det: move src, elem_prm: move elem_prm, min: min_sz, max: max_sz }
+                },
+                _ => fail fail_at(file, line, 1, "$label: SEQUENCE OF requires 'size deduced', 'size null-terminated', or 'size <det>'"),
+            }
+        },
+        .Ref { name, with_components } => {
+            if with_components.len() > 0 {
+                fail fail_at(file, line, 1, "$label: inline WITH COMPONENTS on field type is not supported; define a named subtype")
+            }
+            let tidx = resolve_type_idx(model, mod_name, file, line, label, name)?
+            let te = model.types[tidx]
+            match te.acn {
+                .None => {
+                    // Types like RreqMask / Extra have no top-level ACN; lower inline consuming bag
+                    return lower_field_wire(
+                        model,
+                        te.module_name,
+                        file,
+                        line,
+                        label,
+                        te.asn1,
+                        mut bag,
+                        elem_args,
+                        local_dets,
+                        prm_dets,
+                        is_last_field,
+                    )?
+                },
+                .Some(_) => {
+                    // Referenced type owns its ACN encoding; any extra field ACN property (other than
+                    // already-consumed present-when) is rejected by `bag.finish()` below!
+                    if !is_last_field && type_ends_in_deduced(model, tidx) {
+                        fail fail_at(file, line, 1, "$label: type ending in 'size deduced' must be the last field of its container")
+                    }
+                    require_calling(model, tidx, .Standard, file, line, label)?
+                    .CallCodec { target_idx: tidx }
+                },
+            }
+        },
+        _ => fail fail_at(file, line, 1, "$label: unsupported ASN.1 field type"),
+    }
+
+    bag.finish()?
+    wire
+}
+
+// ============================================================================
+// CHOICE parameter inspection (verifies which param is tag vs length)
+// ============================================================================
+
+@derive(Copy)
+priv struct ChoiceParamLayout {
+    tag_param_idx: u64
+    len_param_idx: u64
+    max_tag: u64
+}
+
+priv fn inspect_choice_params(
+    model: ResolvedModel,
+    choice_idx: u64,
+    file: str,
+    line: u64,
+) -> ChoiceParamLayout fails { CompileError } {
+    let entry = model.types[choice_idx]
+    let acn = match entry.acn {
+        .Some(a) => a,
+        .None => fail fail_at(file, line, 1, "'${entry.name}': CHOICE has no ACN definition"),
+    }
+    if acn.params.len() != 2 {
+        fail fail_at(file, line, 1, "'${entry.name}': CHOICE must have exactly 2 ACN parameters (<tag, length>)")
+    }
+    let p0 = acn.params[0].name
+    let p1 = acn.params[1].name
+    let tag_idx: Option<u64> = .None
+    let len_idx: Option<u64> = .None
+    let max_tag: u64 = 0
+
+    for af in acn.fields {
+        let bag = PropBag.new(entry.asn1_file, af.line, "${entry.name}.${af.name}", af.props.view_of())
+        let pw = match bag.take_present_when()? {
+            .Some(e) => e,
+            .None => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': CHOICE alternative requires 'present-when <tag> == CONST'"),
+        }
+        let (var_name, tag_val): (str, u64) = match pw {
+            .Cmp { op: .Eq, lhs: .Path(parts), rhs: .IntLit(.NonNeg(v)) } if parts.len() == 1 => {
+                (parts[0].clone(), v)
+            },
+            _ => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': CHOICE present-when must be '<param> == CONST'"),
+        }
+        let this_tag_idx: u64 = if var_name == p0 {
+            0
+        } else if var_name == p1 {
+            1
+        } else {
+            fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': CHOICE selector '$var_name' is not an ACN parameter")
+        }
+        match tag_idx {
+            .None => tag_idx = .Some(this_tag_idx),
+            .Some(prev) if prev != this_tag_idx => {
+                fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': inconsistent CHOICE selector parameter")
+            },
+            _ => {},
+        }
+        if tag_val > max_tag {
+            max_tag = tag_val
+        }
+
+        let sz_name = match bag.take_size()? {
+            .Some(.Field(s)) => s,
+            _ => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': CHOICE alternative requires 'size <len_param>'"),
+        }
+        let this_len_idx: u64 = if sz_name == p0 {
+            0
+        } else if sz_name == p1 {
+            1
+        } else {
+            fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': CHOICE size '$sz_name' is not an ACN parameter")
+        }
+        match len_idx {
+            .None => len_idx = .Some(this_len_idx),
+            .Some(prev) if prev != this_len_idx => {
+                fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': inconsistent CHOICE size parameter")
+            },
+            _ => {},
+        }
+        bag.finish()?
+    }
+
+    match (tag_idx, len_idx) {
+        (.Some(ti), .Some(li)) if ti != li => ChoiceParamLayout { tag_param_idx: ti, len_param_idx: li, max_tag },
+        _ => fail fail_at(file, line, 1, "'${entry.name}': CHOICE must have distinct tag and length parameters"),
+    }
+}
+
+// ============================================================================
+// Inserted integer determinant width resolution (rejects width overrides)
+// ============================================================================
+
+priv fn resolve_inserted_int_det(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    ity: str,
+    mut bag: PropBag,
+    line: u64,
+    det_name: str,
+) -> (u64, Option<str>, Option<u64>) fails { CompileError } {
+    let label = "${entry.name}.$det_name"
+    let prop_enc = bag.take_encoding()?
+    let prop_sz = bag.take_size()?
+    let _ = bag.take_endianness_big()?
+    let map_fn = bag.take_mapping_fn()?
+    bag.finish()?
+
+    if ity == "INTEGER" {
+        match prop_enc {
+            .Some(.PosInt) => {},
+            .Some(_) => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted determinant must use pos-int encoding"),
+            .None => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted INTEGER determinant requires 'encoding pos-int'"),
+        }
+        let bits = match prop_sz {
+            .Some(.Const(b)) if b > 0 && b <= 64 => b,
+            _ => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted INTEGER determinant requires 'size 1..64'"),
+        }
+        return (bits, move map_fn, .None)
+    }
+
+    // Named ASN.1 integer type (e.g. BoxType or CdefCount)
+    let tidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, line, label, ity)?
+    let te = model.types[tidx]
+    match te.acn {
+        .Some(tacn) => {
+            // Referenced type already defines its ACN encoding; reject any width/encoding override
+            if prop_enc.is_some() || prop_sz.is_some() {
+                fail fail_at(entry.asn1_file, line, 1, "'$label': cannot override ACN encoding/size of '$ity'")
+            }
+            match find_int_encoding(tacn.props.view_of()) {
+                .Some((.PosInt, bits)) if bits > 0 && bits <= 64 => {
+                    (bits, move map_fn, .Some(tidx))
+                },
+                _ => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted type '$ity' must be pos-int 1..64 bits"),
+            }
+        },
+        .None => {
+            // Pure ASN.1 integer type like BoxType: encoding/size comes from field props
+            match prop_enc {
+                .Some(.PosInt) => {},
+                _ => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted '$ity' determinant requires 'encoding pos-int'"),
+            }
+            let bits = match prop_sz {
+                .Some(.Const(b)) if b > 0 && b <= 64 => b,
+                _ => fail fail_at(entry.asn1_file, line, 1, "'$label': inserted '$ity' determinant requires 'size 1..64'"),
+            }
+            (bits, move map_fn, .Some(tidx))
+        },
+    }
+}
+
+priv fn field_max_size_for_det(model: ResolvedModel, mod_name: str, ty: Asn1Type) -> Option<u64> {
+    match ty {
+        .OctetString { size: .Some(rs), containing: .None } => {
+            let (_, hi) = ranges_min_max_u64(rs.view_of())
+            .Some(hi)
+        },
+        .SequenceOf { size: .Some(rs), .. } => {
+            let (_, hi) = ranges_min_max_u64(rs.view_of())
+            .Some(hi)
+        },
+        .Ref { name, .. } => {
+            if resolve_in_mod(model, mod_name, name) is .Some(tidx) {
+                let te = model.types[tidx]
+                field_max_size_for_det(model, te.module_name, te.asn1)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// SEQUENCE codec lowering
+// ============================================================================
+
+priv fn lower_sequence_codec(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    real_entry: TypeEntry,
+    fields: [Asn1Field],
+    acn: AcnTypeDef,
+    mut enc_maps: Set<str>,
+    mut dec_maps: Set<str>,
+) -> TypeCodec fails { CompileError } {
+    if acn.params.len() > 1 {
+        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': parameterized SEQUENCE with >1 ACN parameter is not supported")
+    }
+    let ins_bools = find_inserted_bool_names(acn)
+    if ins_bools.len() > 1 {
+        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': more than 1 inserted BOOLEAN determinant in a SEQUENCE is not supported")
+    }
+    if acn.params.len() > 0 && ins_bools.len() > 0 {
+        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': combining ACN parameters with inserted BOOLEAN is not supported")
+    }
+
+    let prm_dets: Set<str> = Set.new()
+    let calling = if acn.params.len() == 1 {
+        let pn = acn.params[0].name
+        let _ = prm_dets.insert(pn.clone())
+        SeqCalling.PrmUInt { param_name: pn.clone() }
+    } else if ins_bools.len() == 1 {
+        SeqCalling.DetBoolOut { det_name: ins_bools[0].clone() }
+    } else {
+        SeqCalling.Standard
+    }
+
+    let steps: Vec<WireStep> = []
+
+    // 1. Validate dotted `present-when prev.member` links (member must match actual inserted bool, no two fields share prev)
+    let dotted_next: Map<str, str> = Map.new()
+    for af in acn.fields {
+        if af.inserted_type.is_none() {
+            if peek_dotted_bool_dep(af.props.view_of()) is .Some((prev_f, member)) {
+                if dotted_next.contains(prev_f) {
+                    fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': multiple fields depend on '$prev_f.$member'")
+                }
+                // Verify `prev_f` is a named SEQUENCE whose inserted BOOLEAN is literally `member`
+                let prev_bf_opt: Option<Asn1Field> = for f in fields {
+                    if f.name == prev_f {
+                        break .Some(f.clone())
+                    }
+                } else {
+                    .None
+                }
+                let prev_bf = match prev_bf_opt {
+                    .Some(x) => x,
+                    .None => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': unknown field '$prev_f' in present-when"),
+                }
+                let prev_tidx = match prev_bf.ty {
+                    .Ref { name: tn, .. } => resolve_type_idx(model, real_entry.module_name, entry.asn1_file, af.line, "${entry.name}.${af.name}", tn)?,
+                    _ => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': '$prev_f' must be a named SEQUENCE"),
+                }
+                require_calling(model, prev_tidx, .DetBool, entry.asn1_file, af.line, "${entry.name}.${af.name}")?
+                let target_bools = match model.types[prev_tidx].acn {
+                    .Some(tacn) => find_inserted_bool_names(tacn),
+                    .None => [],
+                }
+                if target_bools.len() != 1 || target_bools[0] != member {
+                    fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}.${af.name}': '$prev_f.$member' is not an inserted BOOLEAN determinant")
+                }
+
+                dotted_next.insert(prev_f.clone(), af.name.clone())
+                if prev_bf.optional {
+                    steps.push(.CheckChainOrder { prev_field: move prev_f, next_field: af.name.clone() })
+                }
+            }
+        }
+    }
+
+    // 2. Pre-scan CHOICE fields that consume `<arg0, arg1>` using actual tag_param_idx / len_param_idx
+    let choice_tag_dets: Map<str, u64> = Map.new() // det_name -> max_tag
+    let choice_len_dets: Set<str> = Set.new()
+    let all_choice_dets: Set<str> = Set.new()
+    let choice_field_layouts: Map<str, (u64, str, str)> = Map.new() // field_name -> (choice_idx, tag_det, len_det)
+    for sf in acn.fields {
+        if sf.inserted_type.is_none() && sf.args.len() > 0 {
+            let bf_opt: Option<Asn1Field> = for f in fields {
+                if f.name == sf.name {
+                    break .Some(f.clone())
+                }
+            } else {
+                .None
+            }
+            if bf_opt is .Some(bf) {
+                let tidx = match bf.ty {
+                    .Ref { name: tname, .. } => resolve_type_idx(model, real_entry.module_name, entry.asn1_file, sf.line, "${entry.name}.${sf.name}", tname)?,
+                    _ => fail fail_at(entry.asn1_file, sf.line, 1, "'${entry.name}.${sf.name}': ACN arguments only supported on CHOICE field"),
+                }
+                let real_tidx = unwrap_base_type(model, tidx) ?? tidx
+                if !(model.types[real_tidx].asn1 is .Choice) {
+                    fail fail_at(entry.asn1_file, sf.line, 1, "'${entry.name}.${sf.name}': passing ACN args to non-CHOICE field is not supported")
+                }
+                if sf.args.len() != 2 {
+                    fail fail_at(entry.asn1_file, sf.line, 1, "'${entry.name}.${sf.name}': CHOICE field must receive exactly 2 args")
+                }
+                let layout = inspect_choice_params(model, tidx, entry.asn1_file, sf.line)?
+                let tag_det = sf.args[layout.tag_param_idx]
+                let len_det = sf.args[layout.len_param_idx]
+                if tag_det == len_det {
+                    fail fail_at(entry.asn1_file, sf.line, 1, "'${entry.name}.${sf.name}': CHOICE tag and length determinants must be distinct")
+                }
+                if all_choice_dets.contains(tag_det) || all_choice_dets.contains(len_det) {
+                    fail fail_at(entry.asn1_file, sf.line, 1, "'${entry.name}.${sf.name}': CHOICE determinants cannot be shared across fields")
+                }
+                let _ = all_choice_dets.insert(tag_det.clone())
+                let _ = all_choice_dets.insert(len_det.clone())
+                choice_tag_dets.insert(tag_det.clone(), layout.max_tag)
+                let _ = choice_len_dets.insert(len_det.clone())
+                choice_field_layouts.insert(sf.name.clone(), (tidx, tag_det.clone(), len_det.clone()))
+            }
+        }
+    }
+
+    // 3. Lower ACN fields in wire order
+    let local_dets: Set<str> = Set.new()
+    let norm_det_names: Set<str> = Set.new()
+    for pn in prm_dets.items_view() {
+        let _ = norm_det_names.insert(pn.replace("-", "_"))
+    }
+    let reserved_dets: Map<str, (u64, Option<str>, Option<u64>)> = Map.new()
+    let consumed_len_dets: Set<str> = Set.new()
+    let n_acn = acn.fields.len()
+
+    for fi in 0..n_acn {
+        let af = acn.fields[fi]
+        let is_last = (fi + 1 == n_acn)
+        let label = "${entry.name}.${af.name}"
+        let bag = PropBag.new(entry.asn1_file, af.line, label, af.props.view_of())
+
+        match af.inserted_type {
+            .Some(ity) => {
+                if af.args.len() > 0 || af.elem_args.len() > 0 {
+                    fail fail_at(entry.asn1_file, af.line, 1, "'$label': inserted determinant cannot have ACN arguments")
+                }
+                if ity == "NULL" {
+                    let pat = match bag.take_pattern()? {
+                        .Some(bits) => bits,
+                        .None => fail fail_at(entry.asn1_file, af.line, 1, "'$label': inserted NULL requires 'pattern'"),
+                    }
+                    bag.finish()?
+                    steps.push(.InsertedNull { pattern: move pat })
+                } else if ity == "BOOLEAN" {
+                    let tb = match bag.take_true_value()? {
+                        .Some(bits) => {
+                            if bits == "1" {
+                                true
+                            } else if bits == "0" {
+                                false
+                            } else {
+                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': unsupported multi-bit true-value '$bits'B")
+                            }
+                        },
+                        .None => true,
+                    }
+                    bag.finish()?
+                    steps.push(.InsertedDetBool { det_name: af.name.clone(), true_bit: tb })
+                } else {
+                    let norm_dn = af.name.replace("-", "_")
+                    if norm_det_names.contains(norm_dn) {
+                        fail fail_at(entry.asn1_file, af.line, 1, "'$label': determinant name collides after identifier normalization")
+                    }
+                    let _ = norm_det_names.insert(move norm_dn)
+
+                    let (bits, map_fn, check_tidx) = resolve_inserted_int_det(model, entry, ity, mut bag, af.line, af.name)?
+
+                    // Pre-scan fields referencing `size <af.name>` so CHOICE determinants cannot also size another field
+                    let sized_fields: Vec<str> = []
+                    let containing_count: u64 = 0
+                    let has_opt_sized = false
+                    for sf in acn.fields {
+                        if sf.inserted_type.is_none() {
+                            if peek_size_field(sf.props.view_of()) is .Some(sname) {
+                                if sname == af.name {
+                                    sized_fields.push(sf.name.clone())
+                                    for bf in fields {
+                                        if bf.name == sf.name {
+                                            if bf.optional {
+                                                has_opt_sized = true
+                                            }
+                                            if bf.ty is .OctetString { containing: .Some(_), .. } {
+                                                containing_count += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if choice_tag_dets.get_cloned(af.name) is .Some(max_tag) {
+                        if sized_fields.len() > 0 {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE tag determinant cannot also size another field")
+                        }
+                        if (bits % 8) != 0 {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE tag determinant must be byte-aligned")
+                        }
+                        if max_tag > max_u64_for_bits(bits) {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE tag $max_tag does not fit in $bits-bit determinant")
+                        }
+                        if map_fn is .Some(mfn) {
+                            let _ = dec_maps.insert(mfn.clone())
+                        }
+                        reserved_dets.insert(af.name.clone(), (bits, map_fn.clone(), check_tidx))
+                        steps.push(.ReserveDet {
+                            det_name: af.name.clone(),
+                            bits,
+                            role: .ChoiceTag { decode_map: move map_fn },
+                            check_type_idx: check_tidx,
+                        })
+                    } else if choice_len_dets.contains(af.name) {
+                        if sized_fields.len() > 0 {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE length determinant cannot also size another field")
+                        }
+                        if (bits % 8) != 0 {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE length determinant must be byte-aligned")
+                        }
+                        if map_fn is .Some(mfn) {
+                            let _ = enc_maps.insert(mfn.clone())
+                            let _ = dec_maps.insert(mfn.clone())
+                        }
+                        reserved_dets.insert(af.name.clone(), (bits, map_fn.clone(), check_tidx))
+                        steps.push(.ReserveDet {
+                            det_name: af.name.clone(),
+                            bits,
+                            role: .ChoiceLen { map_fn: move map_fn },
+                            check_type_idx: check_tidx,
+                        })
+                    } else {
+                        if containing_count > 1 {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING length determinant cannot be shared by multiple fields")
+                        }
+                        if containing_count == 1 {
+                            if sized_fields.len() > 1 {
+                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING length determinant cannot also size another field")
+                            }
+                            if (bits % 8) != 0 {
+                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING length determinant must be byte-aligned")
+                            }
+                            if map_fn is .Some(mfn) {
+                                let _ = enc_maps.insert(mfn.clone())
+                                let _ = dec_maps.insert(mfn.clone())
+                            }
+                            reserved_dets.insert(af.name.clone(), (bits, map_fn.clone(), check_tidx))
+                            steps.push(.ReserveDet {
+                                det_name: af.name.clone(),
+                                bits,
+                                role: .ContainingLen { map_fn: move map_fn },
+                                check_type_idx: check_tidx,
+                            })
+                        } else if sized_fields.len() > 0 {
+                            if has_opt_sized {
+                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': count determinant cannot size an OPTIONAL field")
+                            }
+                            let _ = local_dets.insert(af.name.clone())
+                            let det_max = max_u64_for_bits(bits)
+                            for sf_name in sized_fields {
+                                for bf in fields {
+                                    if bf.name == sf_name {
+                                        if field_max_size_for_det(model, real_entry.module_name, bf.ty) is .Some(fmax) {
+                                            if fmax > det_max {
+                                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': $bits-bit determinant cannot represent max size $fmax of '$sf_name'")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if map_fn is .Some(mfn) {
+                                let _ = enc_maps.insert(mfn.clone())
+                                let _ = dec_maps.insert(mfn.clone())
+                            }
+                            steps.push(.CountDet {
+                                det_name: af.name.clone(),
+                                bits,
+                                map_fn: move map_fn,
+                                check_type_idx: check_tidx,
+                                sized_fields: move sized_fields,
+                            })
+                        } else {
+                            fail fail_at(entry.asn1_file, af.line, 1, "'$label': unused inserted determinant")
+                        }
+                    }
+                }
+            },
+            .None => {
+                let bf_opt: Option<Asn1Field> = for f in fields {
+                    if f.name == af.name {
+                        break .Some(f.clone())
+                    }
+                } else {
+                    .None
+                }
+                let bf = match bf_opt {
+                    .Some(f) => f,
+                    .None => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}': ACN field '${af.name}' not found in ASN.1 SEQUENCE"),
+                }
+
+                // Consume present-when ONLY if field is OPTIONAL (otherwise PropBag.finish rejects it!)
+                let presence = if bf.optional {
+                    let pw = match bag.take_present_when()? {
+                        .Some(e) => e,
+                        .None => fail fail_at(entry.asn1_file, af.line, 1, "'$label': OPTIONAL field requires ACN 'present-when'"),
+                    }
+                    match pw {
+                        .Path(parts) if parts.len() == 2 => {
+                            FieldPresence.DottedBool { prev_field: parts[0].clone() }
+                        },
+                        _ => {
+                            let te = lower_typed_expr(
+                                model,
+                                real_entry.module_name,
+                                entry.asn1_file,
+                                af.line,
+                                label,
+                                fields,
+                                pw,
+                            )?
+                            FieldPresence.Expr(move te)
+                        },
+                    }
+                } else {
+                    FieldPresence.Always
+                }
+
+                if af.elem_args.len() > 0 && !(bf.ty is .SequenceOf) {
+                    fail fail_at(entry.asn1_file, af.line, 1, "'$label': element ACN arguments are only supported on SEQUENCE OF fields")
+                }
+
+                // Case A: CHOICE field parameterized by <tag_det, len_det>
+                if choice_field_layouts.get_cloned(bf.name) is .Some((choice_idx, tag_det, len_det)) {
+                    bag.finish()?
+                    match (reserved_dets.get_cloned(tag_det), reserved_dets.get_cloned(len_det)) {
+                        (.Some((tag_bits, _, tag_chk)), .Some((len_bits, len_map, len_chk))) => {
+                            steps.push(.ChoiceField {
+                                field_name: bf.name.clone(),
+                                optional: bf.optional,
+                                presence: move presence,
+                                choice_idx,
+                                tag_det: move tag_det,
+                                tag_bits,
+                                tag_check_idx: tag_chk,
+                                len_det: move len_det,
+                                len_bits,
+                                len_map: move len_map,
+                                len_check_idx: len_chk,
+                            })
+                        },
+                        _ => fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE arguments must be preceding inserted determinants"),
+                    }
+                } else if bf.ty is .OctetString { containing: .Some(target), .. } {
+                    let det_name = match bag.take_size()? {
+                        .Some(.Field(dn)) => dn,
+                        _ => fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING field requires 'size <det>'"),
+                    }
+                    bag.finish()?
+                    if consumed_len_dets.contains(det_name) {
+                        fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING length determinant '$det_name' already used")
+                    }
+                    let _ = consumed_len_dets.insert(det_name.clone())
+                    let target_idx = resolve_type_idx(model, real_entry.module_name, entry.asn1_file, af.line, label, target)?
+                    require_calling(model, target_idx, .Standard, entry.asn1_file, af.line, label)?
+                    match reserved_dets.get_cloned(det_name) {
+                        .Some((det_bits, det_map, det_chk)) => {
+                            steps.push(.ContainingField {
+                                field_name: bf.name.clone(),
+                                optional: bf.optional,
+                                presence: move presence,
+                                target_idx,
+                                det_name: move det_name,
+                                det_bits,
+                                det_map: move det_map,
+                                det_check_idx: det_chk,
+                            })
+                        },
+                        .None => fail fail_at(entry.asn1_file, af.line, 1, "'$label': CONTAINING size '$det_name' must be a preceding inserted determinant"),
+                    }
+                } else if dotted_next.get_cloned(bf.name) is .Some(next_f) {
+                    bag.finish()?
+                    let target_idx = match bf.ty {
+                        .Ref { name: tname, .. } => resolve_type_idx(model, real_entry.module_name, entry.asn1_file, af.line, label, tname)?,
+                        _ => fail fail_at(entry.asn1_file, af.line, 1, "'$label': dotted present-when source must be a named SEQUENCE"),
+                    }
+                    require_calling(model, target_idx, .DetBool, entry.asn1_file, af.line, label)?
+                    steps.push(.FieldDetBool {
+                        field_name: bf.name.clone(),
+                        optional: bf.optional,
+                        presence: move presence,
+                        target_idx,
+                        next_field: move next_f,
+                    })
+                } else {
+                    let wire = lower_field_wire(
+                        model,
+                        real_entry.module_name,
+                        entry.asn1_file,
+                        af.line,
+                        label,
+                        bf.ty,
+                        mut bag,
+                        af.elem_args.view_of(),
+                        local_dets,
+                        prm_dets,
+                        is_last,
+                    )?
+                    // Emit explicit parameter-count check step for both VarBytesSized and SeqOfSized
+                    match wire {
+                        .VarBytesSized { det: .Param(pn), .. } | .SeqOfSized { det: .Param(pn), .. } => {
+                            if bf.optional {
+                                fail fail_at(entry.asn1_file, af.line, 1, "'$label': parameter-sized OPTIONAL field is not supported")
+                            }
+                            steps.push(.CheckPrmCount { field_name: bf.name.clone(), param_name: pn.clone() })
+                        },
+                        _ => {},
+                    }
+                    steps.push(.Field {
+                        field_name: bf.name.clone(),
+                        optional: bf.optional,
+                        presence: move presence,
+                        wire: move wire,
+                    })
+                }
+            },
+        }
+    }
+
+    .Seq { calling: move calling, steps: move steps }
+}
+
+priv fn lower_choice_codec(
+    model: ResolvedModel,
+    entry: TypeEntry,
+    idx: u64,
+    alts: [ChoiceAlt],
+    acn: AcnTypeDef,
+) -> TypeCodec fails { CompileError } {
+    let layout = inspect_choice_params(model, idx, entry.asn1_file, acn.line)?
+    let lowered_alts: Vec<ChoiceWireAlt> = []
+
+    for af in acn.fields {
+        let alt_opt: Option<ChoiceAlt> = for a in alts {
+            if a.name == af.name {
+                break .Some(a.clone())
+            }
+        } else {
+            .None
+        }
+        let a = match alt_opt {
+            .Some(x) => x,
+            .None => fail fail_at(entry.asn1_file, af.line, 1, "'${entry.name}': unknown CHOICE alternative '${af.name}'"),
+        }
+        let label = "${entry.name}.${a.name}"
+        let bag = PropBag.new(entry.asn1_file, af.line, label, af.props.view_of())
+        let tag: u64 = match bag.take_present_when()? {
+            .Some(.Cmp { op: .Eq, rhs: .IntLit(.NonNeg(v)), .. }) => v,
+            _ => fail fail_at(entry.asn1_file, af.line, 1, "'$label': CHOICE alternative requires 'present-when <tag> == CONST'"),
+        }
+        let _ = bag.take_size()?
+        bag.finish()?
+
+        let target_idx = match a.ty {
+            .OctetString { containing: .Some(target), .. } => {
+                let ti = resolve_type_idx(model, entry.module_name, entry.asn1_file, a.line, label, target)?
+                require_calling(model, ti, .Standard, entry.asn1_file, a.line, label)?
+                ti
+            },
+            .Ref { name: tn, with_components } => {
+                if with_components.len() > 0 {
+                    fail fail_at(entry.asn1_file, a.line, 1, "'$label': inline WITH COMPONENTS on CHOICE alternative is not supported")
+                }
+                let ti = resolve_type_idx(model, entry.module_name, entry.asn1_file, a.line, label, tn)?
+                require_calling(model, ti, .Standard, entry.asn1_file, a.line, label)?
+                ti
+            },
+            _ => fail fail_at(entry.asn1_file, a.line, 1, "'$label': inline CHOICE alternative type is not supported (use CONTAINING or named type)"),
+        }
+        lowered_alts.push(ChoiceWireAlt { name: a.name.clone(), target_idx, tag })
+    }
+
+    .Choice {
+        tag_param_idx: layout.tag_param_idx,
+        len_param_idx: layout.len_param_idx,
+        alts: move lowered_alts,
+    }
+}
+
+priv fn lower_type_entry(
+    model: ResolvedModel,
+    idx: u64,
+    mut enc_maps: Set<str>,
+    mut dec_maps: Set<str>,
+) -> LoweredType fails { CompileError } {
+    let entry = model.types[idx]
+    let real_idx = unwrap_base_type(model, idx) ?? idx
+    let real_entry = model.types[real_idx]
+
+    // 1. Lower type declaration
+    let decl: TypeDecl = match entry.asn1 {
+        .Integer { ranges } => {
+            if ranges.len() == 0 {
+                fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': unconstrained INTEGER is not supported")
+            }
+            let signed = ranges_are_signed(ranges.view_of())
+            let init_val = choose_init_int(ranges.view_of())
+            .Int { signed, ranges: ranges.clone(), init_val }
+        },
+        .Boolean => .Bool,
+        .Null => .Null,
+        .OctetString { size, containing } => {
+            match containing {
+                .Some(target) => {
+                    let tidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, entry.line, entry.name, target)?
+                    .Alias { base_idx: tidx, constraints: [] }
+                },
+                .None => {
+                    let rs = match size {
+                        .Some(r) => r.clone(),
+                        .None => fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': unbounded OCTET STRING is not supported"),
+                    }
+                    let (min_sz, max_sz) = validate_size_ranges(entry.asn1_file, entry.line, entry.name, rs.view_of())?
+                    if rs.len() == 1 && min_sz == max_sz {
+                        .FixedBytes { len: min_sz }
+                    } else {
+                        .VarBytes { min: min_sz, max: max_sz, ranges: move rs }
+                    }
+                },
+            }
+        },
+        .Sequence { fields, with_components } => {
+            let lfields: Vec<LoweredField> = []
+            let has_opt = false
+            for f in fields {
+                if f.optional {
+                    has_opt = true
+                }
+                let flabel = "${entry.name}.${f.name}"
+                let fkind: FieldDeclKind = match f.ty {
+                    .Integer { ranges } => {
+                        if ranges.len() == 0 {
+                            fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': unconstrained INTEGER is not supported")
+                        }
+                        let signed = ranges_are_signed(ranges.view_of())
+                        let init_val = choose_init_int(ranges.view_of())
+                        .InlineInt { signed, ranges: ranges.clone(), init_val }
+                    },
+                    .Boolean => .Bool,
+                    .Null => .Null,
+                    .OctetString { containing: .Some(target), .. } => {
+                        let tidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, f.line, flabel, target)?
+                        .Named { target_idx: tidx }
+                    },
+                    .OctetString { size, containing: .None } => {
+                        let rs = match size {
+                            .Some(r) => r.clone(),
+                            .None => fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': unbounded OCTET STRING is not supported"),
+                        }
+                        let (min_sz, max_sz) = validate_size_ranges(entry.asn1_file, f.line, flabel, rs.view_of())?
+                        if rs.len() == 1 && min_sz == max_sz {
+                            .FixedBytes { len: min_sz }
+                        } else {
+                            .VarBytes { min: min_sz, max: max_sz, ranges: move rs }
+                        }
+                    },
+                    .Ia5String { size } => {
+                        let rs = match size {
+                            .Some(r) => r.clone(),
+                            .None => fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': unbounded IA5String is not supported"),
+                        }
+                        let (min_sz, max_sz) = validate_size_ranges(entry.asn1_file, f.line, flabel, rs.view_of())?
+                        .Ia5String { min: min_sz, max: max_sz, ranges: move rs }
+                    },
+                    .SequenceOf { size, elem } => {
+                        let rs = match size {
+                            .Some(r) => r.clone(),
+                            .None => fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': unbounded SEQUENCE OF is not supported"),
+                        }
+                        let (min_sz, max_sz) = validate_size_ranges(entry.asn1_file, f.line, flabel, rs.view_of())?
+                        let elem_idx = match elem {
+                            .Ref { name: en, with_components: ewc } => {
+                                if ewc.len() > 0 {
+                                    fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': inline WITH COMPONENTS on SEQUENCE OF element is not supported")
+                                }
+                                resolve_type_idx(model, entry.module_name, entry.asn1_file, f.line, flabel, en)?
+                            },
+                            _ => fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': SEQUENCE OF inline element type is not supported"),
+                        }
+                        .SeqOf { elem_idx, min: min_sz, max: max_sz, ranges: move rs }
+                    },
+                    .Ref { name: rn, with_components: fwc } => {
+                        if fwc.len() > 0 {
+                            fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': inline WITH COMPONENTS on field type is not supported")
+                        }
+                        let tidx = resolve_type_idx(model, entry.module_name, entry.asn1_file, f.line, flabel, rn)?
+                        .Named { target_idx: tidx }
+                    },
+                    _ => fail fail_at(entry.asn1_file, f.line, 1, "'$flabel': unsupported inline field type"),
+                }
+                lfields.push(LoweredField { name: f.name.clone(), optional: f.optional, kind: move fkind })
+            }
+            let constraints = lower_with_components(model, entry, entry, fields.view_of(), with_components.view_of())?
+            .Seq { fields: move lfields, has_optional: has_opt, constraints: move constraints }
+        },
+        .Choice { alts } => {
+            let lalts: Vec<LoweredChoiceAlt> = []
+            for a in alts {
+                let alabel = "${entry.name}.${a.name}"
+                let target_idx = match a.ty {
+                    .OctetString { containing: .Some(target), .. } => {
+                        resolve_type_idx(model, entry.module_name, entry.asn1_file, a.line, alabel, target)?
+                    },
+                    .Ref { name: tn, with_components: awc } => {
+                        if awc.len() > 0 {
+                            fail fail_at(entry.asn1_file, a.line, 1, "'$alabel': inline WITH COMPONENTS on CHOICE alternative is not supported")
+                        }
+                        resolve_type_idx(model, entry.module_name, entry.asn1_file, a.line, alabel, tn)?
+                    },
+                    _ => fail fail_at(entry.asn1_file, a.line, 1, "'$alabel': inline CHOICE alternative type is not supported"),
+                }
+                lalts.push(LoweredChoiceAlt { name: a.name.clone(), target_idx })
+            }
+            .Choice { alts: move lalts }
+        },
+        .Ref { name: base_name, with_components } => {
+            if real_entry.asn1 is .Choice {
+                fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': alias of a CHOICE type '$base_name' is not supported")
+            }
+            let base_idx = resolve_type_idx(model, entry.module_name, entry.asn1_file, entry.line, entry.name, base_name)?
+            let constraints: Vec<LoweredWcAlt> = if with_components.len() > 0 {
+                if real_entry.asn1 is .Sequence { fields, .. } {
+                    lower_with_components(model, entry, real_entry, fields.view_of(), with_components.view_of())?
+                } else {
+                    fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': WITH COMPONENTS on non-SEQUENCE")
+                }
+            } else {
+                []
+            }
+            .Alias { base_idx, constraints: move constraints }
+        },
+        _ => fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': unsupported top-level ASN.1 type"),
+    }
+
+    // 2. Lower ACN codec
+    let codec: Option<TypeCodec> = match entry.acn {
+        .Some(acn) => {
+            match real_entry.asn1 {
+                .Choice { alts } => {
+                    if acn.props.len() > 0 {
+                        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': CHOICE ACN definition cannot have top-level properties")
+                    }
+                    let cc = lower_choice_codec(model, entry, idx, alts.view_of(), acn)?
+                    .Some(move cc)
+                },
+                .Sequence { fields, .. } => {
+                    if acn.props.len() > 0 {
+                        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': SEQUENCE ACN definition cannot have top-level properties")
+                    }
+                    if !acn.has_body {
+                        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': SEQUENCE ACN definition is missing '{ ... }' body")
+                    }
+                    let sc = lower_sequence_codec(model, entry, real_entry, fields.view_of(), acn, mut enc_maps, mut dec_maps)?
+                    .Some(move sc)
+                },
+                _ => {
+                    if acn.params.len() > 0 {
+                        fail fail_at(entry.asn1_file, acn.line, 1, "'${entry.name}': ACN parameters are only supported on SEQUENCE and CHOICE types")
+                    }
+                    let bag = PropBag.new(entry.asn1_file, acn.line, entry.name, acn.props.view_of())
+                    let empty_set: Set<str> = Set.new()
+                    let pw = lower_field_wire(
+                        model,
+                        real_entry.module_name,
+                        entry.asn1_file,
+                        acn.line,
+                        entry.name,
+                        real_entry.asn1,
+                        mut bag,
+                        [],
+                        empty_set,
+                        empty_set,
+                        true,
+                    )?
+                    .Some(.Prim(move pw))
+                },
+            }
+        },
+        .None => {
+            match entry.asn1 {
+                .OctetString { size, containing: .None } => {
+                    match is_fixed_octet_string(size) {
+                        .Some(n) => .Some(.Prim(.FixedBytes { len: n })),
+                        .None => .None,
+                    }
+                },
+                _ => .None,
+            }
+        },
+    }
+
+    let max_bits = calc_entry_max_bits(model, idx)
+    if max_bits == std.u64.MAX {
+        fail fail_at(entry.asn1_file, entry.line, 1, "'${entry.name}': maximum encoded size overflows 64-bit limit")
+    }
+    LoweredType {
+        idx,
+        module_slug: entry.module_slug.clone(),
+        name: entry.name.clone(),
+        decl: move decl,
+        codec: move codec,
+        max_bits,
+    }
+}
+
+/// Lower the selected type closure into a validated, backend-neutral program.
+pub fn lower_closure(model: ResolvedModel, closure: [u64]) -> LoweredProgram fails { CompileError } {
+    // Map original `model.types` index -> dense `LoweredProgram.types` index
+    let idx_map: Map<u64, u64> = Map.new()
+    for pos in 0..closure.len() {
+        idx_map.insert(closure[pos], pos)
+    }
+
+    let modules: Vec<LoweredModule> = []
+    let all_types: Vec<LoweredType> = []
+    let mod_enc_maps: Vec<Set<str>> = [Set.new() for _ in 0..model.modules.len()]
+    let mod_dec_maps: Vec<Set<str>> = [Set.new() for _ in 0..model.modules.len()]
+    let mod_type_lists: Vec<Vec<u64>> = [[] for _ in 0..model.modules.len()]
+
+    // Build lowered types in closure order so indices match `idx_map`
+    for pos in 0..closure.len() {
+        let orig_idx = closure[pos]
+        let slug = model.types[orig_idx].module_slug
+        let mi = for k in 0..model.modules.len() {
+            if model.modules[k].slug == slug {
+                break k
+            }
+        } else {
+            0
+        }
+        let enc_s = mod_enc_maps[mi].clone()
+        let dec_s = mod_dec_maps[mi].clone()
+        let lt = lower_type_entry(model, orig_idx, mut enc_s, mut dec_s)?
+        mod_enc_maps[mi] = move enc_s
+        mod_dec_maps[mi] = move dec_s
+        let remapped = remap_type_indices(move lt, idx_map)
+        all_types.push(move remapped)
+        mod_type_lists[mi].push(pos)
+    }
+
+    for mi in 0..model.modules.len() {
+        let mp = model.modules[mi]
+        let imported_slugs: Vec<str> = []
+        for imp in mp.asn1.imports {
+            for dep_mp in model.modules {
+                if dep_mp.asn1.name == imp.from_module {
+                    imported_slugs.push(dep_mp.slug.clone())
+                }
+            }
+        }
+
+        let enc_maps = mod_enc_maps[mi]
+        let dec_maps = mod_dec_maps[mi]
+        let seen_maps: Set<str> = Set.new()
+        let mdecls: Vec<MappingDecl> = []
+        for m in dec_maps.items_view() {
+            if !seen_maps.contains(m) {
+                let _ = seen_maps.insert(m.clone())
+                mdecls.push(MappingDecl {
+                    name: m.clone(),
+                    need_encode: enc_maps.contains(m),
+                    need_decode: true,
+                })
+            }
+        }
+        for m in enc_maps.items_view() {
+            if !seen_maps.contains(m) {
+                let _ = seen_maps.insert(m.clone())
+                mdecls.push(MappingDecl {
+                    name: m.clone(),
+                    need_encode: true,
+                    need_decode: false,
+                })
+            }
+        }
+
+        modules.push(LoweredModule {
+            slug: mp.slug.clone(),
+            name: mp.asn1.name.clone(),
+            imported_slugs: move imported_slugs,
+            mapping_decls: move mdecls,
+            type_indices: mod_type_lists[mi].clone(),
+        })
+    }
+
+    LoweredProgram { modules: move modules, types: move all_types }
+}
+
+priv fn map_idx(m: Map<u64, u64>, orig: u64) -> u64 {
+    m.get_cloned(orig) ?? orig
+}
+
+priv fn remap_wc_alts(move alts: Vec<LoweredWcAlt>, m: Map<u64, u64>) -> Vec<LoweredWcAlt> {
+    let out: Vec<LoweredWcAlt> = []
+    for alt in move alts {
+        let items: Vec<LoweredWcItem> = []
+        for it in move alt.items {
+            let nit = match move it {
+                .TypeRef { field, optional, target_idx } => {
+                    LoweredWcItem.TypeRef { field: move field, optional, target_idx: map_idx(m, target_idx) }
+                },
+                .ElemType { field, optional, elem_idx } => {
+                    LoweredWcItem.ElemType { field: move field, optional, elem_idx: map_idx(m, elem_idx) }
+                },
+                other => other,
+            }
+            items.push(move nit)
+        }
+        out.push(LoweredWcAlt { items: move items, absent_fields: move alt.absent_fields })
+    }
+    out
+}
+
+priv fn remap_field_wire(move w: FieldWire, m: Map<u64, u64>) -> FieldWire {
+    match move w {
+        .SeqOfDeduced { elem_idx, min, max } => .SeqOfDeduced { elem_idx: map_idx(m, elem_idx), min, max },
+        .SeqOfTerm { elem_idx, min, max, term_hex } => .SeqOfTerm { elem_idx: map_idx(m, elem_idx), min, max, term_hex: move term_hex },
+        .SeqOfSized { elem_idx, det, elem_prm, min, max } => .SeqOfSized { elem_idx: map_idx(m, elem_idx), det: move det, elem_prm: move elem_prm, min, max },
+        .CallCodec { target_idx } => .CallCodec { target_idx: map_idx(m, target_idx) },
+        other => other,
+    }
+}
+
+priv fn remap_type_indices(move lt: LoweredType, m: Map<u64, u64>) -> LoweredType {
+    let new_idx = map_idx(m, lt.idx)
+    let new_decl: TypeDecl = match move lt.decl {
+        .Alias { base_idx, constraints } => {
+            .Alias { base_idx: map_idx(m, base_idx), constraints: remap_wc_alts(move constraints, m) }
+        },
+        .Seq { fields, has_optional, constraints } => {
+            let nf: Vec<LoweredField> = []
+            for f in move fields {
+                let nk: FieldDeclKind = match move f.kind {
+                    .SeqOf { elem_idx, min, max, ranges } => {
+                        .SeqOf { elem_idx: map_idx(m, elem_idx), min, max, ranges: move ranges }
+                    },
+                    .Named { target_idx } => {
+                        .Named { target_idx: map_idx(m, target_idx) }
+                    },
+                    other => other,
+                }
+                nf.push(LoweredField { name: move f.name, optional: f.optional, kind: move nk })
+            }
+            .Seq { fields: move nf, has_optional, constraints: remap_wc_alts(move constraints, m) }
+        },
+        .Choice { alts } => {
+            let na: Vec<LoweredChoiceAlt> = []
+            for a in move alts {
+                na.push(LoweredChoiceAlt { name: move a.name, target_idx: map_idx(m, a.target_idx) })
+            }
+            .Choice { alts: move na }
+        },
+        other => other,
+    }
+
+    let new_codec: Option<TypeCodec> = match move lt.codec {
+        .None => .None,
+        .Some(.Prim(w)) => .Some(.Prim(remap_field_wire(move w, m))),
+        .Some(.Choice { tag_param_idx, len_param_idx, alts }) => {
+            let na: Vec<ChoiceWireAlt> = []
+            for a in move alts {
+                na.push(ChoiceWireAlt { name: move a.name, target_idx: map_idx(m, a.target_idx), tag: a.tag })
+            }
+            .Some(.Choice { tag_param_idx, len_param_idx, alts: move na })
+        },
+        .Some(.Seq { calling, steps }) => {
+            let ns: Vec<WireStep> = []
+            for st in move steps {
+                let nst: WireStep = match move st {
+                    .ReserveDet { det_name, bits, role, check_type_idx } => {
+                        let nc: Option<u64> = match check_type_idx {
+                            .Some(ci) => .Some(map_idx(m, ci)),
+                            .None => .None,
+                        }
+                        .ReserveDet { det_name: move det_name, bits, role: move role, check_type_idx: nc }
+                    },
+                    .CountDet { det_name, bits, map_fn, check_type_idx, sized_fields } => {
+                        let nc: Option<u64> = match check_type_idx {
+                            .Some(ci) => .Some(map_idx(m, ci)),
+                            .None => .None,
+                        }
+                        .CountDet { det_name: move det_name, bits, map_fn: move map_fn, check_type_idx: nc, sized_fields: move sized_fields }
+                    },
+                    .Field { field_name, optional, presence, wire } => {
+                        .Field { field_name: move field_name, optional, presence: move presence, wire: remap_field_wire(move wire, m) }
+                    },
+                    .FieldDetBool { field_name, optional, presence, target_idx, next_field } => {
+                        .FieldDetBool { field_name: move field_name, optional, presence: move presence, target_idx: map_idx(m, target_idx), next_field: move next_field }
+                    },
+                    .ContainingField { field_name, optional, presence, target_idx, det_name, det_bits, det_map, det_check_idx } => {
+                        let nc: Option<u64> = match det_check_idx {
+                            .Some(ci) => .Some(map_idx(m, ci)),
+                            .None => .None,
+                        }
+                        .ContainingField { field_name: move field_name, optional, presence: move presence, target_idx: map_idx(m, target_idx), det_name: move det_name, det_bits, det_map: move det_map, det_check_idx: nc }
+                    },
+                    .ChoiceField { field_name, optional, presence, choice_idx, tag_det, tag_bits, tag_check_idx, len_det, len_bits, len_map, len_check_idx } => {
+                        let tc: Option<u64> = match tag_check_idx {
+                            .Some(ci) => .Some(map_idx(m, ci)),
+                            .None => .None,
+                        }
+                        let lc: Option<u64> = match len_check_idx {
+                            .Some(ci) => .Some(map_idx(m, ci)),
+                            .None => .None,
+                        }
+                        .ChoiceField { field_name: move field_name, optional, presence: move presence, choice_idx: map_idx(m, choice_idx), tag_det: move tag_det, tag_bits, tag_check_idx: tc, len_det: move len_det, len_bits, len_map: move len_map, len_check_idx: lc }
+                    },
+                    other => other,
+                }
+                ns.push(move nst)
+            }
+            .Some(.Seq { calling: move calling, steps: move ns })
+        },
+    }
+
+    LoweredType {
+        idx: new_idx,
+        module_slug: move lt.module_slug,
+        name: move lt.name,
+        decl: move new_decl,
+        codec: move new_codec,
+        max_bits: lt.max_bits,
+    }
+}
+
+/// Lower only the transitive closure of `root_pdus` (and verify every root has a codec).
+pub fn lower_pdus(model: ResolvedModel, root_pdus: [str]) -> LoweredProgram fails { CompileError } {
+    let closure = compute_pdu_closure(model, root_pdus)?
+    let prog = lower_closure(model, closure.view_of())?
+    let root_set: Set<str> = Set.new()
+    for r in root_pdus {
+        let _ = root_set.insert(r.clone())
+    }
+    for t in prog.types {
+        if root_set.contains(t.name) && t.codec.is_none() {
+            fail fail_at(t.module_slug, 0, 0, "PDU '${t.name}' has no ACN encoding")
+        }
+    }
+    prog
+}
+
+/// Lower every type in the model (whole-file mode, indexed without name shadowing).
+pub fn lower_all(model: ResolvedModel) -> LoweredProgram fails { CompileError } {
+    let closure = compute_all_closure(model)
+    lower_closure(model, closure.view_of())?
+}

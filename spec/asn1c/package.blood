@@ -1,0 +1,4 @@
+Package {
+    name: "asn1c"
+    entry: "asn1c.main"
+}

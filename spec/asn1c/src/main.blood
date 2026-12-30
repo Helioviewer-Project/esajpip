@@ -1,0 +1,218 @@
+namespace asn1c
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn write_emitted_files(out_dir: str, files: [EmittedFile]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    for f in files {
+        let full = std.path.join(out_dir, f.name)
+        if (try std.path.parent(full)).ok() is .Some(dir) {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        std.sys.write_text(full, f.content)?
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: asn1c <check|pdus|dump|emit-c|emit-c-all|emit-blood|emit-blood-all> <spec-dir> [args...]")
+        return 2
+    }
+    let cmd = args[0]
+    let spec_dir = args[1]
+
+    let modules = load_spec_dir(spec_dir) catch {
+        CompileError { diag } => {
+            std.sys.Stdio.eprintln(diag.format())
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("I/O error reading spec directory '$spec_dir'")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid UTF-8 in spec directory '$spec_dir'")
+            return 1
+        },
+    }
+
+    let report = resolve_and_check(move modules)
+    if report.diagnostics.len() > 0 {
+        for d in report.diagnostics {
+            std.sys.Stdio.eprintln(d.format())
+        }
+        return 1
+    }
+
+    if cmd == "check" {
+        let _ = lower_all(report.model) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        let s = report.summary
+        write_line("ok: ${s.module_count} modules, ${s.type_count} types")?
+        write_line("checks: ${s.int_width_checks} int-width, ${s.profile_narrowing_checks} profile-narrowing, ${s.marker_dispatch_checks} marker-dispatch, ${s.choice_tag_checks} choice-tags")?
+        return 0
+    }
+
+    if cmd == "pdus" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: asn1c pdus <spec-dir> <comma-separated-pdus>")
+            return 2
+        }
+        let raw_list = args[2].split(",")
+        let roots: Vec<str> = []
+        for item in raw_list {
+            let trimmed = item.trim()
+            if !trimmed.is_empty() {
+                roots.push(move trimmed)
+            }
+        }
+        let closure = compute_pdu_closure(report.model, roots.view_of()) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        write_line("closure: ${closure.len()} types")?
+        for idx in closure {
+            let te = report.model.types[idx]
+            write_line("  ${te.module_slug}: ${te.name}")?
+        }
+        return 0
+    }
+
+    if cmd == "dump" {
+        let filter: Option<str> = if args.len() >= 3 { .Some(args[2].clone()) } else { .None }
+        for te in report.model.types {
+            let show_it = match filter {
+                .Some(want) => te.name == want,
+                .None => true,
+            }
+            if show_it {
+                let kind_s = match te.asn1 {
+                    .Integer => "INTEGER",
+                    .Boolean => "BOOLEAN",
+                    .Null => "NULL",
+                    .OctetString { containing: .Some(t), .. } => "OCTET STRING (CONTAINING $t)",
+                    .OctetString => "OCTET STRING",
+                    .Ia5String => "IA5String",
+                    .Sequence { fields, .. } => "SEQUENCE (${fields.len()} fields)",
+                    .SequenceOf => "SEQUENCE OF",
+                    .Choice { alts } => "CHOICE (${alts.len()} alts)",
+                    .Ref { name, with_components } => {
+                        if with_components.len() > 0 {
+                            "SUBTYPE OF $name"
+                        } else {
+                            "ALIAS OF $name"
+                        }
+                    },
+                }
+                let acn_s = if te.acn.is_some() { " +acn" } else { "" }
+                write_line("${te.module_slug}: ${te.name} = $kind_s$acn_s")?
+            }
+        }
+        return 0
+    }
+
+    if cmd == "emit-c" {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: asn1c emit-c <spec-dir> <out-dir> <comma-separated-pdus>")
+            return 2
+        }
+        let out_dir = args[2]
+        let raw_list = args[3].split(",")
+        let roots: Vec<str> = []
+        for item in raw_list {
+            let trimmed = item.trim()
+            if !trimmed.is_empty() {
+                roots.push(move trimmed)
+            }
+        }
+        let files = emit_c11_pdus(report.model, roots.view_of()) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        write_emitted_files(out_dir, files.view_of())?
+        write_line("emitted ${files.len()} C11 files into $out_dir")?
+        return 0
+    }
+
+    if cmd == "emit-c-all" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: asn1c emit-c-all <spec-dir> <out-dir>")
+            return 2
+        }
+        let out_dir = args[2]
+        let files = emit_c11_all(report.model) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        write_emitted_files(out_dir, files.view_of())?
+        write_line("emitted ${files.len()} whole-file C11 files into $out_dir")?
+        return 0
+    }
+
+    if cmd == "emit-blood" {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: asn1c emit-blood <spec-dir> <out-dir> <comma-separated-pdus>")
+            return 2
+        }
+        let out_dir = args[2]
+        let raw_list = args[3].split(",")
+        let roots: Vec<str> = []
+        for item in raw_list {
+            let trimmed = item.trim()
+            if !trimmed.is_empty() {
+                roots.push(move trimmed)
+            }
+        }
+        let files = emit_blood_pdus(report.model, roots.view_of()) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        write_emitted_files(out_dir, files.view_of())?
+        write_line("emitted ${files.len()} Blood files into $out_dir")?
+        return 0
+    }
+
+    if cmd == "emit-blood-all" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: asn1c emit-blood-all <spec-dir> <out-dir>")
+            return 2
+        }
+        let out_dir = args[2]
+        let files = emit_blood_all(report.model) catch {
+            CompileError { diag } => {
+                std.sys.Stdio.eprintln(diag.format())
+                return 1
+            },
+        }
+        write_emitted_files(out_dir, files.view_of())?
+        write_line("emitted ${files.len()} whole-file Blood files into $out_dir")?
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("unknown command '$cmd' (expected check, pdus, dump, emit-c, emit-c-all, emit-blood, or emit-blood-all)")
+    2
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())?
+    }
+}

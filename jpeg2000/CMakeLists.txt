@@ -1,6 +1,6 @@
 # jpeg2000: the JPEG 2000 reader/writer, for hv_transcode, hv_merge and the
 # server. hv_reader, hv_rules, hv_writer, hv_rewrite and hv_geometry are hand-written; generated/ is produced
-# from the model in ../spec by generate.sh (asn1scc is not part of the
+# from the model in ../spec by generate.sh (spec/asn1c is not part of the
 # build).
 
 # The generated modules are those of ../spec/modules, the one list that

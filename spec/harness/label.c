@@ -141,13 +141,13 @@ Label label(const unsigned char *data, size_t len, cf_kind kind) {
     else std_jpx = kind == CF_JPX;
     BitStream_AttachBuffer(&bs, (unsigned char *) data, (long) len);
     if (std_jpx) {
-        Jp2Family_Initialize(dec_family);
+        dec_family->boxes.nCount = 0;
         if (!box_bounds_ok(data, 0, len, LAYER_STANDARD, 0) ||
             !Jp2Family_ACN_Decode(dec_family, &bs, &err)) l.std_reason = "decode";
         else if ((r = cf_check_jpx(dec_family, data, len)) != NULL) l.std_reason = r;
         else l.std_ok = 1;
     } else {
-        Jp2File_Initialize(dec_jp2_std);
+        dec_jp2_std->boxes.nCount = 0;
         if (!box_bounds_ok(data, 0, len, LAYER_STANDARD_JP2, 0) ||
             !Jp2File_ACN_Decode(dec_jp2_std, &bs, &err)) l.std_reason = "decode";
         else if ((r = cf_check_jp2(dec_jp2_std, data, len)) != NULL) l.std_reason = r;
@@ -156,13 +156,13 @@ Label label(const unsigned char *data, size_t len, cf_kind kind) {
 
     BitStream_AttachBuffer(&bs, (unsigned char *) data, (long) len);
     if (kind == CF_JP2) {
-        Jp2File_Profile_Initialize(dec_jp2);
+        dec_jp2->boxes.nCount = 0;
         if (!box_bounds_ok(data, 0, len, LAYER_PROFILE_JP2, 0) ||
             !Jp2File_Profile_ACN_Decode(dec_jp2, &bs, &err)) l.prof_reason = "decode";
         else if ((r = cf_check_jp2_profile(dec_jp2)) != NULL) l.prof_reason = r;
         else l.prof_ok = 1;
     } else {
-        JpxFile_Profile_Initialize(dec_jpx);
+        dec_jpx->boxes.nCount = 0;
         if (!box_bounds_ok(data, 0, len, LAYER_PROFILE_JPX, 0) ||
             !JpxFile_Profile_ACN_Decode(dec_jpx, &bs, &err)) l.prof_reason = "decode";
         else if ((r = cf_check_jpx_profile(dec_jpx)) != NULL) l.prof_reason = r;

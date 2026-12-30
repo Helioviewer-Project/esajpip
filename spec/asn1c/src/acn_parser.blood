@@ -1,0 +1,341 @@
+namespace asn1c
+
+priv struct AcnParser {
+    file: str
+    toks: Vec<Token>
+    pos: u64
+}
+
+priv fn AcnParser.new(file: str, move toks: Vec<Token>) -> AcnParser {
+    AcnParser { file: file.clone(), toks, pos: 0 }
+}
+
+priv fn AcnParser.peek_line(p: AcnParser) -> u64 {
+    p.toks[p.pos].line
+}
+
+priv fn AcnParser.peek_col(p: AcnParser) -> u64 {
+    p.toks[p.pos].col
+}
+
+priv fn AcnParser.advance(mut p: AcnParser) -> Token {
+    let idx = p.pos
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    p.toks[idx].clone()
+}
+
+priv fn AcnParser.err(p: AcnParser, msg: str) -> CompileError {
+    fail_at(p.file, p.peek_line(), p.peek_col(), msg)
+}
+
+priv fn AcnParser.is_kw(p: AcnParser, kw: str) -> bool {
+    match p.toks[p.pos].kind {
+        .Ident(s) => s == kw,
+        _ => false,
+    }
+}
+
+priv fn AcnParser.eat_kw(mut p: AcnParser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn AcnParser.expect_kw(mut p: AcnParser, kw: str) fails { CompileError } {
+    if !p.eat_kw(kw) {
+        fail p.err("expected '$kw'")
+    }
+}
+
+priv fn AcnParser.expect_ident(mut p: AcnParser) -> str fails { CompileError } {
+    let tok = p.advance()
+    match tok.kind {
+        .Ident(s) => s.clone(),
+        _ => fail fail_at(p.file, tok.line, tok.col, "expected identifier"),
+    }
+}
+
+priv fn AcnParser.eat_kind(mut p: AcnParser, want: TokenKind) -> bool {
+    if p.toks[p.pos].kind == want {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn AcnParser.expect_kind(mut p: AcnParser, want: TokenKind, label: str) fails { CompileError } {
+    if !p.eat_kind(want) {
+        fail p.err("expected $label")
+    }
+}
+
+// ============================================================================
+// ACN present-when expressions
+// ============================================================================
+
+priv fn parse_expr_atom(mut p: AcnParser) -> AcnExpr fails { CompileError } {
+    if p.eat_kind(.LParen) {
+        let inner = parse_expr_or(mut p)?
+        p.expect_kind(.RParen, "')'")?
+        return inner
+    }
+    let tok = p.advance()
+    match tok.kind {
+        .Int(v) => .IntLit(v),
+        .Ident(first) => {
+            let parts: Vec<str> = [first.clone()]
+            while p.eat_kind(.Dot) {
+                let seg = p.expect_ident()?
+                parts.push(move seg)
+            }
+            .Path(move parts)
+        },
+        _ => fail fail_at(p.file, tok.line, tok.col, "expected expression atom"),
+    }
+}
+
+priv fn parse_expr_cmp(mut p: AcnParser) -> AcnExpr fails { CompileError } {
+    let lhs = parse_expr_atom(mut p)?
+    let op: Option<CmpOp> = match p.toks[p.pos].kind {
+        .EqEq => .Some(.Eq),
+        .BangEq => .Some(.Ne),
+        .LAngle => .Some(.Lt),
+        .Le => .Some(.Le),
+        .RAngle => .Some(.Gt),
+        .Ge => .Some(.Ge),
+        _ => .None,
+    }
+    match op {
+        .Some(c) => {
+            let _ = p.advance()
+            let rhs = parse_expr_atom(mut p)?
+            .Cmp { op: c, lhs: move lhs, rhs: move rhs }
+        },
+        .None => lhs,
+    }
+}
+
+priv fn parse_expr_not(mut p: AcnParser) -> AcnExpr fails { CompileError } {
+    if p.eat_kind(.Bang) || p.eat_kw("not") {
+        let sub = parse_expr_not(mut p)?
+        .Not(move sub)
+    } else {
+        parse_expr_cmp(mut p)?
+    }
+}
+
+priv fn parse_expr_and(mut p: AcnParser) -> AcnExpr fails { CompileError } {
+    let acc = parse_expr_not(mut p)?
+    while p.eat_kw("and") {
+        let rhs = parse_expr_not(mut p)?
+        acc = .And { lhs: move acc, rhs: move rhs }
+    }
+    acc
+}
+
+priv fn parse_expr_or(mut p: AcnParser) -> AcnExpr fails { CompileError } {
+    let acc = parse_expr_and(mut p)?
+    while p.eat_kw("or") {
+        let rhs = parse_expr_and(mut p)?
+        acc = .Or { lhs: move acc, rhs: move rhs }
+    }
+    acc
+}
+
+// ============================================================================
+// ACN property lists `[...]`
+// ============================================================================
+
+priv fn parse_acn_prop(mut p: AcnParser) -> AcnProp fails { CompileError } {
+    let key = p.expect_ident()?
+    if key == "encoding" {
+        let val = p.expect_ident()?
+        if val == "pos-int" {
+            .Encoding(.PosInt)
+        } else if val == "twos-complement" {
+            .Encoding(.TwosComplement)
+        } else if val == "ASCII" {
+            .Encoding(.Ascii)
+        } else {
+            fail p.err("unknown ACN encoding '$val'")
+        }
+    } else if key == "size" {
+        let tok = p.advance()
+        match tok.kind {
+            .Int(.NonNeg(n)) => .SizeConst(n),
+            .Ident(s) => {
+                if s == "deduced" {
+                    .SizeDeduced
+                } else if s == "null-terminated" {
+                    .SizeNullTerminated
+                } else {
+                    .SizeField(s.clone())
+                }
+            },
+            _ => fail fail_at(p.file, tok.line, tok.col, "expected size value"),
+        }
+    } else if key == "endianness" {
+        let val = p.expect_ident()?
+        if val == "big" {
+            .EndiannessBig
+        } else {
+            fail p.err("unsupported ACN endianness '$val'")
+        }
+    } else if key == "true-value" {
+        let tok = p.advance()
+        match tok.kind {
+            .BitStr(s) => .TrueValue(s.clone()),
+            _ => fail fail_at(p.file, tok.line, tok.col, "expected bit string for true-value"),
+        }
+    } else if key == "pattern" {
+        let tok = p.advance()
+        match tok.kind {
+            .BitStr(s) => .Pattern(s.clone()),
+            _ => fail fail_at(p.file, tok.line, tok.col, "expected bit string for pattern"),
+        }
+    } else if key == "termination-pattern" {
+        let tok = p.advance()
+        match tok.kind {
+            .HexStr(s) => .TerminationPattern(s.clone()),
+            _ => fail fail_at(p.file, tok.line, tok.col, "expected hex string for termination-pattern"),
+        }
+    } else if key == "mapping-function" {
+        let fn_name = p.expect_ident()?
+        .MappingFunction(move fn_name)
+    } else if key == "present-when" {
+        let expr = parse_expr_or(mut p)?
+        .PresentWhen(move expr)
+    } else {
+        fail p.err("unknown ACN property '$key'")
+    }
+}
+
+priv fn parse_acn_props(mut p: AcnParser) -> Vec<AcnProp> fails { CompileError } {
+    p.expect_kind(.LBracket, "'['")?
+    let props: Vec<AcnProp> = []
+    while !(p.toks[p.pos].kind is .RBracket) {
+        let prop = parse_acn_prop(mut p)?
+        props.push(move prop)
+        if !p.eat_kind(.Comma) {
+            break
+        }
+    }
+    p.expect_kind(.RBracket, "']'")?
+    props
+}
+
+priv fn parse_angle_args(mut p: AcnParser) -> Vec<str> fails { CompileError } {
+    let args: Vec<str> = []
+    if !p.eat_kind(.LAngle) {
+        return args
+    }
+    while !(p.toks[p.pos].kind is .RAngle) {
+        let arg = p.expect_ident()?
+        args.push(move arg)
+        if !p.eat_kind(.Comma) {
+            break
+        }
+    }
+    p.expect_kind(.RAngle, "'>'")?
+    args
+}
+
+priv fn parse_acn_params(mut p: AcnParser) -> Vec<AcnParam> fails { CompileError } {
+    let params: Vec<AcnParam> = []
+    if !p.eat_kind(.LAngle) {
+        return params
+    }
+    while !(p.toks[p.pos].kind is .RAngle) {
+        let ty = p.expect_ident()?
+        p.expect_kind(.Colon, "':'")?
+        let name = p.expect_ident()?
+        params.push(AcnParam { ty: move ty, name: move name })
+        if !p.eat_kind(.Comma) {
+            break
+        }
+    }
+    p.expect_kind(.RAngle, "'>'")?
+    params
+}
+
+priv fn parse_acn_field(mut p: AcnParser) -> AcnField fails { CompileError } {
+    let line = p.peek_line()
+    let name = p.expect_ident()?
+    let inserted_type: Option<str> = match p.toks[p.pos].kind {
+        .Ident(_) => {
+            let t = p.expect_ident()?
+            .Some(move t)
+        },
+        _ => .None,
+    }
+    let args = parse_angle_args(mut p)?
+    let props = parse_acn_props(mut p)?
+    let elem_args: Vec<str> = []
+    if p.eat_kind(.LBrace) {
+        elem_args = parse_angle_args(mut p)?
+        let elem_props = parse_acn_props(mut p)?
+        if elem_props.len() > 0 {
+            fail p.err("element ACN properties inside '{ ... }' are not supported")
+        }
+        p.expect_kind(.RBrace, "'}'")?
+    }
+    AcnField {
+        name: move name,
+        inserted_type: move inserted_type,
+        args: move args,
+        props: move props,
+        elem_args: move elem_args,
+        line,
+    }
+}
+
+pub fn parse_acn(file: str, src: str) -> AcnModule fails { CompileError } {
+    let toks = tokenize(file, src)?
+    let p = AcnParser.new(file, move toks)
+
+    let mod_name = p.expect_ident()?
+    p.expect_kw("DEFINITIONS")?
+    p.expect_kind(.Assign, "'::='")?
+    p.expect_kw("BEGIN")?
+
+    let defs: Vec<AcnTypeDef> = []
+    while !p.is_kw("END") {
+        if p.toks[p.pos].kind is .Eof {
+            fail p.err("unexpected EOF before END")
+        }
+        let line = p.peek_line()
+        let name = p.expect_ident()?
+        let params = parse_acn_params(mut p)?
+        let props = parse_acn_props(mut p)?
+        let fields: Vec<AcnField> = []
+        let has_body = false
+        if p.eat_kind(.LBrace) {
+            has_body = true
+            while !(p.toks[p.pos].kind is .RBrace) {
+                let f = parse_acn_field(mut p)?
+                fields.push(move f)
+                if !p.eat_kind(.Comma) {
+                    break
+                }
+            }
+            p.expect_kind(.RBrace, "'}'")?
+        }
+        defs.push(AcnTypeDef {
+            name: move name,
+            params: move params,
+            props: move props,
+            fields: move fields,
+            has_body,
+            line,
+        })
+    }
+    p.expect_kw("END")?
+
+    AcnModule { file: file.clone(), name: move mod_name, defs: move defs }
+}

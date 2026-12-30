@@ -1,0 +1,1677 @@
+namespace asn1c
+
+pub struct EmittedFile {
+    pub name: str
+    pub content: str
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte('\n')
+}
+
+priv fn c_ident(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn c_upper(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push_byte('_')
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => name.replace("-", "_") }
+}
+
+priv fn type_c_name(prog: LoweredProgram, idx: u64) -> str {
+    c_ident(prog.types[idx].name)
+}
+
+priv fn det_var_name(det: DetSource) -> str {
+    match det {
+        .Local(n) => "det_$n",
+        .Param(n) => "det_$n",
+    }
+}
+
+/// `--field-prefix AUTO` naming for CHOICE selection enums.
+priv fn choice_alt_present(prog: LoweredProgram, cname: str, alt_name: str) -> str {
+    let count: u64 = 0
+    for t in prog.types {
+        if t.decl is .Choice { alts } {
+            for a in alts {
+                if a.name == alt_name {
+                    count += 1
+                    break
+                }
+            }
+        }
+    }
+    if count == 1 {
+        "${alt_name}_PRESENT"
+    } else {
+        "${cname}_${alt_name}_PRESENT"
+    }
+}
+
+priv fn c_int_lit(v: IntVal, is_signed: bool) -> str {
+    match v {
+        .Neg(x) => {
+            if x == -9223372036854775807 - 1 {
+                "(-INT64_C(9223372036854775807) - 1)"
+            } else {
+                "INT64_C($x)"
+            }
+        },
+        .NonNeg(x) => {
+            if is_signed {
+                "INT64_C($x)"
+            } else {
+                "UINT64_C($x)"
+            }
+        },
+    }
+}
+
+priv fn hex_to_c_array(hex: str) -> (str, u64) {
+    let n = hex.len() / 2
+    let parts: Vec<str> = []
+    for i in 0..n {
+        let pair = hex[i * 2..i * 2 + 2].clone()
+        parts.push("0x$pair")
+    }
+    let body = std.text.join(parts, ", ")
+    ("{ $body }", n)
+}
+
+/// Emit a C boolean expression testing whether `expr` sits in `ranges`,
+/// avoiding tautological unsigned comparisons that trigger `-Wtype-limits`.
+priv fn emit_range_cond(expr: str, ranges: [IntRange], is_signed: bool) -> str {
+    if ranges.len() == 0 {
+        return "TRUE"
+    }
+    let parts: Vec<str> = []
+    for r in ranges {
+        let cond = if r.lo == r.hi {
+            "($expr == ${c_int_lit(r.lo, is_signed)})"
+        } else {
+            let need_lo = match r.lo {
+                .NonNeg(0) if !is_signed => false,
+                .Neg(x) if is_signed && x == -9223372036854775807 - 1 => false,
+                _ => true,
+            }
+            let need_hi = match r.hi {
+                .NonNeg(18446744073709551615) if !is_signed => false,
+                .NonNeg(9223372036854775807) if is_signed => false,
+                _ => true,
+            }
+            if need_lo && need_hi {
+                "((${c_int_lit(r.lo, is_signed)} <= $expr) && ($expr <= ${c_int_lit(r.hi, is_signed)}))"
+            } else if need_lo {
+                "(${c_int_lit(r.lo, is_signed)} <= $expr)"
+            } else if need_hi {
+                "($expr <= ${c_int_lit(r.hi, is_signed)})"
+            } else {
+                "TRUE"
+            }
+        }
+        parts.push(move cond)
+    }
+    if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        let joined = std.text.join(parts, " || ")
+        "($joined)"
+    }
+}
+
+priv fn emit_typed_expr_c(expr: TypedExpr, prefix: str) -> str {
+    match expr {
+        .IntLit { val, signed } => c_int_lit(val, signed),
+        .FieldRef { field, .. } => "$prefix$field",
+        .Not(sub) => "(!(${emit_typed_expr_c(sub, prefix)}))",
+        .And { lhs, rhs } => "(${emit_typed_expr_c(lhs, prefix)} && ${emit_typed_expr_c(rhs, prefix)})",
+        .Or { lhs, rhs } => "(${emit_typed_expr_c(lhs, prefix)} || ${emit_typed_expr_c(rhs, prefix)})",
+        .Cmp { op, lhs, rhs } => {
+            let op_s = match op {
+                .Eq => "==",
+                .Ne => "!=",
+                .Lt => "<",
+                .Le => "<=",
+                .Gt => ">",
+                .Ge => ">=",
+            }
+            "(${emit_typed_expr_c(lhs, prefix)} $op_s ${emit_typed_expr_c(rhs, prefix)})"
+        },
+    }
+}
+
+/// Emit the C11 runtime files (`asn1crt*.{h,c}`) matching `jpeg2000/CMakeLists.txt`.
+priv fn emit_runtime_files() -> Vec<EmittedFile> {
+    let crt_h = """
+#ifndef ASN1SCC_ASN1CRT_H_
+#define ASN1SCC_ASN1CRT_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <inttypes.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef TRUE
+#define TRUE true
+#endif
+
+#ifndef FALSE
+#define FALSE false
+#endif
+
+#define WORD_SIZE 8
+#define NO_OF_BITS_IN_BYTE 8
+
+typedef bool flag;
+typedef uint8_t byte;
+typedef uint64_t asn1SccUint;
+typedef int64_t asn1SccSint;
+typedef uint32_t asn1SccUint32;
+typedef int32_t asn1SccSint32;
+typedef uint64_t asn1SccUint64;
+typedef int64_t asn1SccSint64;
+typedef char NullType;
+
+#define ASN1SCC_PRId PRId64
+#define ASN1SCC_PRIu PRIu64
+
+typedef struct {
+    byte *buf;
+    long count;
+    long currentByte;
+    int currentBit;
+    void *pushDataPrm;
+    void *fetchDataPrm;
+} BitStream;
+
+typedef struct {
+    byte *buf;
+    long count;
+    long currentByte;
+    flag EncodeWhiteSpace;
+} ByteStream;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"""
+
+    let enc_h = """
+#ifndef ASN1SCC_ASN1CRT_ENCODING_H_
+#define ASN1SCC_ASN1CRT_ENCODING_H_
+
+#include "asn1crt.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void BitStream_Init(BitStream *pBitStrm, unsigned char *buf, long count);
+void BitStream_AttachBuffer(BitStream *pBitStrm, unsigned char *buf, long count);
+asn1SccSint BitStream_GetLength(BitStream *pBitStrm);
+flag BitStream_AppendBit(BitStream *pBitStrm, flag v);
+flag BitStream_AppendNBitZero(BitStream *pBitStrm, int nbits);
+flag BitStream_AppendByte(BitStream *pBitStrm, byte v, flag negate);
+flag BitStream_ReadBit(BitStream *pBitStrm, flag *v);
+flag BitStream_ReadByte(BitStream *pBitStrm, byte *v);
+flag BitStream_EncodeOctetString_no_length(BitStream *pBitStrm, const byte *arr, int nCount);
+flag BitStream_DecodeOctetString_no_length(BitStream *pBitStrm, byte *arr, int nCount);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"""
+
+    let acn_h = """
+#ifndef ASN1SCC_ASN1CRT_ENCODING_ACN_H_
+#define ASN1SCC_ASN1CRT_ENCODING_ACN_H_
+
+#include "asn1crt_encoding.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+flag Asn1c_Enc_UInt(BitStream *s, asn1SccUint v, int nbits);
+flag Asn1c_Dec_UInt(BitStream *s, asn1SccUint *v, int nbits);
+flag Asn1c_Enc_SInt(BitStream *s, asn1SccSint v, int nbits);
+flag Asn1c_Dec_SInt(BitStream *s, asn1SccSint *v, int nbits);
+flag Asn1c_Patch_UInt_BE(BitStream *s, long bytePos, asn1SccUint v, int nbytes);
+flag Asn1c_HasBytes(const BitStream *s, asn1SccUint nbytes);
+flag Asn1c_PeekMatchBytes(BitStream *s, const byte *pat, int patLen);
+size_t Asn1c_Strnlen(const char *str, size_t maxLen);
+flag Asn1c_Enc_IA5_Term(BitStream *s, const char *str, int maxLen, const byte *term, int termLen);
+flag Asn1c_Dec_IA5_Term(BitStream *s, char *str, int maxLen, const byte *term, int termLen);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"""
+
+    let uper_h = """
+#ifndef ASN1SCC_ASN1CRT_ENCODING_UPER_H_
+#define ASN1SCC_ASN1CRT_ENCODING_UPER_H_
+
+#include "asn1crt_encoding.h"
+
+#endif
+"""
+
+    let crt_c = """
+#include "asn1crt.h"
+"""
+
+    let enc_c = """
+#include <string.h>
+#include "asn1crt_encoding.h"
+
+void BitStream_Init(BitStream *s, unsigned char *buf, long count) {
+    s->buf = buf;
+    s->count = count;
+    s->currentByte = 0;
+    s->currentBit = 0;
+    s->pushDataPrm = NULL;
+    s->fetchDataPrm = NULL;
+    if (buf != NULL && count > 0) {
+        memset(buf, 0, (size_t)count);
+    }
+}
+
+void BitStream_AttachBuffer(BitStream *s, unsigned char *buf, long count) {
+    s->buf = buf;
+    s->count = count;
+    s->currentByte = 0;
+    s->currentBit = 0;
+    s->pushDataPrm = NULL;
+    s->fetchDataPrm = NULL;
+}
+
+asn1SccSint BitStream_GetLength(BitStream *s) {
+    long bytes = s->currentByte;
+    if (s->currentBit > 0) {
+        bytes += 1;
+    }
+    return (asn1SccSint)bytes;
+}
+
+flag BitStream_AppendBit(BitStream *s, flag v) {
+    if (s->buf == NULL || s->currentByte < 0 || s->currentByte >= s->count) {
+        return FALSE;
+    }
+    byte mask = (byte)(1u << (7 - s->currentBit));
+    if (v) {
+        s->buf[s->currentByte] = (byte)(s->buf[s->currentByte] | mask);
+    } else {
+        s->buf[s->currentByte] = (byte)(s->buf[s->currentByte] & (byte)(~mask));
+    }
+    s->currentBit += 1;
+    if (s->currentBit == 8) {
+        s->currentBit = 0;
+        s->currentByte += 1;
+    }
+    return TRUE;
+}
+
+flag BitStream_AppendNBitZero(BitStream *s, int nbits) {
+    for (int i = 0; i < nbits; i++) {
+        if (!BitStream_AppendBit(s, FALSE)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+flag BitStream_AppendByte(BitStream *s, byte v, flag negate) {
+    if (negate) {
+        v = (byte)(~v);
+    }
+    if (s->currentBit == 0) {
+        if (s->buf == NULL || s->currentByte < 0 || s->currentByte >= s->count) {
+            return FALSE;
+        }
+        s->buf[s->currentByte] = v;
+        s->currentByte += 1;
+        return TRUE;
+    }
+    for (int i = 7; i >= 0; i--) {
+        if (!BitStream_AppendBit(s, ((v >> i) & 1u) != 0)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+flag BitStream_ReadBit(BitStream *s, flag *v) {
+    if (s->buf == NULL || s->currentByte < 0 || s->currentByte >= s->count) {
+        return FALSE;
+    }
+    byte mask = (byte)(1u << (7 - s->currentBit));
+    *v = (s->buf[s->currentByte] & mask) != 0;
+    s->currentBit += 1;
+    if (s->currentBit == 8) {
+        s->currentBit = 0;
+        s->currentByte += 1;
+    }
+    return TRUE;
+}
+
+flag BitStream_ReadByte(BitStream *s, byte *v) {
+    if (s->currentBit == 0) {
+        if (s->buf == NULL || s->currentByte < 0 || s->currentByte >= s->count) {
+            return FALSE;
+        }
+        *v = s->buf[s->currentByte];
+        s->currentByte += 1;
+        return TRUE;
+    }
+    byte acc = 0;
+    for (int i = 0; i < 8; i++) {
+        flag bit = FALSE;
+        if (!BitStream_ReadBit(s, &bit)) {
+            return FALSE;
+        }
+        acc = (byte)((acc << 1) | (bit ? 1u : 0u));
+    }
+    *v = acc;
+    return TRUE;
+}
+
+flag BitStream_EncodeOctetString_no_length(BitStream *s, const byte *arr, int nCount) {
+    if (nCount < 0) {
+        return FALSE;
+    }
+    if (nCount == 0) {
+        return TRUE;
+    }
+    if (s->currentBit == 0) {
+        if (s->buf == NULL || s->currentByte < 0 || s->count - s->currentByte < nCount) {
+            return FALSE;
+        }
+        memcpy(s->buf + s->currentByte, arr, (size_t)nCount);
+        s->currentByte += nCount;
+        return TRUE;
+    }
+    for (int i = 0; i < nCount; i++) {
+        if (!BitStream_AppendByte(s, arr[i], FALSE)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+flag BitStream_DecodeOctetString_no_length(BitStream *s, byte *arr, int nCount) {
+    if (nCount < 0) {
+        return FALSE;
+    }
+    if (nCount == 0) {
+        return TRUE;
+    }
+    if (s->currentBit == 0) {
+        if (s->buf == NULL || s->currentByte < 0 || s->count - s->currentByte < nCount) {
+            return FALSE;
+        }
+        memcpy(arr, s->buf + s->currentByte, (size_t)nCount);
+        s->currentByte += nCount;
+        return TRUE;
+    }
+    for (int i = 0; i < nCount; i++) {
+        if (!BitStream_ReadByte(s, &arr[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+"""
+
+    let acn_c = """
+#include <string.h>
+#include "asn1crt_encoding_acn.h"
+
+flag Asn1c_Enc_UInt(BitStream *s, asn1SccUint v, int nbits) {
+    if (nbits <= 0 || nbits > 64) {
+        return FALSE;
+    }
+    if (nbits < 64) {
+        asn1SccUint max_v = (UINT64_C(1) << nbits) - UINT64_C(1);
+        if (v > max_v) {
+            return FALSE;
+        }
+    }
+    if (s->currentBit == 0 && (nbits % 8) == 0) {
+        int nbytes = nbits / 8;
+        if (s->buf == NULL || s->currentByte < 0 || s->count - s->currentByte < nbytes) {
+            return FALSE;
+        }
+        for (int i = nbytes - 1; i >= 0; i--) {
+            s->buf[s->currentByte + i] = (byte)(v & 0xFFu);
+            v >>= 8;
+        }
+        s->currentByte += nbytes;
+        return TRUE;
+    }
+    for (int i = nbits - 1; i >= 0; i--) {
+        flag bit = ((v >> i) & UINT64_C(1)) != 0;
+        if (!BitStream_AppendBit(s, bit)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+flag Asn1c_Dec_UInt(BitStream *s, asn1SccUint *v, int nbits) {
+    if (nbits <= 0 || nbits > 64) {
+        return FALSE;
+    }
+    if (s->currentBit == 0 && (nbits % 8) == 0) {
+        int nbytes = nbits / 8;
+        if (s->buf == NULL || s->currentByte < 0 || s->count - s->currentByte < nbytes) {
+            return FALSE;
+        }
+        asn1SccUint acc = 0;
+        for (int i = 0; i < nbytes; i++) {
+            acc = (acc << 8) | (asn1SccUint)s->buf[s->currentByte + i];
+        }
+        s->currentByte += nbytes;
+        *v = acc;
+        return TRUE;
+    }
+    asn1SccUint acc = 0;
+    for (int i = 0; i < nbits; i++) {
+        flag bit = FALSE;
+        if (!BitStream_ReadBit(s, &bit)) {
+            return FALSE;
+        }
+        acc = (acc << 1) | (bit ? UINT64_C(1) : UINT64_C(0));
+    }
+    *v = acc;
+    return TRUE;
+}
+
+flag Asn1c_Enc_SInt(BitStream *s, asn1SccSint v, int nbits) {
+    if (nbits <= 0 || nbits > 64) {
+        return FALSE;
+    }
+    if (nbits < 64) {
+        asn1SccSint half = (asn1SccSint)(UINT64_C(1) << (nbits - 1));
+        asn1SccSint min_v = -half;
+        asn1SccSint max_v = half - 1;
+        if (v < min_v || v > max_v) {
+            return FALSE;
+        }
+        asn1SccUint mask = (UINT64_C(1) << nbits) - UINT64_C(1);
+        return Asn1c_Enc_UInt(s, ((asn1SccUint)v) & mask, nbits);
+    }
+    return Asn1c_Enc_UInt(s, (asn1SccUint)v, 64);
+}
+
+flag Asn1c_Dec_SInt(BitStream *s, asn1SccSint *v, int nbits) {
+    asn1SccUint raw = 0;
+    if (!Asn1c_Dec_UInt(s, &raw, nbits)) {
+        return FALSE;
+    }
+    if (nbits < 64) {
+        asn1SccUint sign_bit = UINT64_C(1) << (nbits - 1);
+        if ((raw & sign_bit) != 0) {
+            asn1SccUint mask = ~((UINT64_C(1) << nbits) - UINT64_C(1));
+            raw |= mask;
+        }
+    }
+    *v = (asn1SccSint)raw;
+    return TRUE;
+}
+
+flag Asn1c_Patch_UInt_BE(BitStream *s, long bytePos, asn1SccUint v, int nbytes) {
+    if (s->buf == NULL || bytePos < 0 || nbytes <= 0 || nbytes > 8 || s->count - bytePos < nbytes) {
+        return FALSE;
+    }
+    if (nbytes < 8) {
+        asn1SccUint max_v = (UINT64_C(1) << (nbytes * 8)) - UINT64_C(1);
+        if (v > max_v) {
+            return FALSE;
+        }
+    }
+    for (int i = nbytes - 1; i >= 0; i--) {
+        s->buf[bytePos + i] = (byte)(v & 0xFFu);
+        v >>= 8;
+    }
+    return TRUE;
+}
+
+flag Asn1c_HasBytes(const BitStream *s, asn1SccUint nbytes) {
+    if (s->currentBit != 0 || s->currentByte < 0 || s->currentByte > s->count) {
+        return FALSE;
+    }
+    asn1SccUint rem = (asn1SccUint)(s->count - s->currentByte);
+    return nbytes <= rem;
+}
+
+flag Asn1c_PeekMatchBytes(BitStream *s, const byte *pat, int patLen) {
+    if (s->buf == NULL || s->currentBit != 0 || s->currentByte < 0 || patLen <= 0) {
+        return FALSE;
+    }
+    if (s->count - s->currentByte < patLen) {
+        return FALSE;
+    }
+    if (memcmp(s->buf + s->currentByte, pat, (size_t)patLen) == 0) {
+        s->currentByte += patLen;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+size_t Asn1c_Strnlen(const char *str, size_t maxLen) {
+    size_t n = 0;
+    while (n < maxLen && str[n] != 0) {
+        n += 1;
+    }
+    return n;
+}
+
+flag Asn1c_Enc_IA5_Term(BitStream *s, const char *str, int maxLen, const byte *term, int termLen) {
+    size_t len = Asn1c_Strnlen(str, (size_t)maxLen + 1u);
+    if (len > (size_t)maxLen) {
+        return FALSE;
+    }
+    if (!BitStream_EncodeOctetString_no_length(s, (const byte *)str, (int)len)) {
+        return FALSE;
+    }
+    return BitStream_EncodeOctetString_no_length(s, term, termLen);
+}
+
+flag Asn1c_Dec_IA5_Term(BitStream *s, char *str, int maxLen, const byte *term, int termLen) {
+    int n = 0;
+    for (;;) {
+        if (Asn1c_PeekMatchBytes(s, term, termLen)) {
+            str[n] = 0;
+            return TRUE;
+        }
+        if (n >= maxLen) {
+            return FALSE;
+        }
+        byte b = 0;
+        if (!BitStream_ReadByte(s, &b)) {
+            return FALSE;
+        }
+        str[n] = (char)b;
+        n += 1;
+    }
+}
+"""
+
+    let uper_c = """
+#include "asn1crt_encoding_uper.h"
+"""
+
+    [
+        EmittedFile { name: "asn1crt.h", content: move crt_h },
+        EmittedFile { name: "asn1crt.c", content: move crt_c },
+        EmittedFile { name: "asn1crt_encoding.h", content: move enc_h },
+        EmittedFile { name: "asn1crt_encoding.c", content: move enc_c },
+        EmittedFile { name: "asn1crt_encoding_acn.h", content: move acn_h },
+        EmittedFile { name: "asn1crt_encoding_acn.c", content: move acn_c },
+        EmittedFile { name: "asn1crt_encoding_uper.h", content: move uper_h },
+        EmittedFile { name: "asn1crt_encoding_uper.c", content: move uper_c },
+    ]
+}
+
+// ============================================================================
+// Wire printers
+// ============================================================================
+
+priv fn emit_field_wire_encode(prog: LoweredProgram, val_expr: str, wire: FieldWire, mut c: std.bytes.Bytes) {
+    match wire {
+        .Int { signed, bits } => {
+            if signed {
+                push_line(mut c, "    if (ret) { ret = Asn1c_Enc_SInt(pBitStrm, $val_expr, $bits); }")
+            } else {
+                push_line(mut c, "    if (ret) { ret = Asn1c_Enc_UInt(pBitStrm, $val_expr, $bits); }")
+            }
+        },
+        .Bool { true_bit } => {
+            if true_bit {
+                push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, $val_expr); }")
+            } else {
+                push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, !($val_expr)); }")
+            }
+        },
+        .Null { pattern } => {
+            if pattern is .Some(bits) {
+                for i in 0..bits.len() {
+                    let bval = if bits.byte(i) == '1' { "TRUE" } else { "FALSE" }
+                    push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, $bval); }")
+                }
+            }
+        },
+        .FixedBytes { len } => {
+            push_line(mut c, "    if (ret) { ret = BitStream_EncodeOctetString_no_length(pBitStrm, ($val_expr).arr, $len); }")
+        },
+        .VarBytesDeduced | .VarBytesSized => {
+            push_line(mut c, "    if (ret) { ret = BitStream_EncodeOctetString_no_length(pBitStrm, ($val_expr).arr, ($val_expr).nCount); }")
+        },
+        .Ia5Term { max, term_hex, .. } => {
+            let (pat_arr, pat_len) = hex_to_c_array(term_hex)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        static const byte term_pat[$pat_len] = $pat_arr;")
+            push_line(mut c, "        ret = Asn1c_Enc_IA5_Term(pBitStrm, ($val_expr), $max, term_pat, $pat_len);")
+            push_line(mut c, "    }")
+        },
+        .SeqOfDeduced { elem_idx, .. } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        for (int i1 = 0; i1 < ($val_expr).nCount && ret; i1++) {")
+            push_line(mut c, "            ret = ${elem_c}_ACN_Encode(&(($val_expr).arr[i1]), pBitStrm, pErrCode, FALSE);")
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .SeqOfTerm { elem_idx, term_hex, .. } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            let (pat_arr, pat_len) = hex_to_c_array(term_hex)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        for (int i1 = 0; i1 < ($val_expr).nCount && ret; i1++) {")
+            push_line(mut c, "            ret = ${elem_c}_ACN_Encode(&(($val_expr).arr[i1]), pBitStrm, pErrCode, FALSE);")
+            push_line(mut c, "        }")
+            push_line(mut c, "        if (ret) {")
+            push_line(mut c, "            static const byte term_pat[$pat_len] = $pat_arr;")
+            push_line(mut c, "            ret = BitStream_EncodeOctetString_no_length(pBitStrm, term_pat, $pat_len);")
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .SeqOfSized { elem_idx, elem_prm, .. } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        for (int i1 = 0; i1 < ($val_expr).nCount && ret; i1++) {")
+            match elem_prm {
+                .Some(prm) => {
+                    let pv = det_var_name(prm)
+                    push_line(mut c, "            ret = ${elem_c}_ACN_Encode_prm(&(($val_expr).arr[i1]), pBitStrm, pErrCode, FALSE, $pv);")
+                },
+                .None => push_line(mut c, "            ret = ${elem_c}_ACN_Encode(&(($val_expr).arr[i1]), pBitStrm, pErrCode, FALSE);"),
+            }
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .CallCodec { target_idx } => {
+            let target_c = type_c_name(prog, target_idx)
+            push_line(mut c, "    if (ret) { ret = ${target_c}_ACN_Encode(&($val_expr), pBitStrm, pErrCode, FALSE); }")
+        },
+    }
+}
+
+priv fn emit_field_wire_decode(prog: LoweredProgram, val_expr: str, wire: FieldWire, mut c: std.bytes.Bytes) {
+    match wire {
+        .Int { signed, bits } => {
+            if signed {
+                push_line(mut c, "    if (ret) { ret = Asn1c_Dec_SInt(pBitStrm, &($val_expr), $bits); }")
+            } else {
+                push_line(mut c, "    if (ret) { ret = Asn1c_Dec_UInt(pBitStrm, &($val_expr), $bits); }")
+            }
+        },
+        .Bool { true_bit } => {
+            if true_bit {
+                push_line(mut c, "    if (ret) { ret = BitStream_ReadBit(pBitStrm, &($val_expr)); }")
+            } else {
+                push_line(mut c, "    if (ret) { flag raw_b = FALSE; ret = BitStream_ReadBit(pBitStrm, &raw_b); if (ret) { $val_expr = !raw_b; } }")
+            }
+        },
+        .Null { pattern } => {
+            if pattern is .Some(bits) {
+                for i in 0..bits.len() {
+                    let want = if bits.byte(i) == '1' { "TRUE" } else { "FALSE" }
+                    push_line(mut c, "    if (ret) { flag pat_b = FALSE; ret = BitStream_ReadBit(pBitStrm, &pat_b) && (pat_b == $want); }")
+                }
+            }
+        },
+        .FixedBytes { len } => {
+            push_line(mut c, "    if (ret) { ret = BitStream_DecodeOctetString_no_length(pBitStrm, ($val_expr).arr, $len); }")
+        },
+        .VarBytesDeduced { min, max } => {
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        ret = (pBitStrm->currentBit == 0) && (pBitStrm->currentByte >= 0) && (pBitStrm->currentByte <= pBitStrm->count);")
+            push_line(mut c, "        if (ret) {")
+            push_line(mut c, "            long avail_bytes = pBitStrm->count - pBitStrm->currentByte;")
+            push_line(mut c, "            ret = (avail_bytes >= ${min}L) && (avail_bytes <= ${max}L);")
+            push_line(mut c, "            if (ret) {")
+            push_line(mut c, "                ($val_expr).nCount = (int)avail_bytes;")
+            push_line(mut c, "                ret = BitStream_DecodeOctetString_no_length(pBitStrm, ($val_expr).arr, ($val_expr).nCount);")
+            push_line(mut c, "            }")
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .VarBytesSized { det, min, max } => {
+            let dv = det_var_name(det)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        ret = (UINT64_C($min) <= $dv) && ($dv <= UINT64_C($max));")
+            push_line(mut c, "        if (ret) {")
+            push_line(mut c, "            ($val_expr).nCount = (int)$dv;")
+            push_line(mut c, "            ret = BitStream_DecodeOctetString_no_length(pBitStrm, ($val_expr).arr, ($val_expr).nCount);")
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .Ia5Term { min, max, term_hex } => {
+            let (pat_arr, pat_len) = hex_to_c_array(term_hex)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        static const byte term_pat[$pat_len] = $pat_arr;")
+            push_line(mut c, "        ret = Asn1c_Dec_IA5_Term(pBitStrm, ($val_expr), $max, term_pat, $pat_len);")
+            push_line(mut c, "        if (ret) { size_t slen = Asn1c_Strnlen($val_expr, (size_t)$max + 1u); ret = (slen >= $min && slen <= $max); }")
+            push_line(mut c, "    }")
+        },
+        .SeqOfDeduced { elem_idx, min, max } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        ($val_expr).nCount = 0;")
+            push_line(mut c, "        while (ret && (pBitStrm->currentByte < pBitStrm->count || pBitStrm->currentBit != 0)) {")
+            push_line(mut c, "            if (($val_expr).nCount >= $max) { ret = FALSE; break; }")
+            push_line(mut c, "            int i1 = ($val_expr).nCount;")
+            push_line(mut c, "            ret = ${elem_c}_ACN_Decode(&(($val_expr).arr[i1]), pBitStrm, pErrCode);")
+            push_line(mut c, "            if (ret) { ($val_expr).nCount += 1; }")
+            push_line(mut c, "        }")
+            push_line(mut c, "        if (ret) { ret = (pBitStrm->currentByte == pBitStrm->count && pBitStrm->currentBit == 0 && ($val_expr).nCount >= $min && ($val_expr).nCount <= $max); }")
+            push_line(mut c, "    }")
+        },
+        .SeqOfTerm { elem_idx, min, max, term_hex } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            let (pat_arr, pat_len) = hex_to_c_array(term_hex)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        static const byte term_pat[$pat_len] = $pat_arr;")
+            push_line(mut c, "        ($val_expr).nCount = 0;")
+            push_line(mut c, "        flag found_term = FALSE;")
+            push_line(mut c, "        while (ret) {")
+            push_line(mut c, "            if (Asn1c_PeekMatchBytes(pBitStrm, term_pat, $pat_len)) { found_term = TRUE; break; }")
+            push_line(mut c, "            if (($val_expr).nCount >= $max) { ret = FALSE; break; }")
+            push_line(mut c, "            int i1 = ($val_expr).nCount;")
+            push_line(mut c, "            ret = ${elem_c}_ACN_Decode(&(($val_expr).arr[i1]), pBitStrm, pErrCode);")
+            push_line(mut c, "            if (ret) { ($val_expr).nCount += 1; }")
+            push_line(mut c, "        }")
+            push_line(mut c, "        if (ret) { ret = found_term && (($val_expr).nCount >= $min) && (($val_expr).nCount <= $max); }")
+            push_line(mut c, "    }")
+        },
+        .SeqOfSized { elem_idx, det, elem_prm, min, max } => {
+            let elem_c = type_c_name(prog, elem_idx)
+            let dv = det_var_name(det)
+            push_line(mut c, "    if (ret) {")
+            push_line(mut c, "        ret = (UINT64_C($min) <= $dv) && ($dv <= UINT64_C($max));")
+            push_line(mut c, "        if (ret) {")
+            push_line(mut c, "            ($val_expr).nCount = (int)$dv;")
+            push_line(mut c, "            for (int i1 = 0; i1 < ($val_expr).nCount && ret; i1++) {")
+            match elem_prm {
+                .Some(prm) => {
+                    let pv = det_var_name(prm)
+                    push_line(mut c, "                ret = ${elem_c}_ACN_Decode_prm(&(($val_expr).arr[i1]), pBitStrm, pErrCode, $pv);")
+                },
+                .None => push_line(mut c, "                ret = ${elem_c}_ACN_Decode(&(($val_expr).arr[i1]), pBitStrm, pErrCode);"),
+            }
+            push_line(mut c, "            }")
+            push_line(mut c, "        }")
+            push_line(mut c, "    }")
+        },
+        .CallCodec { target_idx } => {
+            let target_c = type_c_name(prog, target_idx)
+            push_line(mut c, "    if (ret) { ret = ${target_c}_ACN_Decode(&($val_expr), pBitStrm, pErrCode); }")
+        },
+    }
+}
+
+priv fn emit_wc_checks(prog: LoweredProgram, alts: [LoweredWcAlt], mut c: std.bytes.Bytes) {
+    if alts.len() == 0 {
+        return
+    }
+    push_line(mut c, "    if (ret) {")
+    push_line(mut c, "        flag wc_ok = FALSE;")
+    for alt in alts {
+        push_line(mut c, "        if (!wc_ok) {")
+        push_line(mut c, "            flag alt_ok = TRUE;")
+        for absent in alt.absent_fields {
+            push_line(mut c, "            if (alt_ok && pVal->exist.$absent) { alt_ok = FALSE; }")
+        }
+        for item in alt.items {
+            match item {
+                .IntRanges { field, optional, signed, ranges } => {
+                    let cond = emit_range_cond("pVal->$field", ranges.view_of(), signed)
+                    if optional {
+                        push_line(mut c, "            if (alt_ok && pVal->exist.$field) { alt_ok = $cond; }")
+                    } else {
+                        push_line(mut c, "            if (alt_ok) { alt_ok = $cond; }")
+                    }
+                },
+                .BoolVal { field, optional, value } => {
+                    let bstr = if value { "TRUE" } else { "FALSE" }
+                    if optional {
+                        push_line(mut c, "            if (alt_ok && pVal->exist.$field) { alt_ok = (pVal->$field == $bstr); }")
+                    } else {
+                        push_line(mut c, "            if (alt_ok) { alt_ok = (pVal->$field == $bstr); }")
+                    }
+                },
+                .SizeBytes { field, optional, ranges } => {
+                    let cond = emit_range_cond("(asn1SccUint)pVal->$field.nCount", ranges.view_of(), false)
+                    if optional {
+                        push_line(mut c, "            if (alt_ok && pVal->exist.$field) { alt_ok = $cond; }")
+                    } else {
+                        push_line(mut c, "            if (alt_ok) { alt_ok = $cond; }")
+                    }
+                },
+                .SizeIa5 { field, optional, max, ranges } => {
+                    let cond = emit_range_cond("(asn1SccUint)Asn1c_Strnlen(pVal->$field, (size_t)$max + 1u)", ranges.view_of(), false)
+                    if optional {
+                        push_line(mut c, "            if (alt_ok && pVal->exist.$field) { alt_ok = $cond; }")
+                    } else {
+                        push_line(mut c, "            if (alt_ok) { alt_ok = $cond; }")
+                    }
+                },
+                .TypeRef { field, optional, target_idx } => {
+                    let target_c = type_c_name(prog, target_idx)
+                    if optional {
+                        push_line(mut c, "            if (alt_ok && pVal->exist.$field) { int tmp_err = 0; alt_ok = ${target_c}_IsConstraintValid(&(pVal->$field), &tmp_err); }")
+                    } else {
+                        push_line(mut c, "            if (alt_ok) { int tmp_err = 0; alt_ok = ${target_c}_IsConstraintValid(&(pVal->$field), &tmp_err); }")
+                    }
+                },
+                .ElemType { field, optional, elem_idx } => {
+                    let elem_c = type_c_name(prog, elem_idx)
+                    let guard = if optional { "alt_ok && pVal->exist.$field" } else { "alt_ok" }
+                    push_line(mut c, "            if ($guard) {")
+                    push_line(mut c, "                for (int i1 = 0; i1 < pVal->$field.nCount && alt_ok; i1++) {")
+                    push_line(mut c, "                    int tmp_err = 0;")
+                    push_line(mut c, "                    alt_ok = ${elem_c}_IsConstraintValid(&(pVal->$field.arr[i1]), &tmp_err);")
+                    push_line(mut c, "                }")
+                    push_line(mut c, "            }")
+                },
+            }
+        }
+        push_line(mut c, "            if (alt_ok) { wc_ok = TRUE; }")
+        push_line(mut c, "        }")
+    }
+    push_line(mut c, "        ret = wc_ok;")
+    push_line(mut c, "    }")
+}
+
+priv fn emit_presence_encode_check(field_name: str, optional: bool, presence: FieldPresence, mut c: std.bytes.Bytes) {
+    if !optional {
+        return
+    }
+    if presence is .Expr(expr) {
+        let cexpr = emit_typed_expr_c(expr, "pVal->")
+        push_line(mut c, "    if (ret && pVal->exist.$field_name != (($cexpr) ? 1UL : 0UL)) { ret = FALSE; }")
+    }
+}
+
+priv fn emit_presence_decode_set(field_name: str, optional: bool, presence: FieldPresence, mut c: std.bytes.Bytes) {
+    if !optional {
+        return
+    }
+    match presence {
+        .DottedBool { prev_field } => {
+            push_line(mut c, "    pVal->exist.$field_name = (ret && det_more_$prev_field) ? 1UL : 0UL;")
+        },
+        .Expr(expr) => {
+            let cexpr = emit_typed_expr_c(expr, "pVal->")
+            push_line(mut c, "    pVal->exist.$field_name = (ret && ($cexpr)) ? 1UL : 0UL;")
+        },
+        .Always => {},
+    }
+}
+
+priv fn emit_seq_steps_encode(prog: LoweredProgram, steps: [WireStep], mut c: std.bytes.Bytes) {
+    for step in steps {
+        match step {
+            .CheckChainOrder { prev_field, next_field } => {
+                push_line(mut c, "    if (ret && !pVal->exist.$prev_field && pVal->exist.$next_field) { ret = FALSE; }")
+            },
+            .CheckPrmCount { field_name, param_name } => {
+                push_line(mut c, "    if (ret && (asn1SccUint)pVal->$field_name.nCount != det_$param_name) { ret = FALSE; }")
+            },
+            .InsertedNull { pattern } => {
+                for i in 0..pattern.len() {
+                    let bval = if pattern.byte(i) == '1' { "TRUE" } else { "FALSE" }
+                    push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, $bval); }")
+                }
+            },
+            .InsertedDetBool { true_bit, .. } => {
+                if true_bit {
+                    push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, det_val); }")
+                } else {
+                    push_line(mut c, "    if (ret) { ret = BitStream_AppendBit(pBitStrm, !det_val); }")
+                }
+            },
+            .ReserveDet { det_name, bits, .. } => {
+                push_line(mut c, "    long pos_det_${det_name} = pBitStrm->currentByte;")
+                push_line(mut c, "    if (ret) { ret = (pBitStrm->currentBit == 0) && Asn1c_Enc_UInt(pBitStrm, 0, $bits); }")
+            },
+            .CountDet { det_name, bits, map_fn, check_type_idx, sized_fields } => {
+                let first_f = sized_fields[0]
+                for k in 1..sized_fields.len() {
+                    let other_f = sized_fields[k]
+                    push_line(mut c, "    if (ret && pVal->$first_f.nCount != pVal->$other_f.nCount) { ret = FALSE; }")
+                }
+                push_line(mut c, "    asn1SccUint det_$det_name = (asn1SccUint)pVal->$first_f.nCount;")
+                if check_type_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "    if (ret) { ret = ${ct}_IsConstraintValid(&det_$det_name, pErrCode); }")
+                }
+                match map_fn {
+                    .Some(mfn) => push_line(mut c, "    if (ret) { ret = Asn1c_Enc_UInt(pBitStrm, ${mfn}_encode(det_$det_name), $bits); }"),
+                    .None => push_line(mut c, "    if (ret) { ret = Asn1c_Enc_UInt(pBitStrm, det_$det_name, $bits); }"),
+                }
+            },
+            .Field { field_name, optional, presence, wire } => {
+                emit_presence_encode_check(field_name, optional, presence, mut c)
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                emit_field_wire_encode(prog, "pVal->$field_name", wire, mut c)
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .FieldDetBool { field_name, optional, presence, target_idx, next_field } => {
+                let target_c = type_c_name(prog, target_idx)
+                emit_presence_encode_check(field_name, optional, presence, mut c)
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) { ret = ${target_c}_ACN_Encode_det(&(pVal->$field_name), pBitStrm, pErrCode, FALSE, pVal->exist.$next_field != 0); }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .ContainingField { field_name, optional, presence, target_idx, det_name, det_bits, det_map, det_check_idx } => {
+                let target_c = type_c_name(prog, target_idx)
+                emit_presence_encode_check(field_name, optional, presence, mut c)
+                let nbytes = det_bits / 8
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) {")
+                push_line(mut c, "        if (pBitStrm->currentBit != 0) { ret = FALSE; }")
+                push_line(mut c, "        long body_start_$field_name = pBitStrm->currentByte;")
+                push_line(mut c, "        if (ret) { ret = ${target_c}_ACN_Encode(&(pVal->$field_name), pBitStrm, pErrCode, FALSE); }")
+                push_line(mut c, "        if (ret && pBitStrm->currentBit != 0) { ret = BitStream_AppendNBitZero(pBitStrm, 8 - pBitStrm->currentBit); }")
+                push_line(mut c, "        if (ret) {")
+                push_line(mut c, "            asn1SccUint body_len = (asn1SccUint)(pBitStrm->currentByte - body_start_$field_name);")
+                if det_check_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "            ret = ${ct}_IsConstraintValid(&body_len, pErrCode);")
+                }
+                match det_map {
+                    .Some(mfn) => push_line(mut c, "            asn1SccUint wire_len = ${mfn}_encode(body_len);"),
+                    .None => push_line(mut c, "            asn1SccUint wire_len = body_len;"),
+                }
+                push_line(mut c, "            if (ret) { ret = Asn1c_Patch_UInt_BE(pBitStrm, pos_det_${det_name}, wire_len, $nbytes); }")
+                push_line(mut c, "        }")
+                push_line(mut c, "    }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .ChoiceField { field_name, optional, presence, choice_idx, tag_det, tag_bits, tag_check_idx, len_det, len_bits, len_map, len_check_idx } => {
+                let choice_c = type_c_name(prog, choice_idx)
+                emit_presence_encode_check(field_name, optional, presence, mut c)
+                let tag_bytes = tag_bits / 8
+                let len_bytes = len_bits / 8
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) {")
+                push_line(mut c, "        asn1SccUint val_$tag_det = 0;")
+                push_line(mut c, "        asn1SccUint val_$len_det = 0;")
+                push_line(mut c, "        ret = ${choice_c}_ACN_Encode_prm(&(pVal->$field_name), pBitStrm, pErrCode, FALSE, &val_$tag_det, &val_$len_det);")
+                if tag_check_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "        if (ret) { ret = ${ct}_IsConstraintValid(&val_$tag_det, pErrCode); }")
+                }
+                if len_check_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "        if (ret) { ret = ${ct}_IsConstraintValid(&val_$len_det, pErrCode); }")
+                }
+                push_line(mut c, "        if (ret) { ret = Asn1c_Patch_UInt_BE(pBitStrm, pos_det_${tag_det}, val_$tag_det, $tag_bytes); }")
+                match len_map {
+                    .Some(mfn) => push_line(mut c, "        if (ret) { ret = Asn1c_Patch_UInt_BE(pBitStrm, pos_det_${len_det}, ${mfn}_encode(val_$len_det), $len_bytes); }"),
+                    .None => push_line(mut c, "        if (ret) { ret = Asn1c_Patch_UInt_BE(pBitStrm, pos_det_${len_det}, val_$len_det, $len_bytes); }"),
+                }
+                push_line(mut c, "    }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+        }
+    }
+}
+
+priv fn emit_seq_steps_decode(prog: LoweredProgram, steps: [WireStep], mut c: std.bytes.Bytes) {
+    for step in steps {
+        match step {
+            .CheckChainOrder | .CheckPrmCount => {},
+            .InsertedNull { pattern } => {
+                for i in 0..pattern.len() {
+                    let want = if pattern.byte(i) == '1' { "TRUE" } else { "FALSE" }
+                    push_line(mut c, "    if (ret) { flag pat_b = FALSE; ret = BitStream_ReadBit(pBitStrm, &pat_b) && (pat_b == $want); }")
+                }
+            },
+            .InsertedDetBool { true_bit, .. } => {
+                if true_bit {
+                    push_line(mut c, "    if (ret) { ret = BitStream_ReadBit(pBitStrm, det_val); }")
+                } else {
+                    push_line(mut c, "    if (ret) { flag raw_b = FALSE; ret = BitStream_ReadBit(pBitStrm, &raw_b); if (ret) { *det_val = !raw_b; } }")
+                }
+            },
+            .ReserveDet { det_name, bits, role, check_type_idx } => {
+                let dec_map: Option<str> = match role {
+                    .ChoiceTag { decode_map } => decode_map,
+                    .ChoiceLen { map_fn } => map_fn,
+                    .ContainingLen { map_fn } => map_fn,
+                }
+                push_line(mut c, "    asn1SccUint det_$det_name = 0;")
+                push_line(mut c, "    if (ret) { ret = Asn1c_Dec_UInt(pBitStrm, &det_$det_name, $bits); }")
+                if dec_map is .Some(mfn) {
+                    push_line(mut c, "    if (ret) { det_$det_name = ${mfn}_decode(det_$det_name); }")
+                }
+                if check_type_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "    if (ret) { ret = ${ct}_IsConstraintValid(&det_$det_name, pErrCode); }")
+                }
+            },
+            .CountDet { det_name, bits, map_fn, check_type_idx, .. } => {
+                push_line(mut c, "    asn1SccUint det_$det_name = 0;")
+                push_line(mut c, "    if (ret) { ret = Asn1c_Dec_UInt(pBitStrm, &det_$det_name, $bits); }")
+                if map_fn is .Some(mfn) {
+                    push_line(mut c, "    if (ret) { det_$det_name = ${mfn}_decode(det_$det_name); }")
+                }
+                if check_type_idx is .Some(ci) {
+                    let ct = type_c_name(prog, ci)
+                    push_line(mut c, "    if (ret) { ret = ${ct}_IsConstraintValid(&det_$det_name, pErrCode); }")
+                }
+            },
+            .Field { field_name, optional, presence, wire } => {
+                emit_presence_decode_set(field_name, optional, presence, mut c)
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                emit_field_wire_decode(prog, "pVal->$field_name", wire, mut c)
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .FieldDetBool { field_name, optional, presence, target_idx, .. } => {
+                let target_c = type_c_name(prog, target_idx)
+                emit_presence_decode_set(field_name, optional, presence, mut c)
+                push_line(mut c, "    flag det_more_$field_name = FALSE;")
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) { ret = ${target_c}_ACN_Decode_det(&(pVal->$field_name), pBitStrm, pErrCode, &det_more_$field_name); }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .ContainingField { field_name, optional, presence, target_idx, det_name, .. } => {
+                let target_c = type_c_name(prog, target_idx)
+                emit_presence_decode_set(field_name, optional, presence, mut c)
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) {")
+                push_line(mut c, "        if (!Asn1c_HasBytes(pBitStrm, det_$det_name)) {")
+                push_line(mut c, "            ret = FALSE;")
+                push_line(mut c, "        } else {")
+                push_line(mut c, "            long saved_count = pBitStrm->count;")
+                push_line(mut c, "            long expected_end = pBitStrm->currentByte + (long)det_$det_name;")
+                push_line(mut c, "            pBitStrm->count = expected_end;")
+                push_line(mut c, "            ret = ${target_c}_ACN_Decode(&(pVal->$field_name), pBitStrm, pErrCode);")
+                push_line(mut c, "            pBitStrm->count = saved_count;")
+                push_line(mut c, "            pBitStrm->currentByte = expected_end;")
+                push_line(mut c, "            pBitStrm->currentBit = 0;")
+                push_line(mut c, "        }")
+                push_line(mut c, "    }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+            .ChoiceField { field_name, optional, presence, choice_idx, tag_det, len_det, .. } => {
+                let choice_c = type_c_name(prog, choice_idx)
+                emit_presence_decode_set(field_name, optional, presence, mut c)
+                if optional {
+                    push_line(mut c, "    if (ret && pVal->exist.$field_name) {")
+                }
+                push_line(mut c, "    if (ret) { ret = ${choice_c}_ACN_Decode_prm(&(pVal->$field_name), pBitStrm, pErrCode, det_$tag_det, det_$len_det); }")
+                if optional {
+                    push_line(mut c, "    }")
+                }
+            },
+        }
+    }
+}
+
+priv fn next_err_id(mut id: u64) -> u64 {
+    let cur = id
+    id += 1
+    cur
+}
+
+priv fn emit_lowered_type_c11(
+    prog: LoweredProgram,
+    t: LoweredType,
+    mut err_id: u64,
+    mut h: std.bytes.Bytes,
+    mut c: std.bytes.Bytes,
+) {
+    let cname = c_ident(t.name)
+    let uname = c_upper(t.name)
+
+    push_line(mut h, "/*-- ${t.name} --------------------------------------------*/")
+
+    // 1. Struct / typedef declarations
+    match t.decl {
+        .Int { signed, .. } => {
+            let base_c = if signed { "asn1SccSint" } else { "asn1SccUint" }
+            push_line(mut h, "typedef $base_c $cname;")
+        },
+        .Bool => push_line(mut h, "typedef flag $cname;"),
+        .Null => push_line(mut h, "typedef NullType $cname;"),
+        .FixedBytes { len } => {
+            let cap = if len == 0 { 1 } else { len }
+            push_line(mut h, "typedef struct { byte arr[$cap]; } $cname;")
+        },
+        .VarBytes { max, .. } => {
+            let cap = if max == 0 { 1 } else { max }
+            push_line(mut h, "typedef struct { int nCount; byte arr[$cap]; } $cname;")
+        },
+        .Alias { base_idx, .. } => {
+            let base_c = type_c_name(prog, base_idx)
+            push_line(mut h, "typedef $base_c $cname;")
+        },
+        .Seq { fields, has_optional, .. } => {
+            for f in fields {
+                let helper_c = "${cname}_${f.name}"
+                match f.kind {
+                    .InlineInt { signed, .. } => {
+                        let base_c = if signed { "asn1SccSint" } else { "asn1SccUint" }
+                        push_line(mut h, "typedef $base_c $helper_c;")
+                    },
+                    .FixedBytes { len } => {
+                        let cap = if len == 0 { 1 } else { len }
+                        push_line(mut h, "typedef struct { byte arr[$cap]; } $helper_c;")
+                    },
+                    .VarBytes { max, .. } => {
+                        let cap = if max == 0 { 1 } else { max }
+                        push_line(mut h, "typedef struct { int nCount; byte arr[$cap]; } $helper_c;")
+                    },
+                    .Ia5String { max, .. } => {
+                        let cap = max + 1
+                        push_line(mut h, "typedef char $helper_c[$cap];")
+                    },
+                    .SeqOf { elem_idx, max, .. } => {
+                        let elem_c = type_c_name(prog, elem_idx)
+                        let cap = if max == 0 { 1 } else { max }
+                        push_line(mut h, "typedef struct { int nCount; $elem_c arr[$cap]; } $helper_c;")
+                    },
+                    .Bool | .Null | .Named => {},
+                }
+            }
+            if has_optional {
+                push_line(mut h, "typedef struct {")
+                for f in fields {
+                    if f.optional {
+                        push_line(mut h, "    unsigned long ${f.name}:1;")
+                    }
+                }
+                push_line(mut h, "} ${cname}_exist;")
+            }
+            push_line(mut h, "typedef struct {")
+            for f in fields {
+                let helper_c = "${cname}_${f.name}"
+                let ft = match f.kind {
+                    .InlineInt => helper_c,
+                    .Bool => "flag",
+                    .Null => "NullType",
+                    .FixedBytes => helper_c,
+                    .VarBytes => helper_c,
+                    .Ia5String => helper_c,
+                    .SeqOf => helper_c,
+                    .Named { target_idx } => type_c_name(prog, target_idx),
+                }
+                push_line(mut h, "    $ft ${f.name};")
+            }
+            if has_optional {
+                push_line(mut h, "    ${cname}_exist exist;")
+            }
+            push_line(mut h, "} $cname;")
+        },
+        .Choice { alts } => {
+            push_line(mut h, "typedef enum {")
+            push_line(mut h, "    ${cname}_NONE,")
+            for a in alts {
+                let pname = choice_alt_present(prog, cname, a.name)
+                push_line(mut h, "    $pname,")
+            }
+            push_line(mut h, "} ${cname}_selection;")
+            push_line(mut h, "typedef union {")
+            for a in alts {
+                let target_c = type_c_name(prog, a.target_idx)
+                push_line(mut h, "    $target_c ${a.name};")
+            }
+            push_line(mut h, "} ${cname}_unchecked_union;")
+            push_line(mut h, "typedef struct {")
+            push_line(mut h, "    ${cname}_selection kind;")
+            push_line(mut h, "    ${cname}_unchecked_union u;")
+            push_line(mut h, "} $cname;")
+        },
+    }
+
+    // 2. Field-level helpers for inline INTEGER fields (e.g. SizFixed_csiz_IsConstraintValid)
+    if t.decl is .Seq { fields, .. } {
+        for f in fields {
+            if f.kind is .InlineInt { signed, ranges, init_val } {
+                let c_type = "${cname}_${f.name}"
+                let eid = next_err_id(mut err_id)
+                push_line(mut h, "flag ${c_type}_IsConstraintValid(const $c_type *pVal, int *pErrCode);")
+                push_line(mut h, "void ${c_type}_Initialize($c_type *pVal);")
+
+                push_line(mut c, "flag ${c_type}_IsConstraintValid(const $c_type *pVal, int *pErrCode) {")
+                let cond = emit_range_cond("(*pVal)", ranges.view_of(), signed)
+                push_line(mut c, "    flag ret = $cond;")
+                push_line(mut c, "    *pErrCode = ret ? 0 : $eid;")
+                push_line(mut c, "    return ret;")
+                push_line(mut c, "}")
+                push_line(mut c, "void ${c_type}_Initialize($c_type *pVal) {")
+                push_line(mut c, "    *pVal = ${c_int_lit(init_val, signed)};")
+                push_line(mut c, "}")
+            }
+        }
+    }
+
+    // 3. Type-level IsConstraintValid & Initialize
+    let valid_err = next_err_id(mut err_id)
+    push_line(mut h, "flag ${cname}_IsConstraintValid(const $cname *pVal, int *pErrCode);")
+    push_line(mut h, "void ${cname}_Initialize($cname *pVal);")
+
+    push_line(mut c, "flag ${cname}_IsConstraintValid(const $cname *pVal, int *pErrCode) {")
+    push_line(mut c, "    flag ret = TRUE;")
+    push_line(mut c, "    (void)pVal;")
+    push_line(mut c, "    *pErrCode = 0;")
+    match t.decl {
+        .Int { signed, ranges, .. } => {
+            let cond = emit_range_cond("(*pVal)", ranges.view_of(), signed)
+            push_line(mut c, "    ret = $cond;")
+        },
+        .Bool | .Null | .FixedBytes => {},
+        .VarBytes { ranges, .. } => {
+            let cond = emit_range_cond("(asn1SccUint)pVal->nCount", ranges.view_of(), false)
+            push_line(mut c, "    ret = $cond;")
+        },
+        .Alias { base_idx, constraints } => {
+            let base_c = type_c_name(prog, base_idx)
+            push_line(mut c, "    ret = ${base_c}_IsConstraintValid(pVal, pErrCode);")
+            emit_wc_checks(prog, constraints.view_of(), mut c)
+        },
+        .Seq { fields, constraints, .. } => {
+            for f in fields {
+                let guard = if f.optional { "ret && pVal->exist.${f.name}" } else { "ret" }
+                match f.kind {
+                    .InlineInt => {
+                        let c_type = "${cname}_${f.name}"
+                        push_line(mut c, "    if ($guard) { ret = ${c_type}_IsConstraintValid(&(pVal->${f.name}), pErrCode); }")
+                    },
+                    .Bool | .Null | .FixedBytes => {},
+                    .VarBytes { ranges, .. } => {
+                        let cond = emit_range_cond("(asn1SccUint)pVal->${f.name}.nCount", ranges.view_of(), false)
+                        push_line(mut c, "    if ($guard) { ret = $cond; }")
+                    },
+                    .Ia5String { max, ranges, .. } => {
+                        let cond = emit_range_cond("(asn1SccUint)Asn1c_Strnlen(pVal->${f.name}, (size_t)$max + 1u)", ranges.view_of(), false)
+                        push_line(mut c, "    if ($guard) { ret = $cond; }")
+                    },
+                    .SeqOf { elem_idx, ranges, .. } => {
+                        let elem_c = type_c_name(prog, elem_idx)
+                        let cond = emit_range_cond("(asn1SccUint)pVal->${f.name}.nCount", ranges.view_of(), false)
+                        push_line(mut c, "    if ($guard) {")
+                        push_line(mut c, "        ret = $cond;")
+                        push_line(mut c, "        for (int i1 = 0; i1 < pVal->${f.name}.nCount && ret; i1++) {")
+                        push_line(mut c, "            ret = ${elem_c}_IsConstraintValid(&(pVal->${f.name}.arr[i1]), pErrCode);")
+                        push_line(mut c, "        }")
+                        push_line(mut c, "    }")
+                    },
+                    .Named { target_idx } => {
+                        let c_type = type_c_name(prog, target_idx)
+                        push_line(mut c, "    if ($guard) { ret = ${c_type}_IsConstraintValid(&(pVal->${f.name}), pErrCode); }")
+                    },
+                }
+            }
+            emit_wc_checks(prog, constraints.view_of(), mut c)
+        },
+        .Choice { alts } => {
+            push_line(mut c, "    switch (pVal->kind) {")
+            for a in alts {
+                let pname = choice_alt_present(prog, cname, a.name)
+                let target_c = type_c_name(prog, a.target_idx)
+                push_line(mut c, "        case $pname:")
+                push_line(mut c, "            ret = ${target_c}_IsConstraintValid(&(pVal->u.${a.name}), pErrCode);")
+                push_line(mut c, "            break;")
+            }
+            push_line(mut c, "        default:")
+            push_line(mut c, "            ret = FALSE;")
+            push_line(mut c, "            break;")
+            push_line(mut c, "    }")
+        },
+    }
+    push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = $valid_err; }")
+    push_line(mut c, "    return ret;")
+    push_line(mut c, "}")
+
+    push_line(mut c, "void ${cname}_Initialize($cname *pVal) {")
+    push_line(mut c, "    memset(pVal, 0, sizeof(*pVal));")
+    match t.decl {
+        .Int { signed, init_val, .. } => {
+            push_line(mut c, "    *pVal = ${c_int_lit(init_val, signed)};")
+        },
+        .Bool | .Null | .FixedBytes => {},
+        .VarBytes { min, .. } => {
+            if min > 0 {
+                push_line(mut c, "    pVal->nCount = $min;")
+            }
+        },
+        .Alias { base_idx, .. } => {
+            let base_c = type_c_name(prog, base_idx)
+            push_line(mut c, "    ${base_c}_Initialize(pVal);")
+        },
+        .Seq { fields, .. } => {
+            for f in fields {
+                if f.optional {
+                    push_line(mut c, "    pVal->exist.${f.name} = 1;")
+                }
+                match f.kind {
+                    .InlineInt => {
+                        let c_type = "${cname}_${f.name}"
+                        push_line(mut c, "    ${c_type}_Initialize(&(pVal->${f.name}));")
+                    },
+                    .VarBytes { min, .. } => {
+                        if min > 0 {
+                            push_line(mut c, "    pVal->${f.name}.nCount = $min;")
+                        }
+                    },
+                    .SeqOf { elem_idx, min, .. } => {
+                        let elem_c = type_c_name(prog, elem_idx)
+                        if min > 0 {
+                            push_line(mut c, "    pVal->${f.name}.nCount = $min;")
+                            push_line(mut c, "    for (int i1 = 0; i1 < $min; i1++) { ${elem_c}_Initialize(&(pVal->${f.name}.arr[i1])); }")
+                        }
+                    },
+                    .Named { target_idx } => {
+                        let c_type = type_c_name(prog, target_idx)
+                        push_line(mut c, "    ${c_type}_Initialize(&(pVal->${f.name}));")
+                    },
+                    .Bool | .Null | .FixedBytes | .Ia5String => {},
+                }
+            }
+        },
+        .Choice => {
+            push_line(mut c, "    pVal->kind = ${cname}_NONE;")
+        },
+    }
+    push_line(mut c, "}")
+
+    // 4. ACN Encode / Decode
+    if t.codec is .Some(codec) {
+        let req_bits = t.max_bits
+        let req_bytes = (req_bits / 8) + (if (req_bits & 7) != 0 { 1 } else { 0 })
+        let enc_err = next_err_id(mut err_id)
+        let dec_err = next_err_id(mut err_id)
+        push_line(mut h, "#define ${cname}_REQUIRED_BYTES_FOR_ACN_ENCODING $req_bytes")
+        push_line(mut h, "#define ${cname}_REQUIRED_BITS_FOR_ACN_ENCODING $req_bits")
+        push_line(mut h, "#define ERR_ACN_ENCODE_$uname $enc_err")
+        push_line(mut h, "#define ERR_ACN_DECODE_$uname $dec_err")
+
+        match codec {
+            .Prim(wire) => {
+                push_line(mut h, "flag ${cname}_ACN_Encode(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints);")
+                push_line(mut h, "flag ${cname}_ACN_Decode($cname *pVal, BitStream *pBitStrm, int *pErrCode);")
+
+                push_line(mut c, "flag ${cname}_ACN_Encode(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints) {")
+                push_line(mut c, "    flag ret = TRUE;")
+                push_line(mut c, "    *pErrCode = 0;")
+                push_line(mut c, "    if (bCheckConstraints && !${cname}_IsConstraintValid(pVal, pErrCode)) { return FALSE; }")
+                emit_field_wire_encode(prog, "(*pVal)", wire, mut c)
+                push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_ENCODE_$uname; }")
+                push_line(mut c, "    return ret;")
+                push_line(mut c, "}")
+
+                push_line(mut c, "flag ${cname}_ACN_Decode($cname *pVal, BitStream *pBitStrm, int *pErrCode) {")
+                push_line(mut c, "    flag ret = TRUE;")
+                push_line(mut c, "    *pErrCode = 0;")
+                emit_field_wire_decode(prog, "(*pVal)", wire, mut c)
+                push_line(mut c, "    if (ret) { ret = ${cname}_IsConstraintValid(pVal, pErrCode); }")
+                push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_DECODE_$uname; }")
+                push_line(mut c, "    return ret;")
+                push_line(mut c, "}")
+            },
+            .Seq { calling, steps } => {
+                match calling {
+                    .Standard => {
+                        push_line(mut h, "flag ${cname}_ACN_Encode(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints);")
+                        push_line(mut h, "flag ${cname}_ACN_Decode($cname *pVal, BitStream *pBitStrm, int *pErrCode);")
+
+                        push_line(mut c, "flag ${cname}_ACN_Encode(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        push_line(mut c, "    if (bCheckConstraints && !${cname}_IsConstraintValid(pVal, pErrCode)) { return FALSE; }")
+                        emit_seq_steps_encode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_ENCODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+
+                        push_line(mut c, "flag ${cname}_ACN_Decode($cname *pVal, BitStream *pBitStrm, int *pErrCode) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        emit_seq_steps_decode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (ret) { ret = ${cname}_IsConstraintValid(pVal, pErrCode); }")
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_DECODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+                    },
+                    .DetBoolOut => {
+                        push_line(mut h, "flag ${cname}_ACN_Encode_det(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, flag det_val);")
+                        push_line(mut h, "flag ${cname}_ACN_Decode_det($cname *pVal, BitStream *pBitStrm, int *pErrCode, flag *det_val);")
+
+                        push_line(mut c, "flag ${cname}_ACN_Encode_det(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, flag det_val) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        push_line(mut c, "    if (bCheckConstraints && !${cname}_IsConstraintValid(pVal, pErrCode)) { return FALSE; }")
+                        emit_seq_steps_encode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_ENCODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+
+                        push_line(mut c, "flag ${cname}_ACN_Decode_det($cname *pVal, BitStream *pBitStrm, int *pErrCode, flag *det_val) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        push_line(mut c, "    *det_val = FALSE;")
+                        emit_seq_steps_decode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (ret) { ret = ${cname}_IsConstraintValid(pVal, pErrCode); }")
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_DECODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+                    },
+                    .PrmUInt { param_name } => {
+                        push_line(mut h, "flag ${cname}_ACN_Encode_prm(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, asn1SccUint det_$param_name);")
+                        push_line(mut h, "flag ${cname}_ACN_Decode_prm($cname *pVal, BitStream *pBitStrm, int *pErrCode, asn1SccUint det_$param_name);")
+
+                        push_line(mut c, "flag ${cname}_ACN_Encode_prm(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, asn1SccUint det_$param_name) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        push_line(mut c, "    if (bCheckConstraints && !${cname}_IsConstraintValid(pVal, pErrCode)) { return FALSE; }")
+                        emit_seq_steps_encode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_ENCODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+
+                        push_line(mut c, "flag ${cname}_ACN_Decode_prm($cname *pVal, BitStream *pBitStrm, int *pErrCode, asn1SccUint det_$param_name) {")
+                        push_line(mut c, "    flag ret = TRUE;")
+                        push_line(mut c, "    *pErrCode = 0;")
+                        emit_seq_steps_decode(prog, steps.view_of(), mut c)
+                        push_line(mut c, "    if (ret) { ret = ${cname}_IsConstraintValid(pVal, pErrCode); }")
+                        push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_DECODE_$uname; }")
+                        push_line(mut c, "    return ret;")
+                        push_line(mut c, "}")
+                    },
+                }
+            },
+            .Choice { alts, .. } => {
+                push_line(mut h, "flag ${cname}_ACN_Encode_prm(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, asn1SccUint *out_tag, asn1SccUint *out_len);")
+                push_line(mut h, "flag ${cname}_ACN_Decode_prm($cname *pVal, BitStream *pBitStrm, int *pErrCode, asn1SccUint prm_tag, asn1SccUint prm_len);")
+
+                push_line(mut c, "flag ${cname}_ACN_Encode_prm(const $cname *pVal, BitStream *pBitStrm, int *pErrCode, flag bCheckConstraints, asn1SccUint *out_tag, asn1SccUint *out_len) {")
+                push_line(mut c, "    flag ret = TRUE;")
+                push_line(mut c, "    *pErrCode = 0;")
+                push_line(mut c, "    *out_tag = 0;")
+                push_line(mut c, "    *out_len = 0;")
+                push_line(mut c, "    if (bCheckConstraints && !${cname}_IsConstraintValid(pVal, pErrCode)) { return FALSE; }")
+                push_line(mut c, "    switch (pVal->kind) {")
+                for a in alts {
+                    let pname = choice_alt_present(prog, cname, a.name)
+                    let target_c = type_c_name(prog, a.target_idx)
+                    push_line(mut c, "        case $pname: {")
+                    push_line(mut c, "            *out_tag = UINT64_C(${a.tag});")
+                    push_line(mut c, "            long body_start = pBitStrm->currentByte;")
+                    push_line(mut c, "            ret = ${target_c}_ACN_Encode(&(pVal->u.${a.name}), pBitStrm, pErrCode, FALSE);")
+                    push_line(mut c, "            if (ret && pBitStrm->currentBit != 0) { ret = BitStream_AppendNBitZero(pBitStrm, 8 - pBitStrm->currentBit); }")
+                    push_line(mut c, "            if (ret) { *out_len = (asn1SccUint)(pBitStrm->currentByte - body_start); }")
+                    push_line(mut c, "            break;")
+                    push_line(mut c, "        }")
+                }
+                push_line(mut c, "        default:")
+                push_line(mut c, "            ret = FALSE;")
+                push_line(mut c, "            break;")
+                push_line(mut c, "    }")
+                push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_ENCODE_$uname; }")
+                push_line(mut c, "    return ret;")
+                push_line(mut c, "}")
+
+                push_line(mut c, "flag ${cname}_ACN_Decode_prm($cname *pVal, BitStream *pBitStrm, int *pErrCode, asn1SccUint prm_tag, asn1SccUint prm_len) {")
+                push_line(mut c, "    flag ret = TRUE;")
+                push_line(mut c, "    *pErrCode = 0;")
+                push_line(mut c, "    switch (prm_tag) {")
+                for a in alts {
+                    let pname = choice_alt_present(prog, cname, a.name)
+                    let target_c = type_c_name(prog, a.target_idx)
+                    push_line(mut c, "        case UINT64_C(${a.tag}): {")
+                    push_line(mut c, "            pVal->kind = $pname;")
+                    push_line(mut c, "            if (!Asn1c_HasBytes(pBitStrm, prm_len)) {")
+                    push_line(mut c, "                ret = FALSE;")
+                    push_line(mut c, "            } else {")
+                    push_line(mut c, "                long saved_count = pBitStrm->count;")
+                    push_line(mut c, "                long expected_end = pBitStrm->currentByte + (long)prm_len;")
+                    push_line(mut c, "                pBitStrm->count = expected_end;")
+                    push_line(mut c, "                ret = ${target_c}_ACN_Decode(&(pVal->u.${a.name}), pBitStrm, pErrCode);")
+                    push_line(mut c, "                pBitStrm->count = saved_count;")
+                    push_line(mut c, "                pBitStrm->currentByte = expected_end;")
+                    push_line(mut c, "                pBitStrm->currentBit = 0;")
+                    push_line(mut c, "            }")
+                    push_line(mut c, "            break;")
+                    push_line(mut c, "        }")
+                }
+                push_line(mut c, "        default:")
+                push_line(mut c, "            pVal->kind = ${cname}_NONE;")
+                push_line(mut c, "            ret = FALSE;")
+                push_line(mut c, "            break;")
+                push_line(mut c, "    }")
+                push_line(mut c, "    if (ret) { ret = ${cname}_IsConstraintValid(pVal, pErrCode); }")
+                push_line(mut c, "    if (!ret && *pErrCode == 0) { *pErrCode = ERR_ACN_DECODE_$uname; }")
+                push_line(mut c, "    return ret;")
+                push_line(mut c, "}")
+            },
+        }
+    }
+
+    push_line(mut h, "")
+}
+
+/// Emit C11 source/header files from a lowered program.
+pub fn emit_c11_program(prog: LoweredProgram) -> Vec<EmittedFile> fails { CompileError } {
+    let out = emit_runtime_files()
+    let err_id: u64 = 100
+
+    for m in prog.modules {
+        let guard = "GENERATED_ASN1C_${c_upper(m.slug)}_H"
+        let h = std.bytes.Bytes.with_capacity(4096)
+        let c = std.bytes.Bytes.with_capacity(8192)
+
+        push_line(mut h, "#ifndef $guard")
+        push_line(mut h, "#define $guard")
+        push_line(mut h, "/* Generated by spec/asn1c */")
+        push_line(mut h, "#include \"asn1crt.h\"")
+        push_line(mut h, "#include \"asn1crt_encoding.h\"")
+        push_line(mut h, "")
+        for dep_slug in m.imported_slugs {
+            push_line(mut h, "#include \"$dep_slug.h\"")
+        }
+        push_line(mut h, "")
+        push_line(mut h, "#ifdef __cplusplus")
+        push_line(mut h, "extern \"C\" {")
+        push_line(mut h, "#endif")
+        push_line(mut h, "")
+
+        push_line(mut c, "/* Generated by spec/asn1c */")
+        push_line(mut c, "#include <string.h>")
+        push_line(mut c, "#include \"asn1crt_encoding_acn.h\"")
+        push_line(mut c, "#include \"${m.slug}.h\"")
+        push_line(mut c, "")
+        for md in m.mapping_decls {
+            if md.need_encode {
+                push_line(mut c, "extern asn1SccUint ${md.name}_encode(asn1SccUint);")
+            }
+            if md.need_decode {
+                push_line(mut c, "extern asn1SccUint ${md.name}_decode(asn1SccUint);")
+            }
+        }
+        push_line(mut c, "")
+
+        for tidx in m.type_indices {
+            let t = prog.types[tidx]
+            emit_lowered_type_c11(prog, t, mut err_id, mut h, mut c)
+        }
+
+        push_line(mut h, "#ifdef __cplusplus")
+        push_line(mut h, "}")
+        push_line(mut h, "#endif")
+        push_line(mut h, "#endif")
+
+        let h_str = h.to_str() catch { std.Malformed { .. } => fail fail_at("${m.slug}.h", 0, 0, "UTF-8 error") }
+        let c_str = c.to_str() catch { std.Malformed { .. } => fail fail_at("${m.slug}.c", 0, 0, "UTF-8 error") }
+        out.push(EmittedFile { name: "${m.slug}.h", content: move h_str })
+        out.push(EmittedFile { name: "${m.slug}.c", content: move c_str })
+    }
+
+    out
+}
+
+/// Lower and emit C11 for the requested PDU closure.
+pub fn emit_c11_pdus(model: ResolvedModel, root_pdus: [str]) -> Vec<EmittedFile> fails { CompileError } {
+    let prog = lower_pdus(model, root_pdus)?
+    emit_c11_program(prog)?
+}
+
+/// Lower and emit C11 for every type in the model.
+pub fn emit_c11_all(model: ResolvedModel) -> Vec<EmittedFile> fails { CompileError } {
+    let prog = lower_all(model)?
+    emit_c11_program(prog)?
+}

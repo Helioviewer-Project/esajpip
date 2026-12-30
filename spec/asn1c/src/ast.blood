@@ -1,0 +1,301 @@
+namespace asn1c
+
+/// Signed 65-bit-equivalent integer bound covering [-2^63, 2^64 - 1],
+/// enough for both `INTEGER (-128..127)` and `INTEGER (16..18446744073709551615)`.
+@derive(Copy, Eq, Show)
+pub enum IntVal {
+    Neg(i64)
+    NonNeg(u64)
+}
+
+pub fn IntVal.from_i64(v: i64) -> IntVal {
+    if v < 0 {
+        .Neg(v)
+    } else {
+        .NonNeg(v.to_u64())
+    }
+}
+
+pub fn IntVal.le(a: IntVal, b: IntVal) -> bool {
+    match (a, b) {
+        (.Neg(x), .Neg(y)) => x <= y,
+        (.Neg(_), .NonNeg(_)) => true,
+        (.NonNeg(_), .Neg(_)) => false,
+        (.NonNeg(x), .NonNeg(y)) => x <= y,
+    }
+}
+
+pub fn IntVal.lt(a: IntVal, b: IntVal) -> bool {
+    match (a, b) {
+        (.Neg(x), .Neg(y)) => x < y,
+        (.Neg(_), .NonNeg(_)) => true,
+        (.NonNeg(_), .Neg(_)) => false,
+        (.NonNeg(x), .NonNeg(y)) => x < y,
+    }
+}
+
+pub fn IntVal.format(v: IntVal) -> str {
+    match v {
+        .Neg(x) => "$x",
+        .NonNeg(x) => "$x",
+    }
+}
+
+pub fn IntVal.fits_pos_int(v: IntVal, bits: u64) -> bool {
+    match v {
+        .Neg(_) => false,
+        .NonNeg(x) => {
+            if bits == 0 {
+                false
+            } else if bits >= 64 {
+                true
+            } else {
+                let one: u64 = 1
+                let max_val: u64 = (one << bits) - 1
+                x <= max_val
+            }
+        },
+    }
+}
+
+pub fn IntVal.fits_twos_comp(v: IntVal, bits: u64) -> bool {
+    if bits == 0 || bits > 64 {
+        return false
+    }
+    if bits == 64 {
+        match v {
+            .Neg(_) => true,
+            .NonNeg(x) => x <= 9223372036854775807,
+        }
+    } else {
+        let one: u64 = 1
+        let half: u64 = one << (bits - 1)
+        match v {
+            .Neg(x) => {
+                let min_i: i64 = -(half.to_i64())
+                x >= min_i
+            },
+            .NonNeg(x) => x <= half - 1,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IntRange {
+    pub lo: IntVal
+    pub hi: IntVal
+}
+
+pub fn IntRange.contains(r: IntRange, v: IntVal) -> bool {
+    IntVal.le(r.lo, v) && IntVal.le(v, r.hi)
+}
+
+pub fn IntRange.is_subset_of(sub: IntRange, sup: IntRange) -> bool {
+    IntVal.le(sup.lo, sub.lo) && IntVal.le(sub.hi, sup.hi)
+}
+
+pub fn ranges_contain(ranges: [IntRange], v: IntVal) -> bool {
+    for r in ranges {
+        if r.contains(v) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when every value in `sub` is contained in at least one range of `sup`.
+/// Assumes each range has `lo <= hi`.
+pub fn ranges_subset_of(sub: [IntRange], sup: [IntRange]) -> bool {
+    for s in sub {
+        let covered = for p in sup {
+            if s.is_subset_of(p) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            return false
+        }
+    }
+    true
+}
+
+pub struct Diagnostic {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub msg: str
+}
+
+pub fn Diagnostic.format(d: Diagnostic) -> str {
+    if d.line > 0 {
+        "${d.file}:${d.line}:${d.col}: ${d.msg}"
+    } else {
+        "${d.file}: ${d.msg}"
+    }
+}
+
+pub struct CompileError {
+    pub diag: Diagnostic
+}
+
+pub fn fail_at(file: str, line: u64, col: u64, msg: str) -> CompileError {
+    CompileError { diag: Diagnostic { file: file.clone(), line, col, msg: msg.clone() } }
+}
+
+// ============================================================================
+// ASN.1 AST
+// ============================================================================
+
+pub struct Asn1Module {
+    pub file: str
+    pub name: str
+    pub imports: Vec<ImportGroup>
+    pub defs: Vec<Asn1TypeDef>
+}
+
+pub struct ImportGroup {
+    pub names: Vec<str>
+    pub from_module: str
+    pub line: u64
+}
+
+pub struct Asn1TypeDef {
+    pub name: str
+    pub body: Asn1Type
+    pub line: u64
+}
+
+pub struct Asn1Field {
+    pub name: str
+    pub ty: Asn1Type
+    pub optional: bool
+    pub line: u64
+}
+
+pub struct ChoiceAlt {
+    pub name: str
+    pub ty: Asn1Type
+    pub line: u64
+}
+
+pub enum FieldConstraint {
+    IntRanges(Vec<IntRange>)
+    BoolVal(bool)
+    Size(Vec<IntRange>)
+    TypeRef(str)
+    WithComponentType(str)
+}
+
+pub struct ComponentConstraint {
+    pub field: str
+    pub constraint: FieldConstraint
+    pub line: u64
+}
+
+pub struct WithComponentsAlt {
+    pub partial: bool
+    pub items: Vec<ComponentConstraint>
+}
+
+pub enum Asn1Type {
+    Integer { ranges: Vec<IntRange> }
+    Boolean
+    Null
+    OctetString {
+        size: Option<Vec<IntRange>>
+        containing: Option<str>
+    }
+    Ia5String {
+        size: Option<Vec<IntRange>>
+    }
+    Sequence {
+        fields: Vec<Asn1Field>
+        with_components: Vec<WithComponentsAlt>
+    }
+    SequenceOf {
+        size: Option<Vec<IntRange>>
+        elem: Asn1Type
+    }
+    Choice {
+        alts: Vec<ChoiceAlt>
+    }
+    Ref {
+        name: str
+        with_components: Vec<WithComponentsAlt>
+    }
+}
+
+// ============================================================================
+// ACN AST
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AcnEncoding {
+    PosInt
+    TwosComplement
+    Ascii
+}
+
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub enum AcnExpr {
+    Path(Vec<str>)
+    IntLit(IntVal)
+    Not(AcnExpr)
+    And { lhs: AcnExpr, rhs: AcnExpr }
+    Or { lhs: AcnExpr, rhs: AcnExpr }
+    Cmp { op: CmpOp, lhs: AcnExpr, rhs: AcnExpr }
+}
+
+pub enum AcnProp {
+    Encoding(AcnEncoding)
+    SizeConst(u64)
+    SizeField(str)
+    SizeDeduced
+    SizeNullTerminated
+    EndiannessBig
+    TrueValue(str)
+    Pattern(str)
+    TerminationPattern(str)
+    MappingFunction(str)
+    PresentWhen(AcnExpr)
+}
+
+pub struct AcnParam {
+    pub ty: str
+    pub name: str
+}
+
+pub struct AcnField {
+    pub name: str
+    pub inserted_type: Option<str>
+    pub args: Vec<str>
+    pub props: Vec<AcnProp>
+    pub elem_args: Vec<str>
+    pub line: u64
+}
+
+pub struct AcnTypeDef {
+    pub name: str
+    pub params: Vec<AcnParam>
+    pub props: Vec<AcnProp>
+    pub fields: Vec<AcnField>
+    pub has_body: bool
+    pub line: u64
+}
+
+pub struct AcnModule {
+    pub file: str
+    pub name: str
+    pub defs: Vec<AcnTypeDef>
+}

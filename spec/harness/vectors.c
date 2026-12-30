@@ -585,18 +585,21 @@ static Base base_jpx_linked(const char *const *urls, const uint64_t *off, const 
 /* ------------------------------------------------------------------------ */
 
 static unsigned char *encode_buffer;   /* FILE_BUFFER_BYTES, allocated once */
+static size_t prev_encoded_len;
 
 static Bytes encode_family(const Jp2Family *f, int check_constraints) {
     BitStream bs;
     int err = 0;
     Bytes out;
-    BitStream_Init(&bs, encode_buffer, FILE_BUFFER_BYTES);
+    if (prev_encoded_len > 0) memset(encode_buffer, 0, prev_encoded_len);
+    BitStream_AttachBuffer(&bs, encode_buffer, FILE_BUFFER_BYTES);
     if (!ENC(Jp2Family)(f, &bs, &err, check_constraints)) {
         fprintf(stderr, "vectors: encode failed, error %d (constraint checking %s)\n",
                 err, check_constraints ? "on" : "off");
         exit(EXIT_FAILURE);
     }
     out.len = (size_t) BitStream_GetLength(&bs);
+    prev_encoded_len = out.len;
     out.data = xcalloc(out.len + 1);
     memcpy(out.data, encode_buffer, out.len);
     return out;
@@ -5936,6 +5939,63 @@ static void emit_rreq_mutants(Bytes valid, const char *base_name, const char *co
 /* Driver                                                                    */
 /* ------------------------------------------------------------------------ */
 
+/* Copy only active boxes and codestream segments so mutant resets do not copy
+ * the full 926 MB static-array Jp2Family struct on every iteration. */
+static void copy_top_box(TopBox *dst, const TopBox *src) {
+    dst->payload.kind = src->payload.kind;
+    switch (src->payload.kind) {
+        case TopPayload_jp2c_PRESENT: {
+            const Codestream *sc = &src->payload.u.jp2c;
+            Codestream *dc = &dst->payload.u.jp2c;
+            int prev = dc->segments.nCount;
+            dc->soc = sc->soc;
+            dc->sizCode = sc->sizCode;
+            dc->siz = sc->siz;
+            dc->extra = sc->extra;
+            dc->segments.nCount = sc->segments.nCount;
+            if (sc->segments.nCount > 0)
+                memcpy(dc->segments.arr, sc->segments.arr,
+                       (size_t) sc->segments.nCount * sizeof dc->segments.arr[0]);
+            if (prev > sc->segments.nCount)
+                memset(dc->segments.arr + sc->segments.nCount, 0,
+                       (size_t) (prev - sc->segments.nCount) * sizeof dc->segments.arr[0]);
+            break;
+        }
+        case TopPayload_jP_PRESENT:
+            dst->payload.u.jP = src->payload.u.jP;
+            break;
+        case TopPayload_ftyp_PRESENT:
+            dst->payload.u.ftyp = src->payload.u.ftyp;
+            break;
+        case TopPayload_rreq_PRESENT:
+            dst->payload.u.rreq = src->payload.u.rreq;
+            break;
+        case TopPayload_jp2h_PRESENT:
+            dst->payload.u.jp2h = src->payload.u.jp2h;
+            break;
+        case TopPayload_dtbl_PRESENT:
+            dst->payload.u.dtbl = src->payload.u.dtbl;
+            break;
+        case TopPayload_ftbl_PRESENT:
+            dst->payload.u.ftbl = src->payload.u.ftbl;
+            break;
+        default:
+            *dst = *src;
+            break;
+    }
+}
+
+static void copy_family(Jp2Family *dst, const Jp2Family *src) {
+    int i;
+    int prev = dst->boxes.nCount;
+    dst->boxes.nCount = src->boxes.nCount;
+    for (i = 0; i < src->boxes.nCount; ++i)
+        copy_top_box(&dst->boxes.arr[i], &src->boxes.arr[i]);
+    if (prev > src->boxes.nCount)
+        memset(dst->boxes.arr + src->boxes.nCount, 0,
+               (size_t) (prev - src->boxes.nCount) * sizeof dst->boxes.arr[0]);
+}
+
 static void run_base(Base base, const char *companions) {
     Bytes valid = encode_family(base.file, 1);
     char name[256];
@@ -5960,7 +6020,7 @@ static void run_base(Base base, const char *companions) {
             Bytes m;
             if (fm->needs_precincts != has_precincts) continue;
             if (fm->only_kind && fm->only_kind != (int) base.kind) continue;
-            *work = *base.file;
+            copy_family(work, base.file);
             fm->set(work, base.jp2c_box, fm->value);
             sync_headers(work);
             m = encode_family(work, 0);
@@ -5974,7 +6034,7 @@ static void run_base(Base base, const char *companions) {
             Bytes m;
             if (rm->only_kind && rm->only_kind != (int) base.kind) continue;
             if (rm->needs_precincts != has_precincts) continue;
-            *work = *base.file;
+            copy_family(work, base.file);
             wire_patch = NULL;
             retypes = 0;
             rm->apply(work, base.jp2c_box);
@@ -5994,7 +6054,7 @@ static void run_base(Base base, const char *companions) {
             const RuleMutant *rm = &header_mutants[i];
             Bytes m;
             if (rm->only_kind != (int) base.kind || has_precincts) continue;
-            *work = *base.file;
+            copy_family(work, base.file);
             wire_patch = NULL;
             retypes = 0;
             rm->apply(work, base.jp2c_box);
@@ -6013,7 +6073,7 @@ static void run_base(Base base, const char *companions) {
         for (i = 0; i < sizeof linked_rule_mutants / sizeof *linked_rule_mutants; ++i) {
             const RuleMutant *rm = &linked_rule_mutants[i];
             Bytes m;
-            *work = *base.file;
+            copy_family(work, base.file);
             wire_patch = NULL;
             retypes = 0;
             rm->apply(work, -1);

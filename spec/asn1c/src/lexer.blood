@@ -1,0 +1,283 @@
+namespace asn1c
+
+@derive(Eq, Show)
+pub enum TokenKind {
+    Ident(str)
+    Int(IntVal)
+    BitStr(str)
+    HexStr(str)
+    Assign
+    DotDot
+    Ellipsis
+    Dot
+    Comma
+    Semi
+    Colon
+    Pipe
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LAngle
+    RAngle
+    EqEq
+    BangEq
+    Le
+    Ge
+    Bang
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub line: u64
+    pub col: u64
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn parse_u64_digits(file: str, line: u64, col: u64, text: str) -> u64 fails { CompileError } {
+    let val = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail fail_at(file, line, col, "integer literal out of range: $text")
+        },
+    }
+    val
+}
+
+priv fn parse_neg_i64(file: str, line: u64, col: u64, text: str) -> i64 fails { CompileError } {
+    let val = std.num.parse_i64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail fail_at(file, line, col, "negative integer literal out of range: $text")
+        },
+    }
+    val
+}
+
+pub fn tokenize(file: str, src: str) -> Vec<Token> fails { CompileError } {
+    let out: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while i < n {
+        let b = src.byte(i)
+
+        // Whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comment: `--` to end of line
+        if b == '-' && i + 1 < n && src.byte(i + 1) == '-' {
+            i += 2
+            col += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+
+        let start_line = line
+        let start_col = col
+
+        // Negative integer literal: `-` followed by digit
+        if b == '-' && i + 1 < n && is_digit(src.byte(i + 1)) {
+            let start = i
+            i += 1
+            col += 1
+            while i < n && is_digit(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let raw = src[start..i].clone()
+            let v = parse_neg_i64(file, start_line, start_col, raw)?
+            out.push(Token { kind: .Int(IntVal.from_i64(v)), line: start_line, col: start_col })
+            continue
+        }
+
+        // Unsigned integer literal
+        if is_digit(b) {
+            let start = i
+            while i < n && is_digit(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let raw = src[start..i].clone()
+            let v = parse_u64_digits(file, start_line, start_col, raw)?
+            out.push(Token { kind: .Int(.NonNeg(v)), line: start_line, col: start_col })
+            continue
+        }
+
+        // Identifier (allows internal single hyphens like `Siz-Profile`, `present-when`)
+        if is_alpha(b) {
+            let start = i
+            while i < n {
+                let c = src.byte(i)
+                if is_alnum(c) {
+                    i += 1
+                    col += 1
+                } else if c == '-' && i + 1 < n && is_alnum(src.byte(i + 1)) {
+                    i += 1
+                    col += 1
+                } else {
+                    break
+                }
+            }
+            let text = src[start..i].clone()
+            out.push(Token { kind: .Ident(move text), line: start_line, col: start_col })
+            continue
+        }
+
+        // Bit or Hex string: '0101'B or 'FFD9'H
+        if b == '\'' {
+            i += 1
+            col += 1
+            let start = i
+            while i < n && src.byte(i) != '\'' {
+                if src.byte(i) == '\n' {
+                    fail fail_at(file, start_line, start_col, "unterminated bit/hex string")
+                }
+                i += 1
+                col += 1
+            }
+            if i >= n {
+                fail fail_at(file, start_line, start_col, "unterminated bit/hex string")
+            }
+            let body = src[start..i].clone()
+            i += 1
+            col += 1
+            if i >= n {
+                fail fail_at(file, start_line, start_col, "expected 'B' or 'H' after string literal")
+            }
+            let suffix = src.byte(i)
+            i += 1
+            col += 1
+            if suffix == 'B' {
+                if body.is_empty() {
+                    fail fail_at(file, start_line, start_col, "empty bit string literal")
+                }
+                for bi in 0..body.len() {
+                    let ch = body.byte(bi)
+                    if ch != '0' && ch != '1' {
+                        fail fail_at(file, start_line, start_col, "invalid bit string literal '$body'B")
+                    }
+                }
+                out.push(Token { kind: .BitStr(move body), line: start_line, col: start_col })
+            } else if suffix == 'H' {
+                if body.is_empty() || (body.len() % 2) != 0 {
+                    fail fail_at(file, start_line, start_col, "hex string literal '$body'H must have a non-zero even number of hex digits")
+                }
+                for bi in 0..body.len() {
+                    let ch = body.byte(bi)
+                    let is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+                    if !is_hex {
+                        fail fail_at(file, start_line, start_col, "invalid hex string literal '$body'H")
+                    }
+                }
+                out.push(Token { kind: .HexStr(move body), line: start_line, col: start_col })
+            } else {
+                fail fail_at(file, start_line, start_col, "expected 'B' or 'H' suffix on literal")
+            }
+            continue
+        }
+
+        // Multi-char operators
+        if b == ':' && i + 2 < n && src.byte(i + 1) == ':' && src.byte(i + 2) == '=' {
+            out.push(Token { kind: .Assign, line: start_line, col: start_col })
+            i += 3
+            col += 3
+            continue
+        }
+        if b == '.' && i + 2 < n && src.byte(i + 1) == '.' && src.byte(i + 2) == '.' {
+            out.push(Token { kind: .Ellipsis, line: start_line, col: start_col })
+            i += 3
+            col += 3
+            continue
+        }
+        if b == '.' && i + 1 < n && src.byte(i + 1) == '.' {
+            out.push(Token { kind: .DotDot, line: start_line, col: start_col })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '=' && i + 1 < n && src.byte(i + 1) == '=' {
+            out.push(Token { kind: .EqEq, line: start_line, col: start_col })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '!' && i + 1 < n && src.byte(i + 1) == '=' {
+            out.push(Token { kind: .BangEq, line: start_line, col: start_col })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '<' && i + 1 < n && src.byte(i + 1) == '=' {
+            out.push(Token { kind: .Le, line: start_line, col: start_col })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '>' && i + 1 < n && src.byte(i + 1) == '=' {
+            out.push(Token { kind: .Ge, line: start_line, col: start_col })
+            i += 2
+            col += 2
+            continue
+        }
+
+        // Single-char punctuation
+        let kind: Option<TokenKind> = match b {
+            '.' => .Some(.Dot),
+            ',' => .Some(.Comma),
+            ';' => .Some(.Semi),
+            ':' => .Some(.Colon),
+            '|' => .Some(.Pipe),
+            '(' => .Some(.LParen),
+            ')' => .Some(.RParen),
+            '{' => .Some(.LBrace),
+            '}' => .Some(.RBrace),
+            '[' => .Some(.LBracket),
+            ']' => .Some(.RBracket),
+            '<' => .Some(.LAngle),
+            '>' => .Some(.RAngle),
+            '!' => .Some(.Bang),
+            _ => .None,
+        }
+        match kind {
+            .Some(k) => {
+                out.push(Token { kind: move k, line: start_line, col: start_col })
+                i += 1
+                col += 1
+            },
+            .None => {
+                fail fail_at(file, start_line, start_col, "unexpected byte $b")
+            },
+        }
+    }
+
+    out.push(Token { kind: .Eof, line, col })
+    out
+}

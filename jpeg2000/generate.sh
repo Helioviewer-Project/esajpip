@@ -1,27 +1,32 @@
 #!/bin/sh
 # Regenerates generated/ from the model in spec/: only the reader/writer
-# types (asn1scc -icdPdus, the `pdus` list below) and what they depend on.
-# A type the reader or writer needs must be added to `pdus`. The modules
-# are those of spec/modules, in its order.
+# types (the `pdus` list below) and what they depend on. A type the reader or
+# writer needs must be added to `pdus`. The modules are those of spec/modules,
+# in its order.
 #
-# The compiler is the pinned build from spec/build-asn1scc.sh. By default it
-# runs in its Docker image (ASN1SCC_IMAGE, default esajpip-asn1scc). Set
-# ASN1SCC to run a copy of that unmodified upstream build
-# directly with a compatible .NET 10 runtime, as in
-#   ASN1SCC="dotnet $HOME/jhv/asn1scc-bin/asn1scc/asn1scc.dll"
+# By default this runs the Blood compiler in spec/asn1c/ (requires `blood` in
+# PATH, or set ASN1C to a prebuilt asn1c binary). Pass --asn1scc (or set
+# ASN1SCC) to run the upstream asn1scc oracle via Docker or .NET 10 instead.
 #
 # With --check it only compares: it fails if generated/ is not what the
-# compiler makes of the model. spec/check-model.sh runs it so, always with
-# the Docker image it builds the corpus with.
+# compiler makes of the model.
 
 set -eu
 
 check=0
-case "${1:-}" in
-    --check) check=1 ;;
-    "") ;;
-    *) echo "usage: $0 [--check]" >&2; exit 2 ;;
-esac
+backend=blood
+if [ -n "${ASN1SCC:-}" ] || [ -n "${ASN1SCC_IMAGE:-}" ]; then
+    backend=asn1scc
+fi
+
+for arg in "$@"; do
+    case "$arg" in
+        --check) check=1 ;;
+        --blood) backend=blood ;;
+        --asn1scc) backend=asn1scc ;;
+        *) echo "usage: $0 [--check] [--blood | --asn1scc]" >&2; exit 2 ;;
+    esac
+done
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 image=${ASN1SCC_IMAGE:-esajpip-asn1scc}
@@ -48,20 +53,32 @@ temporary=$(mktemp -d "${TMPDIR:-/tmp}/hv-generated.XXXXXX")
 trap 'rm -rf "$temporary"' EXIT
 trap 'exit 1' HUP INT TERM
 
-files=
-for m in $models; do
-    files="$files spec/$m.asn1 spec/$m.acn"
-done
-
-if [ -n "${ASN1SCC:-}" ]; then
-    (cd "$repo" && $ASN1SCC -c -ACN --acn-v2 --field-prefix AUTO \
-        -icdPdus "$pdus" -o "$temporary" $files) > "$temporary/asn1scc.log" 2>&1 ||
-        { cat "$temporary/asn1scc.log" >&2; exit 1; }
+if [ "$backend" = blood ]; then
+    if [ -n "${ASN1C:-}" ]; then
+        asn1c_bin=$ASN1C
+    else
+        asn1c_bin=$temporary/asn1c
+        (cd "$repo/spec/asn1c" && blood build asn1c.main -o "$asn1c_bin") > "$temporary/asn1c.log" 2>&1 ||
+            { cat "$temporary/asn1c.log" >&2; exit 1; }
+    fi
+    "$asn1c_bin" emit-c "$repo/spec" "$temporary" "$pdus" > "$temporary/emit.log" 2>&1 ||
+        { cat "$temporary/emit.log" >&2; exit 1; }
 else
-    docker run --rm -v "$repo:/project:ro" -v "$temporary:/output" -w /project \
-        "$image" -c -ACN --acn-v2 --field-prefix AUTO -icdPdus "$pdus" \
-        -o /output $files > "$temporary/asn1scc.log" 2>&1 ||
-        { cat "$temporary/asn1scc.log" >&2; exit 1; }
+    files=
+    for m in $models; do
+        files="$files spec/$m.asn1 spec/$m.acn"
+    done
+
+    if [ -n "${ASN1SCC:-}" ]; then
+        (cd "$repo" && $ASN1SCC -c -ACN --acn-v2 --field-prefix AUTO \
+            -icdPdus "$pdus" -o "$temporary" $files) > "$temporary/asn1scc.log" 2>&1 ||
+            { cat "$temporary/asn1scc.log" >&2; exit 1; }
+    else
+        docker run --rm -v "$repo:/project:ro" -v "$temporary:/output" -w /project \
+            "$image" -c -ACN --acn-v2 --field-prefix AUTO -icdPdus "$pdus" \
+            -o /output $files > "$temporary/asn1scc.log" 2>&1 ||
+            { cat "$temporary/asn1scc.log" >&2; exit 1; }
+    fi
 fi
 
 if [ "$check" = 1 ]; then

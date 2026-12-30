@@ -1,15 +1,17 @@
 #!/bin/sh
 # check-model.sh: checks the model in spec/ against the code that restates
-# it, then generates the complete model with the pinned asn1scc, builds it
-# as strict C11 with AddressSanitizer and UndefinedBehaviorSanitizer, and
-# runs the corpus harness, which fails on any vector whose label or reason
-# is not the one its mutant expects, and then harness/writers.c, which
-# labels the files jpeg2000's writer writes from the corpus (hv_rewrite,
-# hv_transcode, hv_merge). Last, OpenJPEG's opj_decompress (on the host,
-# or OPJ_DECOMPRESS) decodes every standard-valid vector, but those on a
-# limit of OpenJPEG's the script lists.
+# it, then generates the complete model with spec/asn1c (Blood, default) or
+# the pinned asn1scc Docker oracle (--asn1scc), builds it as strict C11 with
+# AddressSanitizer and UndefinedBehaviorSanitizer, and runs the corpus
+# harness, which fails on any vector whose label or reason is not the one
+# its mutant expects, and then harness/writers.c, which labels the files
+# jpeg2000's writer writes from the corpus (hv_rewrite, hv_transcode,
+# hv_merge). Last, OpenJPEG's opj_decompress (on the host, or
+# OPJ_DECOMPRESS) decodes every standard-valid vector, but those on a limit
+# of OpenJPEG's the script lists.
 #
-#   ASN1SCC_IMAGE=image [OPJ_DECOMPRESS=path] spec/check-model.sh [corpus-directory]
+#   [ASN1C=path] [OPJ_DECOMPRESS=path] spec/check-model.sh [--blood] [--vectors] [corpus-directory]
+#   ASN1SCC_IMAGE=image [OPJ_DECOMPRESS=path] spec/check-model.sh --asn1scc [--vectors] [corpus-directory]
 #   spec/check-model.sh --static
 #
 # The static checks (--static runs only these; they need sh, sed and awk):
@@ -34,9 +36,13 @@
 #   * the profile limits restated in C: the tile-part limit
 #     (HV_PROFILE_TILE_PARTS) and the dimension limit of the harness
 #     (PROFILE_MAX_DIMENSION, against SizFixed-Profile).
-# The compiler checks run jpeg2000/generate.sh --check with the same Docker
-# image as the corpus, whatever ASN1SCC says, so that jpeg2000/generated and the
-# corpus come from one compiler.
+# In --blood mode (default), jpeg2000/generate.sh --blood --check and the
+# whole-file corpus both run the same spec/asn1c binary so that
+# jpeg2000/generated and the corpus come from one compiler. In --asn1scc
+# mode, Docker asn1scc is used as an oracle for the whole-file corpus only
+# (jpeg2000/generated is checked in --blood mode). With --vectors, the run
+# stops after vectors.c and the duplicate-name check (skipping writers.c and
+# opj_decompress).
 #
 # Assumptions about the layout of the model files: a type assignment starts
 # at the beginning of a line with its name, and an ACN type's `{` is on the
@@ -48,15 +54,29 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 image=${ASN1SCC_IMAGE:-esajpip-asn1scc}
 
 usage() {
-    echo "usage: ASN1SCC_IMAGE=image $0 [corpus-directory]" >&2
+    echo "usage: $0 [--blood | --asn1scc] [--vectors] [corpus-directory]" >&2
     echo "       $0 --static" >&2
     exit 2
 }
 
 static=0
-if [ "${1:-}" = --static ]; then
-    static=1
-    shift
+vectors_only=0
+backend=blood
+if [ -n "${ASN1SCC_IMAGE:-}" ]; then
+    backend=asn1scc
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --static) static=1; shift ;;
+        --blood) backend=blood; shift ;;
+        --asn1scc) backend=asn1scc; shift ;;
+        --vectors) vectors_only=1; shift ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+done
+if [ "$static" = 1 ]; then
     [ "$#" -eq 0 ] || usage
 fi
 [ "$#" -le 1 ] || usage
@@ -545,9 +565,6 @@ echo "model: static checks passed"
 # ---------------------------------------------------------------------------
 # The compiler.
 # ---------------------------------------------------------------------------
-# jpeg2000/generated must be what this compiler makes of the model.
-ASN1SCC= ASN1SCC_IMAGE=$image sh "$repo/jpeg2000/generate.sh" --check
-
 generated=$temporary/generated
 mkdir "$generated"
 if [ "$#" -eq 1 ]; then
@@ -563,58 +580,209 @@ else
     mkdir "$corpus"
 fi
 
-files=
-for m in $modules; do
-    files="$files /project/spec/$m.asn1 /project/spec/$m.acn"
-done
-docker run --rm \
-    -v "$repo:/project:ro" \
-    -v "$generated:/output" \
-    "$image" \
-    -c -ACN --acn-v2 --field-prefix AUTO -o /output $files
+if [ "$backend" = blood ]; then
+    if [ -n "${ASN1C:-}" ]; then
+        asn1c_bin=$ASN1C
+    else
+        asn1c_bin=$temporary/asn1c
+        (cd "$repo/spec/asn1c" && blood build asn1c.main -o "$asn1c_bin") > "$temporary/asn1c.log" 2>&1 ||
+            { cat "$temporary/asn1c.log" >&2; exit 1; }
+    fi
+    "$asn1c_bin" check "$repo/spec"
+    # jpeg2000/generated and experimental/hv_walk_blood/j2k_wire must match this compiler.
+    ASN1C=$asn1c_bin sh "$repo/jpeg2000/generate.sh" --blood --check
+    if [ -x "$repo/experimental/hv_walk_blood/generate.sh" ] || [ -f "$repo/experimental/hv_walk_blood/generate.sh" ]; then
+        ASN1C=$asn1c_bin sh "$repo/experimental/hv_walk_blood/generate.sh" --check
+    fi
+    "$asn1c_bin" emit-c-all "$repo/spec" "$generated"
 
-docker run --rm --entrypoint sh \
-    -v "$repo:/project:ro" \
-    -v "$generated:/generated" \
-    -v "$corpus:/corpus" \
-    "$image" -c '
-        set -eu
+    cc -std=c11 -pedantic-errors -Wall -Wextra -Werror \
+        -O1 -g -fsanitize=address,undefined -I"$generated" -I"$repo" \
+        "$repo/spec/harness/vectors.c" \
+        "$repo/spec/harness/label.c" \
+        "$repo/spec/harness/crossfield.c" \
+        "$repo/spec/harness/mapping.c" \
+        "$repo/jpeg2000/hv_rules.c" \
+        "$repo/jpeg2000/hv_mapping.c" \
+        "$generated"/*.c \
+        -o "$temporary/vectors"
+    "$temporary/vectors" "$corpus"
+
+    # Also verify the Blood backend (`emit-blood-all`) builds lint-clean and
+    # round-trips every valid vector in the generated corpus.
+    blood_gen=$temporary/blood-generated
+    mkdir "$blood_gen"
+    "$asn1c_bin" emit-blood-all "$repo/spec" "$blood_gen"
+    cp "$repo/spec/harness/acn_maps.blood" "$blood_gen/src/acn_maps.blood"
+    printf '{"affine": ["j2k_wire.BitReader"]}\n' > "$blood_gen/blood-lint.json"
+    (cd "$blood_gen" && blood check && blood lint) || fail "emit-blood-all failed check/lint"
+    cat > "$blood_gen/src/corpus_verify_tests.blood" <<EOF_BLOOD_TEST
+namespace j2k_wire
+
+priv fn be32(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 24) | (b[off + 1].to_u64() << 16) | (b[off + 2].to_u64() << 8) | b[off + 3].to_u64()
+}
+
+priv fn detect_std_jpx(data: [u8], kind: str) -> bool {
+    let ext_jpx = kind == "jpx"
+    if data.len() < 12 { return ext_jpx }
+    if be32(data, 0) != 12 || be32(data, 4) != 0x6A502020 || be32(data, 8) != 0x0D0A870A { return ext_jpx }
+    if data.len() < 20 { return ext_jpx }
+    let l1 = be32(data, 12)
+    let t1 = be32(data, 16)
+    if t1 != 0x66747970 || l1 < 20 || l1 > data.len() - 12 || ((l1 - 8) % 4) != 0 { return ext_jpx }
+    be32(data, 20) == 0x6A707820
+}
+
+test "emitted Blood codecs round-trip all valid corpus vectors" {
+    provide { std.sys.Host } {
+        let dir = "$corpus"
+        let manifest = std.sys.Fs.read_text(std.path.join(dir, "manifest.tsv"))?
+        let lines = manifest.lines()
+        let count: u64 = 0
+        let rt: u64 = 0
+        for idx in 1..lines.len() {
+            let line = lines[idx].trim()
+            if line.is_empty() { continue }
+            let cols = line.split("\t")
+            let name = cols[0]
+            let kind = cols[1]
+            let std_label = cols[2]
+            let prof_label = cols[3]
+            let data = std.sys.Fs.read(std.path.join(dir, name))?
+            if std_label == "valid" {
+                let r = BitReader.from_slice(data.view_of())
+                if detect_std_jpx(data.view_of(), kind) {
+                    let v = Jp2Family_decode(mut r)?
+                    let w = BitWriter.with_capacity(data.len())
+                    Jp2Family_encode(v, mut w, CheckMode.Check)?
+                    let re = BitWriter.into_bytes(move w)
+                    let r2 = BitReader.from_slice(re.view_of())
+                    assert Jp2Family_decode(mut r2)? == v
+                } else {
+                    let v = Jp2File_decode(mut r)?
+                    let w = BitWriter.with_capacity(data.len())
+                    Jp2File_encode(v, mut w, CheckMode.Check)?
+                    let re = BitWriter.into_bytes(move w)
+                    let r2 = BitReader.from_slice(re.view_of())
+                    assert Jp2File_decode(mut r2)? == v
+                }
+                rt += 1
+            }
+            if prof_label == "valid" {
+                let r = BitReader.from_slice(data.view_of())
+                if kind == "jpx" {
+                    let v = JpxFile_Profile_decode(mut r)?
+                    let w = BitWriter.with_capacity(data.len())
+                    JpxFile_Profile_encode(v, mut w, CheckMode.Check)?
+                    let re = BitWriter.into_bytes(move w)
+                    let r2 = BitReader.from_slice(re.view_of())
+                    assert JpxFile_Profile_decode(mut r2)? == v
+                } else {
+                    let v = Jp2File_Profile_decode(mut r)?
+                    let w = BitWriter.with_capacity(data.len())
+                    Jp2File_Profile_encode(v, mut w, CheckMode.Check)?
+                    let re = BitWriter.into_bytes(move w)
+                    let r2 = BitReader.from_slice(re.view_of())
+                    assert Jp2File_Profile_decode(mut r2)? == v
+                }
+                rt += 1
+            }
+            count += 1
+        }
+        assert count > 0 && rt > 0
+    }
+}
+EOF_BLOOD_TEST
+    (cd "$blood_gen" && blood test) || fail "emit-blood-all corpus verification failed"
+    echo "model: emitted Blood package checks, lints, and round-trips corpus cleanly"
+
+    if [ "$vectors_only" = 0 ]; then
         cc -std=c11 -pedantic-errors -Wall -Wextra -Werror \
-            -O1 -g -fsanitize=address,undefined -I/generated -I/project \
-            /project/spec/harness/vectors.c \
-            /project/spec/harness/label.c \
-            /project/spec/harness/crossfield.c \
-            /project/spec/harness/mapping.c \
-            /project/jpeg2000/hv_rules.c \
-            /project/jpeg2000/hv_mapping.c \
-            /generated/*.c \
-            -o /tmp/vectors
-        /tmp/vectors /corpus
-        cc -std=c11 -pedantic-errors -Wall -Wextra -Werror \
-            -O1 -g -fsanitize=address,undefined -I/generated -I/project \
-            /project/spec/harness/writers.c \
-            /project/spec/harness/label.c \
-            /project/spec/harness/crossfield.c \
-            /project/spec/harness/mapping.c \
-            /project/jpeg2000/hv_error.c \
-            /project/jpeg2000/hv_geometry.c /project/jpeg2000/hv_mapping.c \
-            /project/jpeg2000/hv_reader.c /project/jpeg2000/hv_rewrite.c \
-            /project/jpeg2000/hv_rules.c /project/jpeg2000/hv_served.c \
-            /project/jpeg2000/hv_writer.c \
-            /project/transcode/transcode_file.c \
-            /project/transcode/transcode.c \
-            /project/transcode/tier2.c \
-            /project/merge/merge.c \
-            /generated/*.c \
-            -o /tmp/writers
-        /tmp/writers /corpus
-    '
+            -O1 -g -fsanitize=address,undefined -I"$generated" -I"$repo" \
+            "$repo/spec/harness/writers.c" \
+            "$repo/spec/harness/label.c" \
+            "$repo/spec/harness/crossfield.c" \
+            "$repo/spec/harness/mapping.c" \
+            "$repo/jpeg2000/hv_error.c" \
+            "$repo/jpeg2000/hv_geometry.c" "$repo/jpeg2000/hv_mapping.c" \
+            "$repo/jpeg2000/hv_reader.c" "$repo/jpeg2000/hv_rewrite.c" \
+            "$repo/jpeg2000/hv_rules.c" "$repo/jpeg2000/hv_served.c" \
+            "$repo/jpeg2000/hv_writer.c" \
+            "$repo/transcode/transcode_file.c" \
+            "$repo/transcode/transcode.c" \
+            "$repo/transcode/tier2.c" \
+            "$repo/merge/merge.c" \
+            "$generated"/*.c \
+            -o "$temporary/writers"
+        "$temporary/writers" "$corpus"
+    fi
+else
+    files=
+    for m in $modules; do
+        files="$files /project/spec/$m.asn1 /project/spec/$m.acn"
+    done
+    docker run --rm \
+        -v "$repo:/project:ro" \
+        -v "$generated:/output" \
+        "$image" \
+        -c -ACN --acn-v2 --field-prefix AUTO -o /output $files
+
+    docker run --rm --entrypoint sh \
+        -v "$repo:/project:ro" \
+        -v "$generated:/generated" \
+        -v "$corpus:/corpus" \
+        -e "VECTORS_ONLY=$vectors_only" \
+        "$image" -c '
+            set -eu
+            cc -std=c11 -pedantic-errors -Wall -Wextra -Werror \
+                -O1 -g -fsanitize=address,undefined -I/generated -I/project \
+                /project/spec/harness/vectors.c \
+                /project/spec/harness/label.c \
+                /project/spec/harness/crossfield.c \
+                /project/spec/harness/mapping.c \
+                /project/jpeg2000/hv_rules.c \
+                /project/jpeg2000/hv_mapping.c \
+                /generated/*.c \
+                -o /tmp/vectors
+            /tmp/vectors /corpus
+            if [ "$VECTORS_ONLY" = 0 ]; then
+                cc -std=c11 -pedantic-errors -Wall -Wextra -Werror \
+                    -O1 -g -fsanitize=address,undefined -I/generated -I/project \
+                    /project/spec/harness/writers.c \
+                    /project/spec/harness/label.c \
+                    /project/spec/harness/crossfield.c \
+                    /project/spec/harness/mapping.c \
+                    /project/jpeg2000/hv_error.c \
+                    /project/jpeg2000/hv_geometry.c /project/jpeg2000/hv_mapping.c \
+                    /project/jpeg2000/hv_reader.c /project/jpeg2000/hv_rewrite.c \
+                    /project/jpeg2000/hv_rules.c /project/jpeg2000/hv_served.c \
+                    /project/jpeg2000/hv_writer.c \
+                    /project/transcode/transcode_file.c \
+                    /project/transcode/transcode.c \
+                    /project/transcode/tier2.c \
+                    /project/merge/merge.c \
+                    /generated/*.c \
+                    -o /tmp/writers
+                /tmp/writers /corpus
+            fi
+        '
+fi
 
 duplicates=$(cut -f1 "$corpus/manifest.tsv" | sort | uniq -d)
 if [ -n "$duplicates" ]; then
     echo "duplicate vector names:" >&2
     echo "$duplicates" >&2
     exit 1
+fi
+
+if [ "$vectors_only" = 1 ]; then
+    echo "model: generated C compiles cleanly as strict C11"
+    echo "model: corpus labels and reasons agree with all mutant expectations"
+    if [ "$#" -eq 1 ]; then
+        echo "model: corpus retained in $corpus"
+    fi
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------

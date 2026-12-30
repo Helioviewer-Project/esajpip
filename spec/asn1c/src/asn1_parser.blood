@@ -1,0 +1,334 @@
+namespace asn1c
+
+priv struct Parser {
+    file: str
+    toks: Vec<Token>
+    pos: u64
+}
+
+priv fn Parser.new(file: str, move toks: Vec<Token>) -> Parser {
+    Parser { file: file.clone(), toks, pos: 0 }
+}
+
+priv fn Parser.peek_line(p: Parser) -> u64 {
+    p.toks[p.pos].line
+}
+
+priv fn Parser.peek_col(p: Parser) -> u64 {
+    p.toks[p.pos].col
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let idx = p.pos
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    p.toks[idx].clone()
+}
+
+priv fn Parser.err(p: Parser, msg: str) -> CompileError {
+    fail_at(p.file, p.peek_line(), p.peek_col(), msg)
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    match p.toks[p.pos].kind {
+        .Ident(s) => s == kw,
+        _ => false,
+    }
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: str) fails { CompileError } {
+    if !p.eat_kw(kw) {
+        fail p.err("expected keyword '$kw'")
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { CompileError } {
+    let tok = p.advance()
+    match tok.kind {
+        .Ident(s) => s.clone(),
+        _ => fail fail_at(p.file, tok.line, tok.col, "expected identifier"),
+    }
+}
+
+priv fn Parser.expect_int(mut p: Parser) -> IntVal fails { CompileError } {
+    let tok = p.advance()
+    match tok.kind {
+        .Int(v) => v,
+        _ => fail fail_at(p.file, tok.line, tok.col, "expected integer"),
+    }
+}
+
+priv fn Parser.eat_kind(mut p: Parser, want: TokenKind) -> bool {
+    if p.toks[p.pos].kind == want {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect_kind(mut p: Parser, want: TokenKind, label: str) fails { CompileError } {
+    if !p.eat_kind(want) {
+        fail p.err("expected $label")
+    }
+}
+
+priv fn parse_int_ranges(mut p: Parser) -> Vec<IntRange> fails { CompileError } {
+    let ranges: Vec<IntRange> = []
+    loop {
+        let lo = p.expect_int()?
+        let hi = if p.eat_kind(.DotDot) {
+            p.expect_int()?
+        } else {
+            lo
+        }
+        if IntVal.lt(hi, lo) {
+            fail p.err("range upper bound is less than lower bound")
+        }
+        ranges.push(IntRange { lo, hi })
+        if !p.eat_kind(.Pipe) {
+            break
+        }
+    }
+    ranges
+}
+
+priv fn parse_field_constraint(mut p: Parser) -> FieldConstraint fails { CompileError } {
+    p.expect_kind(.LParen, "'('")?
+    let res = if p.eat_kw("WITH") {
+        p.expect_kw("COMPONENT")?
+        p.expect_kind(.LParen, "'('")?
+        let tname = p.expect_ident()?
+        p.expect_kind(.RParen, "')'")?
+        .WithComponentType(move tname)
+    } else if p.eat_kw("SIZE") {
+        p.expect_kind(.LParen, "'('")?
+        let rs = parse_int_ranges(mut p)?
+        p.expect_kind(.RParen, "')'")?
+        .Size(move rs)
+    } else if p.eat_kw("TRUE") {
+        .BoolVal(true)
+    } else if p.eat_kw("FALSE") {
+        .BoolVal(false)
+    } else {
+        match p.toks[p.pos].kind {
+            .Int(_) => {
+                let rs = parse_int_ranges(mut p)?
+                .IntRanges(move rs)
+            },
+            .Ident(_) => {
+                let tname = p.expect_ident()?
+                .TypeRef(move tname)
+            },
+            _ => fail p.err("expected field constraint"),
+        }
+    }
+    p.expect_kind(.RParen, "')'")?
+    res
+}
+
+priv fn parse_with_components_alt(mut p: Parser) -> WithComponentsAlt fails { CompileError } {
+    p.expect_kw("WITH")?
+    p.expect_kw("COMPONENTS")?
+    p.expect_kind(.LBrace, "'{'")?
+    let partial = false
+    let items: Vec<ComponentConstraint> = []
+    if p.eat_kind(.Ellipsis) {
+        partial = true
+        let _ = p.eat_kind(.Comma)
+    }
+    while !(p.toks[p.pos].kind is .RBrace) {
+        let line = p.peek_line()
+        let field = p.expect_ident()?
+        let constraint = parse_field_constraint(mut p)?
+        items.push(ComponentConstraint { field: move field, constraint: move constraint, line })
+        if !p.eat_kind(.Comma) {
+            break
+        }
+    }
+    p.expect_kind(.RBrace, "'}'")?
+    WithComponentsAlt { partial, items: move items }
+}
+
+priv fn parse_with_components_list(mut p: Parser) -> Vec<WithComponentsAlt> fails { CompileError } {
+    let alts: Vec<WithComponentsAlt> = []
+    if !p.eat_kind(.LParen) {
+        return alts
+    }
+    loop {
+        let alt = parse_with_components_alt(mut p)?
+        alts.push(move alt)
+        if !p.eat_kind(.Pipe) {
+            break
+        }
+    }
+    p.expect_kind(.RParen, "')'")?
+    alts
+}
+
+priv fn parse_asn1_type(mut p: Parser) -> Asn1Type fails { CompileError } {
+    if p.eat_kw("INTEGER") {
+        let ranges: Vec<IntRange> = []
+        if p.eat_kind(.LParen) {
+            ranges = parse_int_ranges(mut p)?
+            p.expect_kind(.RParen, "')'")?
+        }
+        return .Integer { ranges: move ranges }
+    }
+
+    if p.eat_kw("BOOLEAN") {
+        return .Boolean
+    }
+
+    if p.eat_kw("NULL") {
+        return .Null
+    }
+
+    if p.eat_kw("OCTET") {
+        p.expect_kw("STRING")?
+        let size: Option<Vec<IntRange>> = .None
+        let containing: Option<str> = .None
+        if p.eat_kind(.LParen) {
+            if p.eat_kw("SIZE") {
+                p.expect_kind(.LParen, "'('")?
+                let rs = parse_int_ranges(mut p)?
+                p.expect_kind(.RParen, "')'")?
+                size = .Some(move rs)
+            } else if p.eat_kw("CONTAINING") {
+                let target = p.expect_ident()?
+                containing = .Some(move target)
+            } else {
+                fail p.err("expected SIZE or CONTAINING in OCTET STRING constraint")
+            }
+            p.expect_kind(.RParen, "')'")?
+        }
+        return .OctetString { size: move size, containing: move containing }
+    }
+
+    if p.eat_kw("IA5String") {
+        let size: Option<Vec<IntRange>> = .None
+        if p.eat_kind(.LParen) {
+            p.expect_kw("SIZE")?
+            p.expect_kind(.LParen, "'('")?
+            let rs = parse_int_ranges(mut p)?
+            p.expect_kind(.RParen, "')'")?
+            p.expect_kind(.RParen, "')'")?
+            size = .Some(move rs)
+        }
+        return .Ia5String { size: move size }
+    }
+
+    if p.eat_kw("SEQUENCE") {
+        if p.eat_kind(.LParen) {
+            p.expect_kw("SIZE")?
+            p.expect_kind(.LParen, "'('")?
+            let rs = parse_int_ranges(mut p)?
+            p.expect_kind(.RParen, "')'")?
+            p.expect_kind(.RParen, "')'")?
+            p.expect_kw("OF")?
+            let elem = parse_asn1_type(mut p)?
+            return .SequenceOf { size: .Some(move rs), elem: move elem }
+        }
+        if p.eat_kw("OF") {
+            let elem = parse_asn1_type(mut p)?
+            return .SequenceOf { size: .None, elem: move elem }
+        }
+        p.expect_kind(.LBrace, "'{'")?
+        let fields: Vec<Asn1Field> = []
+        while !(p.toks[p.pos].kind is .RBrace) {
+            let line = p.peek_line()
+            let fname = p.expect_ident()?
+            let fty = parse_asn1_type(mut p)?
+            let optional = p.eat_kw("OPTIONAL")
+            fields.push(Asn1Field { name: move fname, ty: move fty, optional, line })
+            if !p.eat_kind(.Comma) {
+                break
+            }
+        }
+        p.expect_kind(.RBrace, "'}'")?
+        let wc = parse_with_components_list(mut p)?
+        return .Sequence { fields: move fields, with_components: move wc }
+    }
+
+    if p.eat_kw("CHOICE") {
+        p.expect_kind(.LBrace, "'{'")?
+        let alts: Vec<ChoiceAlt> = []
+        while !(p.toks[p.pos].kind is .RBrace) {
+            let line = p.peek_line()
+            let aname = p.expect_ident()?
+            let aty = parse_asn1_type(mut p)?
+            alts.push(ChoiceAlt { name: move aname, ty: move aty, line })
+            if !p.eat_kind(.Comma) {
+                break
+            }
+        }
+        p.expect_kind(.RBrace, "'}'")?
+        return .Choice { alts: move alts }
+    }
+
+    let tname = p.expect_ident()?
+    let wc = parse_with_components_list(mut p)?
+    .Ref { name: move tname, with_components: move wc }
+}
+
+pub fn parse_asn1(file: str, src: str) -> Asn1Module fails { CompileError } {
+    let toks = tokenize(file, src)?
+    let p = Parser.new(file, move toks)
+
+    let mod_name = p.expect_ident()?
+    p.expect_kw("DEFINITIONS")?
+    if p.eat_kw("AUTOMATIC") {
+        p.expect_kw("TAGS")?
+    }
+    p.expect_kind(.Assign, "'::='")?
+    p.expect_kw("BEGIN")?
+
+    if p.eat_kw("EXPORTS") {
+        p.expect_kw("ALL")?
+        p.expect_kind(.Semi, "';'")?
+    }
+
+    let imports: Vec<ImportGroup> = []
+    if p.eat_kw("IMPORTS") {
+        while !(p.toks[p.pos].kind is .Semi) {
+            let line = p.peek_line()
+            let names: Vec<str> = []
+            loop {
+                let n = p.expect_ident()?
+                names.push(move n)
+                if !p.eat_kind(.Comma) {
+                    break
+                }
+            }
+            p.expect_kw("FROM")?
+            let from_mod = p.expect_ident()?
+            imports.push(ImportGroup { names: move names, from_module: move from_mod, line })
+        }
+        p.expect_kind(.Semi, "';'")?
+    }
+
+    let defs: Vec<Asn1TypeDef> = []
+    while !p.is_kw("END") {
+        if p.toks[p.pos].kind is .Eof {
+            fail p.err("unexpected EOF before END")
+        }
+        let line = p.peek_line()
+        let name = p.expect_ident()?
+        p.expect_kind(.Assign, "'::='")?
+        let body = parse_asn1_type(mut p)?
+        defs.push(Asn1TypeDef { name: move name, body: move body, line })
+    }
+    p.expect_kw("END")?
+
+    Asn1Module { file: file.clone(), name: move mod_name, imports: move imports, defs: move defs }
+}

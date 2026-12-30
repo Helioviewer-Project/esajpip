@@ -1,0 +1,1846 @@
+namespace asn1c
+
+// ============================================================================
+// Blood backend over the lowered, backend-neutral wire IR (`LoweredProgram`).
+//
+// Emits a self-contained Blood package:
+//   - package.blood          (minimal manifest)
+//   - src/asn1rt.blood       (bit-exact BitWriter, BitReader, CodecError)
+//   - src/<module>.blood     (structs, enums, defaults, validators, ACN codecs)
+//
+// External ACN mapping functions (e.g. `lxxx_encode`, `lxxx_decode`,
+// `boxtype_decode`) are resolved as sibling functions in the same package
+// namespace (`j2k_wire`), so callers supply `src/acn_maps.blood` with zero
+// FFI or boilerplate.
+// ============================================================================
+
+priv fn b_push(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte('\n')
+}
+
+priv fn b_type_ident(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn b_file_slug(slug: str) -> str {
+    slug.replace("-", "_")
+}
+
+priv fn b_is_keyword(name: str) -> bool {
+    name == "as" || name == "break" || name == "const" || name == "continue" ||
+    name == "defer" || name == "else" || name == "ensures" || name == "enum" ||
+    name == "errdefer" || name == "fail" || name == "fails" || name == "false" ||
+    name == "fn" || name == "for" || name == "if" || name == "impl" ||
+    name == "in" || name == "is" || name == "layer" || name == "let" ||
+    name == "linear" || name == "loop" || name == "match" || name == "move" ||
+    name == "mut" || name == "namespace" || name == "needs" || name == "priv" ||
+    name == "provide" || name == "pub" || name == "recur" || name == "region" ||
+    name == "requires" || name == "return" || name == "Self" || name == "self" ||
+    name == "struct" || name == "test" || name == "trait" || name == "true" ||
+    name == "try" || name == "type" || name == "view" || name == "where" ||
+    name == "while"
+}
+
+priv fn b_is_reserved_type(name: str) -> bool {
+    name == "Vec" || name == "Option" || name == "Result" || name == "Map" ||
+    name == "Set" || name == "Ordering" || name == "Box" || name == "Self" ||
+    name == "BitWriter" || name == "BitReader" || name == "CheckMode" ||
+    name == "CodecError"
+}
+
+priv fn b_raw_ident(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn b_ident(name: str) -> str {
+    let clean = b_raw_ident(name)
+    if b_is_keyword(clean) {
+        "r#$clean"
+    } else {
+        clean
+    }
+}
+
+priv fn b_variant_name(alt_name: str) -> str {
+    let clean = alt_name.replace("-", "_")
+    if clean.is_empty() {
+        return "Alt"
+    }
+    let b0 = clean.byte(0)
+    if b0 >= 'a' && b0 <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(clean.len())
+        out.push_byte(b0 - 32)
+        for i in 1..clean.len() {
+            out.push_byte(clean.byte(i))
+        }
+        out.to_str() catch { std.Malformed { .. } => clean }
+    } else {
+        clean
+    }
+}
+
+/// Resolve the concrete Blood representation type of `prog.types[idx]`.
+/// Primitives and aliases map directly to native Blood types (`u64`, `i64`,
+/// `bool`, `()`, `Vec<u8>`, or the aliased struct/enum) so profile subtypes
+/// operate directly on their base structs without wrapper conversions.
+priv fn b_repr_type(prog: LoweredProgram, idx: u64) -> str {
+    let t = prog.types[idx]
+    match t.decl {
+        .Int { signed, .. } => if signed { "i64" } else { "u64" },
+        .Bool => "bool",
+        .Null => "()",
+        .FixedBytes | .VarBytes => "Vec<u8>",
+        .Alias { base_idx, .. } => b_repr_type(prog, base_idx),
+        .Seq | .Choice => b_type_ident(t.name),
+    }
+}
+
+/// Estimated byte size if `prog.types[idx]` is bitwise-Copy and <= 64 bytes
+/// (matching Blood's `large_copy_struct` threshold so generated code passes
+/// `blood lint` with zero findings).
+priv fn b_copy_size_bytes(prog: LoweredProgram, idx: u64) -> Option<u64> {
+    let t = prog.types[idx]
+    match t.decl {
+        .Int => .Some(8),
+        .Bool => .Some(1),
+        .Null => .Some(0),
+        .FixedBytes | .VarBytes => .None,
+        .Alias { base_idx, .. } => b_copy_size_bytes(prog, base_idx),
+        .Seq { fields, .. } => {
+            let total: u64 = 0
+            for f in fields {
+                let .Some(sz) = b_field_copy_size(prog, f) else { return .None }
+                total += sz
+            }
+            if total <= 64 { .Some(total) } else { .None }
+        },
+        .Choice { alts } => {
+            let best: u64 = 0
+            for a in alts {
+                let .Some(sz) = b_copy_size_bytes(prog, a.target_idx) else { return .None }
+                best = std.num.max(best, sz)
+            }
+            let total = best + 8
+            if total <= 64 { .Some(total) } else { .None }
+        },
+    }
+}
+
+priv fn b_field_copy_size(prog: LoweredProgram, f: LoweredField) -> Option<u64> {
+    let base: Option<u64> = match f.kind {
+        .InlineInt => .Some(8),
+        .Bool => .Some(1),
+        .Null => .Some(0),
+        .FixedBytes | .VarBytes | .Ia5String | .SeqOf => .None,
+        .Named { target_idx } => b_copy_size_bytes(prog, target_idx),
+    }
+    match base {
+        .Some(sz) => {
+            if f.optional {
+                .Some(sz + 8)
+            } else {
+                .Some(sz)
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns true iff `prog.types[idx]` is emitted with `@derive(Copy)` (or is a Copy primitive).
+priv fn b_is_copy_type(prog: LoweredProgram, idx: u64) -> bool {
+    b_copy_size_bytes(prog, idx).is_some()
+}
+
+priv fn b_field_is_copy(prog: LoweredProgram, kind: FieldDeclKind) -> bool {
+    match kind {
+        .InlineInt | .Bool | .Null => true,
+        .FixedBytes | .VarBytes | .Ia5String | .SeqOf => false,
+        .Named { target_idx } => b_is_copy_type(prog, target_idx),
+    }
+}
+
+priv fn b_field_type(prog: LoweredProgram, f: LoweredField) -> str {
+    let inner = match f.kind {
+        .InlineInt { signed, .. } => if signed { "i64" } else { "u64" },
+        .Bool => "bool",
+        .Null => "()",
+        .FixedBytes | .VarBytes | .Ia5String => "Vec<u8>",
+        .SeqOf { elem_idx, .. } => "Vec<${b_repr_type(prog, elem_idx)}>",
+        .Named { target_idx } => b_repr_type(prog, target_idx),
+    }
+    if f.optional {
+        "Option<$inner>"
+    } else {
+        inner
+    }
+}
+
+priv fn b_int_lit(v: IntVal, is_signed: bool) -> str {
+    match v {
+        .Neg(x) => {
+            if x == -9223372036854775807 - 1 {
+                "(-9223372036854775807 - 1)"
+            } else {
+                "$x"
+            }
+        },
+        .NonNeg(x) => {
+            let _ = is_signed
+            "$x"
+        },
+    }
+}
+
+priv fn b_hex_to_vec_expr(hex: str) -> str {
+    let n = hex.len() / 2
+    let parts: Vec<str> = []
+    for i in 0..n {
+        let pair = hex[i * 2..i * 2 + 2].clone()
+        parts.push("0x$pair")
+    }
+    let body = std.text.join(parts, ", ")
+    "[$body]"
+}
+
+priv fn b_range_cond(expr: str, ranges: [IntRange], is_signed: bool) -> str {
+    if ranges.len() == 0 {
+        return "true"
+    }
+    let parts: Vec<str> = []
+    for r in ranges {
+        let cond = if r.lo == r.hi {
+            "($expr == ${b_int_lit(r.lo, is_signed)})"
+        } else {
+            let need_lo = match r.lo {
+                .NonNeg(0) if !is_signed => false,
+                .Neg(x) if is_signed && x == -9223372036854775807 - 1 => false,
+                _ => true,
+            }
+            let need_hi = match r.hi {
+                .NonNeg(18446744073709551615) if !is_signed => false,
+                .NonNeg(9223372036854775807) if is_signed => false,
+                _ => true,
+            }
+            if need_lo && need_hi {
+                "((${b_int_lit(r.lo, is_signed)} <= $expr) && ($expr <= ${b_int_lit(r.hi, is_signed)}))"
+            } else if need_lo {
+                "(${b_int_lit(r.lo, is_signed)} <= $expr)"
+            } else if need_hi {
+                "($expr <= ${b_int_lit(r.hi, is_signed)})"
+            } else {
+                "true"
+            }
+        }
+        parts.push(move cond)
+    }
+    if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        let joined = std.text.join(parts, " || ")
+        "($joined)"
+    }
+}
+
+priv fn b_typed_expr(e: TypedExpr, prefix: str) -> str {
+    match e {
+        .IntLit { val, signed } => b_int_lit(val, signed),
+        .FieldRef { field, .. } => {
+            if prefix.ends_with(".") {
+                "$prefix${b_ident(field)}"
+            } else {
+                "$prefix${b_raw_ident(field)}"
+            }
+        },
+        .Not(inner) => "!(${b_typed_expr(inner, prefix)})",
+        .And { lhs, rhs } => "(${b_typed_expr(lhs, prefix)} && ${b_typed_expr(rhs, prefix)})",
+        .Or { lhs, rhs } => "(${b_typed_expr(lhs, prefix)} || ${b_typed_expr(rhs, prefix)})",
+        .Cmp { op, lhs, rhs } => {
+            let op_s = match op {
+                .Eq => "==",
+                .Ne => "!=",
+                .Lt => "<",
+                .Le => "<=",
+                .Gt => ">",
+                .Ge => ">=",
+            }
+            "(${b_typed_expr(lhs, prefix)} $op_s ${b_typed_expr(rhs, prefix)})"
+        },
+    }
+}
+
+priv fn b_det_var(det: DetSource) -> str {
+    match det {
+        .Local(n) => "det_${b_raw_ident(n)}",
+        .Param(n) => "det_${b_raw_ident(n)}",
+    }
+}
+
+// ============================================================================
+// Runtime file (`src/asn1rt.blood`) + `package.blood`
+// ============================================================================
+
+priv fn emit_blood_runtime(pkg_name: str, ns: str) -> Vec<EmittedFile> {
+    let pkg_blood = """
+Package { name: "$pkg_name" }
+"""
+
+    let rt_blood = """
+namespace $ns
+
+@derive(Copy, Eq, Show)
+pub enum CheckMode {
+    Check
+    Skip
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    InvalidConstraint
+    UnexpectedEof
+    InvalidValue
+    InvalidPresence
+    InvalidChoiceTag
+    InvalidLength
+    TerminatorNotFound
+    NotByteAligned
+    Overflow
+}
+
+pub struct BitWriter {
+    priv buf: std.bytes.Bytes
+    priv cur_byte: u64
+    priv cur_bit: u64
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.new(), cur_byte: 0, cur_bit: 0 }
+}
+
+pub fn BitWriter.with_capacity(cap: u64) -> BitWriter {
+    BitWriter { buf: std.bytes.Bytes.with_capacity(cap), cur_byte: 0, cur_bit: 0 }
+}
+
+pub fn BitWriter.clear(mut w: BitWriter) {
+    w.buf.clear()
+    w.cur_byte = 0
+    w.cur_bit = 0
+}
+
+pub fn BitWriter.view_of(w: BitWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn BitWriter.into_bytes(move w: BitWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BitWriter.byte_pos(w: BitWriter) -> u64 {
+    w.cur_byte
+}
+
+pub fn BitWriter.bit_pos(w: BitWriter) -> u64 {
+    w.cur_bit
+}
+
+pub fn BitWriter.write_bit(mut w: BitWriter, bit: bool) {
+    if w.cur_bit == 0 {
+        w.buf.push_byte(0)
+    }
+    if bit {
+        let shift: u64 = 7 - w.cur_bit
+        let mask: u8 = (1 << shift).to_u8()
+        w.buf.set(w.cur_byte, w.buf.byte(w.cur_byte) | mask)
+    }
+    w.cur_bit += 1
+    if w.cur_bit == 8 {
+        w.cur_bit = 0
+        w.cur_byte += 1
+    }
+}
+
+pub fn BitWriter.write_zero_bits(mut w: BitWriter, n: u64) {
+    for _ in 0..n {
+        w.write_bit(false)
+    }
+}
+
+pub fn BitWriter.pad_to_byte(mut w: BitWriter) {
+    if w.cur_bit != 0 {
+        w.cur_bit = 0
+        w.cur_byte += 1
+    }
+}
+
+pub fn BitWriter.write_byte(mut w: BitWriter, b: u8) {
+    if w.cur_bit == 0 {
+        w.buf.push_byte(b)
+        w.cur_byte += 1
+        return
+    }
+    let lo_bits = w.cur_bit
+    let hi_bits = 8 - lo_bits
+    let prev = w.buf.byte(w.cur_byte)
+    w.buf.set(w.cur_byte, prev | ((b.to_u64() >> lo_bits) & 0xFF).to_u8())
+    w.cur_byte += 1
+    w.buf.push_byte(((b.to_u64() << hi_bits) & 0xFF).to_u8())
+}
+
+pub fn BitWriter.write_bytes(mut w: BitWriter, data: [u8]) {
+    if w.cur_bit == 0 {
+        w.buf.push_bytes(data)
+        w.cur_byte += data.len()
+        return
+    }
+    for b in data {
+        w.write_byte(b)
+    }
+}
+
+pub fn BitWriter.write_uint(mut w: BitWriter, v: u64, nbits: u64) fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if nbits < 64 {
+        let one: u64 = 1
+        let max_v: u64 = (one << nbits) - 1
+        if v > max_v {
+            fail .Overflow
+        }
+    }
+    if w.cur_bit == 0 && (nbits & 7) == 0 {
+        if nbits == 8 {
+            w.buf.push_byte((v & 0xFF).to_u8())
+            w.cur_byte += 1
+            return
+        }
+        if nbits == 16 {
+            w.buf.push_u16_be(v.to_u16())
+            w.cur_byte += 2
+            return
+        }
+        if nbits == 32 {
+            w.buf.push_u32_be(v.to_u32())
+            w.cur_byte += 4
+            return
+        }
+        if nbits == 64 {
+            w.buf.push_u64_be(v)
+            w.cur_byte += 8
+            return
+        }
+        let nbytes = nbits / 8
+        for i in 0..nbytes {
+            let shift: u64 = (nbytes - 1 - i) * 8
+            w.buf.push_byte(((v >> shift) & 0xFF).to_u8())
+        }
+        w.cur_byte += nbytes
+        return
+    }
+    if w.cur_bit + nbits <= 8 {
+        if w.cur_bit == 0 {
+            w.buf.push_byte(0)
+        }
+        let shift: u64 = 8 - w.cur_bit - nbits
+        let prev = w.buf.byte(w.cur_byte)
+        w.buf.set(w.cur_byte, prev | ((v << shift) & 0xFF).to_u8())
+        w.cur_bit += nbits
+        if w.cur_bit == 8 {
+            w.cur_bit = 0
+            w.cur_byte += 1
+        }
+        return
+    }
+    for i in 0..nbits {
+        let shift: u64 = nbits - 1 - i
+        let bit = ((v >> shift) & 1) != 0
+        w.write_bit(bit)
+    }
+}
+
+pub fn BitWriter.write_sint(mut w: BitWriter, v: i64, nbits: u64) fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if nbits < 64 {
+        let one: u64 = 1
+        let half_u: u64 = one << (nbits - 1)
+        let half: i64 = half_u.to_i64()
+        let min_v: i64 = -half
+        let max_v: i64 = half - 1
+        if v < min_v || v > max_v {
+            fail .Overflow
+        }
+        let raw: u64 = if v < 0 {
+            let mag: u64 = (-v).to_u64()
+            (one << nbits) - mag
+        } else {
+            v.to_u64()
+        }
+        w.write_uint(raw, nbits)?
+        return
+    }
+    let raw: u64 = if v == -9223372036854775807 - 1 {
+        9223372036854775808
+    } else if v < 0 {
+        let mag: u64 = (-v).to_u64()
+        (18446744073709551615 - mag) + 1
+    } else {
+        v.to_u64()
+    }
+    w.write_uint(raw, 64)?
+}
+
+pub fn BitWriter.patch_uint_be(mut w: BitWriter, byte_pos: u64, v: u64, nbytes: u64) fails { CodecError } {
+    if nbytes == 0 || nbytes > 8 || byte_pos > w.buf.len() || w.buf.len() - byte_pos < nbytes {
+        fail .InvalidLength
+    }
+    if nbytes < 8 {
+        let one: u64 = 1
+        let max_v: u64 = (one << (nbytes * 8)) - 1
+        if v > max_v {
+            fail .Overflow
+        }
+    }
+    for i in 0..nbytes {
+        let shift: u64 = (nbytes - 1 - i) * 8
+        w.buf.set(byte_pos + i, ((v >> shift) & 0xFF).to_u8())
+    }
+}
+
+pub struct BitReader {
+    priv buf: [u8]
+    priv cur_byte: u64
+    priv cur_bit: u64
+    priv end_byte: u64
+}
+
+@inline
+pub fn BitReader.from_slice(data: [u8]) -> BitReader from { data } {
+    BitReader { buf: data, cur_byte: 0, cur_bit: 0, end_byte: data.len() }
+}
+
+@inline
+pub fn BitReader.byte_pos(r: BitReader) -> u64 {
+    r.cur_byte
+}
+
+pub fn BitReader.bit_pos(r: BitReader) -> u64 {
+    r.cur_bit
+}
+
+pub fn BitReader.total_len(r: BitReader) -> u64 {
+    r.buf.len()
+}
+
+pub fn BitReader.byte_at(r: BitReader, pos: u64) -> u8 fails { CodecError } {
+    if pos >= r.buf.len() {
+        fail .UnexpectedEof
+    }
+    r.buf[pos]
+}
+
+@inline
+pub fn BitReader.set_window(mut r: BitReader, start: u64, end: u64) fails { CodecError } {
+    if start > end || end > r.buf.len() {
+        fail .InvalidLength
+    }
+    r.cur_byte = start
+    r.cur_bit = 0
+    r.end_byte = end
+}
+
+pub fn BitReader.remaining_bytes(r: BitReader) -> u64 fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    r.end_byte - r.cur_byte
+}
+
+pub fn BitReader.remaining_bits(r: BitReader) -> u64 {
+    (r.end_byte - r.cur_byte) * 8 - r.cur_bit
+}
+
+@inline
+pub fn BitReader.read_bit(mut r: BitReader) -> bool fails { CodecError } {
+    if r.cur_byte >= r.end_byte {
+        fail .UnexpectedEof
+    }
+    let shift: u64 = 7 - r.cur_bit
+    let bit = ((r.buf[r.cur_byte].to_u64() >> shift) & 1) != 0
+    r.cur_bit += 1
+    if r.cur_bit == 8 {
+        r.cur_bit = 0
+        r.cur_byte += 1
+    }
+    bit
+}
+
+pub fn BitReader.read_byte(mut r: BitReader) -> u8 fails { CodecError } {
+    if r.cur_bit == 0 {
+        if r.cur_byte >= r.end_byte {
+            fail .UnexpectedEof
+        }
+        let b = r.buf[r.cur_byte]
+        r.cur_byte += 1
+        return b
+    }
+    let acc: u64 = 0
+    for _ in 0..8 {
+        let bit = r.read_bit()?
+        acc = (acc << 1) | (if bit { 1 } else { 0 })
+    }
+    acc.to_u8()
+}
+
+pub fn BitReader.read_bytes(mut r: BitReader, n: u64) -> Vec<u8> fails { CodecError } {
+    if n == 0 {
+        return []
+    }
+    if r.cur_bit == 0 {
+        if r.end_byte - r.cur_byte < n {
+            fail .UnexpectedEof
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(r.buf[r.cur_byte..r.cur_byte + n])
+        r.cur_byte += n
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(r.read_byte()?)
+    }
+    out
+}
+
+@inline
+pub fn BitReader.read_uint(mut r: BitReader, nbits: u64) -> u64 fails { CodecError } {
+    if nbits == 0 || nbits > 64 {
+        fail .Overflow
+    }
+    if r.cur_bit == 0 && (nbits & 7) == 0 {
+        let nbytes = nbits / 8
+        if r.end_byte - r.cur_byte < nbytes {
+            fail .UnexpectedEof
+        }
+        let p = r.cur_byte
+        r.cur_byte = p + nbytes
+        if nbytes == 1 {
+            return r.buf[p].to_u64()
+        }
+        if nbytes == 2 {
+            return (r.buf[p].to_u64() << 8) | r.buf[p + 1].to_u64()
+        }
+        if nbytes == 4 {
+            return (r.buf[p].to_u64() << 24) | (r.buf[p + 1].to_u64() << 16) |
+                   (r.buf[p + 2].to_u64() << 8) | r.buf[p + 3].to_u64()
+        }
+        let acc: u64 = 0
+        for i in 0..nbytes {
+            acc = (acc << 8) | r.buf[p + i].to_u64()
+        }
+        return acc
+    }
+    if r.cur_bit + nbits <= 8 {
+        if r.cur_byte >= r.end_byte {
+            fail .UnexpectedEof
+        }
+        let shift: u64 = 8 - r.cur_bit - nbits
+        let one: u64 = 1
+        let mask: u64 = (one << nbits) - 1
+        let val = (r.buf[r.cur_byte].to_u64() >> shift) & mask
+        r.cur_bit += nbits
+        if r.cur_bit == 8 {
+            r.cur_bit = 0
+            r.cur_byte += 1
+        }
+        return val
+    }
+    let acc: u64 = 0
+    for _ in 0..nbits {
+        let bit = r.read_bit()?
+        acc = (acc << 1) | (if bit { 1 } else { 0 })
+    }
+    acc
+}
+
+pub fn BitReader.read_sint(mut r: BitReader, nbits: u64) -> i64 fails { CodecError } {
+    let raw = r.read_uint(nbits)?
+    if nbits < 64 {
+        let one: u64 = 1
+        let sign_bit: u64 = one << (nbits - 1)
+        if (raw & sign_bit) != 0 {
+            let mag: u64 = (one << nbits) - raw
+            return -(mag.to_i64())
+        }
+        return raw.to_i64()
+    }
+    let sign_bit: u64 = 9223372036854775808
+    if raw == sign_bit {
+        -9223372036854775807 - 1
+    } else if raw > sign_bit {
+        let mag: u64 = (18446744073709551615 - raw) + 1
+        -(mag.to_i64())
+    } else {
+        raw.to_i64()
+    }
+}
+
+pub fn BitReader.peek_bytes_eq(r: BitReader, pat: [u8]) -> bool {
+    if r.cur_bit != 0 || r.end_byte - r.cur_byte < pat.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if r.buf[r.cur_byte + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BitReader.skip_bytes(mut r: BitReader, n: u64) fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    if r.end_byte - r.cur_byte < n {
+        fail .UnexpectedEof
+    }
+    r.cur_byte += n
+}
+
+pub fn BitReader.begin_region(mut r: BitReader, len: u64) -> (u64, u64) fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    if len > r.end_byte - r.cur_byte {
+        fail .InvalidLength
+    }
+    let saved_end = r.end_byte
+    let region_end = r.cur_byte + len
+    r.end_byte = region_end
+    (saved_end, region_end)
+}
+
+pub fn BitReader.end_region(mut r: BitReader, saved_end: u64, region_end: u64) {
+    r.cur_byte = region_end
+    r.cur_bit = 0
+    r.end_byte = saved_end
+}
+
+pub fn BitReader.restore_end(mut r: BitReader, saved_end: u64) {
+    r.end_byte = saved_end
+}
+
+pub fn ia5_is_ascii(s: [u8]) -> bool {
+    for b in s {
+        if b > 0x7F {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ia5_valid_for_term(s: [u8], term: [u8]) -> bool {
+    if !ia5_is_ascii(s) {
+        return false
+    }
+    if term.len() == 0 || term.len() > s.len() {
+        return true
+    }
+    let limit = s.len() - term.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..term.len() {
+            if s[i + j] != term[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BitReader.read_ia5_term(mut r: BitReader, max_len: u64, term: [u8]) -> Vec<u8> fails { CodecError } {
+    if r.cur_bit != 0 {
+        fail .NotByteAligned
+    }
+    let out: Vec<u8> = []
+    loop {
+        if r.peek_bytes_eq(term) {
+            r.skip_bytes(term.len())?
+            return out
+        }
+        if out.len() >= max_len {
+            fail .TerminatorNotFound
+        }
+        let b = r.read_byte()?
+        if b > 0x7F {
+            fail .InvalidValue
+        }
+        out.push(b)
+    }
+}
+"""
+
+    [
+        EmittedFile { name: "package.blood", content: move pkg_blood },
+        EmittedFile { name: "src/asn1rt.blood", content: move rt_blood },
+    ]
+}
+
+// ============================================================================
+// WITH COMPONENTS validator printer
+// ============================================================================
+
+priv fn emit_b_wc_check(prog: LoweredProgram, wcs: [LoweredWcAlt], mut out: std.bytes.Bytes) {
+    if wcs.len() == 0 {
+        return
+    }
+    b_push(mut out, "    if ok {")
+    b_push(mut out, "        let any_ok = false")
+    for alt in wcs {
+        b_push(mut out, "        let alt_ok = true")
+        for abs_f in alt.absent_fields {
+            let fn_id = b_ident(abs_f)
+            b_push(mut out, "        if alt_ok && val.$fn_id.is_some() { alt_ok = false }")
+        }
+        for item in alt.items {
+            match item {
+                .IntRanges { field, optional, signed, ranges } => {
+                    let fn_id = b_ident(field)
+                    if optional {
+                        let cond = b_range_cond("fv", ranges.view_of(), signed)
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { if !($cond) { alt_ok = false } } }")
+                    } else {
+                        let cond = b_range_cond("val.$fn_id", ranges.view_of(), signed)
+                        b_push(mut out, "        if alt_ok && !($cond) { alt_ok = false }")
+                    }
+                },
+                .BoolVal { field, optional, value } => {
+                    let fn_id = b_ident(field)
+                    let want = if value { "true" } else { "false" }
+                    if optional {
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { if fv != $want { alt_ok = false } } }")
+                    } else {
+                        b_push(mut out, "        if alt_ok && (val.$fn_id != $want) { alt_ok = false }")
+                    }
+                },
+                .SizeBytes { field, optional, ranges } => {
+                    let fn_id = b_ident(field)
+                    if optional {
+                        let cond = b_range_cond("fv.len()", ranges.view_of(), false)
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { if !($cond) { alt_ok = false } } }")
+                    } else {
+                        let cond = b_range_cond("val.$fn_id.len()", ranges.view_of(), false)
+                        b_push(mut out, "        if alt_ok && !($cond) { alt_ok = false }")
+                    }
+                },
+                .SizeIa5 { field, optional, ranges, .. } => {
+                    let fn_id = b_ident(field)
+                    if optional {
+                        let cond = b_range_cond("fv.len()", ranges.view_of(), false)
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { if !($cond) { alt_ok = false } } }")
+                    } else {
+                        let cond = b_range_cond("val.$fn_id.len()", ranges.view_of(), false)
+                        b_push(mut out, "        if alt_ok && !($cond) { alt_ok = false }")
+                    }
+                },
+                .TypeRef { field, optional, target_idx } => {
+                    let fn_id = b_ident(field)
+                    let tc = b_type_ident(prog.types[target_idx].name)
+                    if optional {
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { if !${tc}_is_valid(fv) { alt_ok = false } } }")
+                    } else {
+                        b_push(mut out, "        if alt_ok && !${tc}_is_valid(val.$fn_id) { alt_ok = false }")
+                    }
+                },
+                .ElemType { field, optional, elem_idx } => {
+                    let fn_id = b_ident(field)
+                    let ec = b_type_ident(prog.types[elem_idx].name)
+                    if optional {
+                        b_push(mut out, "        if alt_ok { if val.$fn_id is .Some(fv) { for item in fv { if !${ec}_is_valid(item) { alt_ok = false; break } } } }")
+                    } else {
+                        b_push(mut out, "        if alt_ok { for item in val.$fn_id { if !${ec}_is_valid(item) { alt_ok = false; break } } }")
+                    }
+                },
+            }
+        }
+        b_push(mut out, "        if alt_ok { any_ok = true }")
+    }
+    b_push(mut out, "        if !any_ok { ok = false }")
+    b_push(mut out, "    }")
+}
+
+// ============================================================================
+// FieldWire encode / decode printers
+// ============================================================================
+
+priv fn emit_b_wire_encode(prog: LoweredProgram, val_expr: str, wire: FieldWire, indent: str, mut out: std.bytes.Bytes) {
+    match wire {
+        .Int { signed, bits } => {
+            if signed {
+                b_push(mut out, "${indent}w.write_sint($val_expr, $bits)?")
+            } else {
+                b_push(mut out, "${indent}w.write_uint($val_expr, $bits)?")
+            }
+        },
+        .Bool { true_bit } => {
+            if true_bit {
+                b_push(mut out, "${indent}w.write_bit($val_expr)")
+            } else {
+                b_push(mut out, "${indent}w.write_bit(!$val_expr)")
+            }
+        },
+        .Null { pattern } => {
+            if pattern is .Some(bits) {
+                for i in 0..bits.len() {
+                    let bv = if bits.byte(i) == '1' { "true" } else { "false" }
+                    b_push(mut out, "${indent}w.write_bit($bv)")
+                }
+            }
+        },
+        .FixedBytes { len } => {
+            b_push(mut out, "${indent}if $val_expr.len() != $len { fail .InvalidLength }")
+            b_push(mut out, "${indent}w.write_bytes($val_expr.view_of())")
+        },
+        .VarBytesDeduced { min, max } => {
+            b_push(mut out, "${indent}if $val_expr.len() < $min || $val_expr.len() > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}w.write_bytes($val_expr.view_of())")
+        },
+        .VarBytesSized { min, max, .. } => {
+            b_push(mut out, "${indent}if $val_expr.len() < $min || $val_expr.len() > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}w.write_bytes($val_expr.view_of())")
+        },
+        .Ia5Term { max, term_hex, .. } => {
+            let term_vec = b_hex_to_vec_expr(term_hex)
+            b_push(mut out, "${indent}if $val_expr.len() > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}let term: Vec<u8> = $term_vec")
+            b_push(mut out, "${indent}if !ia5_valid_for_term($val_expr.view_of(), term.view_of()) { fail .InvalidValue }")
+            b_push(mut out, "${indent}w.write_bytes($val_expr.view_of())")
+            b_push(mut out, "${indent}w.write_bytes(term.view_of())")
+        },
+        .SeqOfDeduced { elem_idx, min, max } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            b_push(mut out, "${indent}if $val_expr.len() < $min || $val_expr.len() > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}for item in $val_expr { ${ec}_encode(item, mut w, .Skip)? }")
+        },
+        .SeqOfTerm { elem_idx, min, max, term_hex } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            let term_vec = b_hex_to_vec_expr(term_hex)
+            b_push(mut out, "${indent}if $val_expr.len() < $min || $val_expr.len() > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}for item in $val_expr { ${ec}_encode(item, mut w, .Skip)? }")
+            b_push(mut out, "${indent}let term: Vec<u8> = $term_vec")
+            b_push(mut out, "${indent}w.write_bytes(term.view_of())")
+        },
+        .SeqOfSized { elem_idx, elem_prm, min, max, .. } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            b_push(mut out, "${indent}if $val_expr.len() < $min || $val_expr.len() > $max { fail .InvalidLength }")
+            match elem_prm {
+                .Some(pdet) => {
+                    let pv = b_det_var(pdet)
+                    b_push(mut out, "${indent}for item in $val_expr { ${ec}_encode_prm(item, mut w, .Skip, $pv)? }")
+                },
+                .None => {
+                    b_push(mut out, "${indent}for item in $val_expr { ${ec}_encode(item, mut w, .Skip)? }")
+                },
+            }
+        },
+        .CallCodec { target_idx } => {
+            let tc = b_type_ident(prog.types[target_idx].name)
+            b_push(mut out, "${indent}${tc}_encode($val_expr, mut w, .Skip)?")
+        },
+    }
+}
+
+priv fn emit_b_wire_decode(prog: LoweredProgram, bind_name: str, wire: FieldWire, indent: str, mut out: std.bytes.Bytes) {
+    match wire {
+        .Int { signed, bits } => {
+            if signed {
+                b_push(mut out, "${indent}let $bind_name: i64 = r.read_sint($bits)?")
+            } else {
+                b_push(mut out, "${indent}let $bind_name: u64 = r.read_uint($bits)?")
+            }
+        },
+        .Bool { true_bit } => {
+            if true_bit {
+                b_push(mut out, "${indent}let $bind_name: bool = r.read_bit()?")
+            } else {
+                b_push(mut out, "${indent}let $bind_name: bool = !(r.read_bit()?)")
+            }
+        },
+        .Null { pattern } => {
+            if pattern is .Some(bits) {
+                for i in 0..bits.len() {
+                    let want = if bits.byte(i) == '1' { "true" } else { "false" }
+                    b_push(mut out, "${indent}if r.read_bit()? != $want { fail .InvalidValue }")
+                }
+            }
+            b_push(mut out, "${indent}let $bind_name: () = ()")
+        },
+        .FixedBytes { len } => {
+            b_push(mut out, "${indent}let $bind_name: Vec<u8> = r.read_bytes($len)?")
+        },
+        .VarBytesDeduced { min, max } => {
+            b_push(mut out, "${indent}let rem_$bind_name = r.remaining_bytes()?")
+            b_push(mut out, "${indent}if rem_$bind_name < $min || rem_$bind_name > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}let $bind_name: Vec<u8> = r.read_bytes(rem_$bind_name)?")
+        },
+        .VarBytesSized { det, min, max } => {
+            let dv = b_det_var(det)
+            b_push(mut out, "${indent}if $dv < $min || $dv > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}let $bind_name: Vec<u8> = r.read_bytes($dv)?")
+        },
+        .Ia5Term { min, max, term_hex } => {
+            let term_vec = b_hex_to_vec_expr(term_hex)
+            b_push(mut out, "${indent}let term_$bind_name: Vec<u8> = $term_vec")
+            b_push(mut out, "${indent}let $bind_name: Vec<u8> = r.read_ia5_term($max, term_$bind_name.view_of())?")
+            if min > 0 {
+                b_push(mut out, "${indent}if $bind_name.len() < $min { fail .InvalidLength }")
+            }
+        },
+        .SeqOfDeduced { elem_idx, min, max } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            let er = b_repr_type(prog, elem_idx)
+            let is_copy = b_is_copy_type(prog, elem_idx)
+            let mv = if is_copy { "" } else { "move " }
+            b_push(mut out, "${indent}let $bind_name: Vec<$er> = []")
+            b_push(mut out, "${indent}while r.remaining_bits() > 0 {")
+            b_push(mut out, "${indent}    if $bind_name.len() >= $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}    let elem = ${ec}_decode(mut r)?")
+            b_push(mut out, "${indent}    $bind_name.push(${mv}elem)")
+            b_push(mut out, "${indent}}")
+            if min > 0 {
+                b_push(mut out, "${indent}if $bind_name.len() < $min { fail .InvalidLength }")
+            }
+        },
+        .SeqOfTerm { elem_idx, min, max, term_hex } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            let er = b_repr_type(prog, elem_idx)
+            let is_copy = b_is_copy_type(prog, elem_idx)
+            let mv = if is_copy { "" } else { "move " }
+            let term_vec = b_hex_to_vec_expr(term_hex)
+            b_push(mut out, "${indent}let term_$bind_name: Vec<u8> = $term_vec")
+            b_push(mut out, "${indent}let $bind_name: Vec<$er> = []")
+            b_push(mut out, "${indent}loop {")
+            b_push(mut out, "${indent}    if r.peek_bytes_eq(term_$bind_name.view_of()) {")
+            b_push(mut out, "${indent}        r.skip_bytes(term_$bind_name.len())?")
+            b_push(mut out, "${indent}        break")
+            b_push(mut out, "${indent}    }")
+            b_push(mut out, "${indent}    if $bind_name.len() >= $max { fail .TerminatorNotFound }")
+            b_push(mut out, "${indent}    let elem = ${ec}_decode(mut r)?")
+            b_push(mut out, "${indent}    $bind_name.push(${mv}elem)")
+            b_push(mut out, "${indent}}")
+            if min > 0 {
+                b_push(mut out, "${indent}if $bind_name.len() < $min { fail .InvalidLength }")
+            }
+        },
+        .SeqOfSized { elem_idx, det, elem_prm, min, max } => {
+            let ec = b_type_ident(prog.types[elem_idx].name)
+            let er = b_repr_type(prog, elem_idx)
+            let is_copy = b_is_copy_type(prog, elem_idx)
+            let mv = if is_copy { "" } else { "move " }
+            let dv = b_det_var(det)
+            b_push(mut out, "${indent}if $dv < $min || $dv > $max { fail .InvalidLength }")
+            b_push(mut out, "${indent}let $bind_name: Vec<$er> = Vec.with_capacity<$er>($dv)")
+            b_push(mut out, "${indent}for _ in 0..$dv {")
+            match elem_prm {
+                .Some(pdet) => {
+                    let pv = b_det_var(pdet)
+                    b_push(mut out, "${indent}    let elem = ${ec}_decode_prm(mut r, $pv)?")
+                },
+                .None => {
+                    b_push(mut out, "${indent}    let elem = ${ec}_decode(mut r)?")
+                },
+            }
+            b_push(mut out, "${indent}    $bind_name.push(${mv}elem)")
+            b_push(mut out, "${indent}}")
+        },
+        .CallCodec { target_idx } => {
+            let tc = b_type_ident(prog.types[target_idx].name)
+            let tr = b_repr_type(prog, target_idx)
+            b_push(mut out, "${indent}let $bind_name: $tr = ${tc}_decode(mut r)?")
+        },
+    }
+}
+
+// ============================================================================
+// WireStep sequence printers
+// ============================================================================
+
+priv fn emit_b_presence_encode_check(field_name: str, optional: bool, presence: FieldPresence, mut out: std.bytes.Bytes) {
+    if !optional {
+        return
+    }
+    if presence is .Expr(te) {
+        let fn_id = b_ident(field_name)
+        let cond = b_typed_expr(te, "val.")
+        b_push(mut out, "    if val.$fn_id.is_some() != ($cond) { fail .InvalidPresence }")
+    }
+}
+
+priv fn emit_b_seq_steps_encode(prog: LoweredProgram, steps: [WireStep], mut out: std.bytes.Bytes) {
+    for step in steps {
+        match step {
+            .CheckChainOrder { prev_field, next_field } => {
+                let pf = b_ident(prev_field)
+                let nf = b_ident(next_field)
+                b_push(mut out, "    if val.$pf.is_none() && val.$nf.is_some() { fail .InvalidPresence }")
+            },
+            .CheckPrmCount { field_name, param_name } => {
+                let fn_id = b_ident(field_name)
+                let pn = b_raw_ident(param_name)
+                b_push(mut out, "    if val.$fn_id.len() != det_$pn { fail .InvalidLength }")
+            },
+            .InsertedNull { pattern } => {
+                for i in 0..pattern.len() {
+                    let bv = if pattern.byte(i) == '1' { "true" } else { "false" }
+                    b_push(mut out, "    w.write_bit($bv)")
+                }
+            },
+            .InsertedDetBool { true_bit, .. } => {
+                if true_bit {
+                    b_push(mut out, "    w.write_bit(det_val)")
+                } else {
+                    b_push(mut out, "    w.write_bit(!det_val)")
+                }
+            },
+            .ReserveDet { det_name, bits, .. } => {
+                let dn = b_raw_ident(det_name)
+                b_push(mut out, "    if w.bit_pos() != 0 { fail .NotByteAligned }")
+                b_push(mut out, "    let pos_det_$dn = w.byte_pos()")
+                b_push(mut out, "    w.write_uint(0, $bits)?")
+            },
+            .CountDet { det_name, bits, map_fn, check_type_idx, sized_fields } => {
+                let dn = b_raw_ident(det_name)
+                let first_f = b_ident(sized_fields[0])
+                for k in 1..sized_fields.len() {
+                    let other_f = b_ident(sized_fields[k])
+                    b_push(mut out, "    if val.$first_f.len() != val.$other_f.len() { fail .InvalidLength }")
+                }
+                b_push(mut out, "    let det_$dn: u64 = val.$first_f.len()")
+                if check_type_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "    if !${ct}_is_valid(det_$dn) { fail .InvalidConstraint }")
+                }
+                let enc_expr = if map_fn is .Some(mfn) { "${mfn}_encode(det_$dn)" } else { "det_$dn" }
+                b_push(mut out, "    w.write_uint($enc_expr, $bits)?")
+            },
+            .Field { field_name, optional, presence, wire } => {
+                let fn_id = b_ident(field_name)
+                emit_b_presence_encode_check(field_name, optional, presence, mut out)
+                if optional {
+                    b_push(mut out, "    if val.$fn_id is .Some(fv) {")
+                    emit_b_wire_encode(prog, "fv", wire, "        ", mut out)
+                    b_push(mut out, "    }")
+                } else {
+                    emit_b_wire_encode(prog, "val.$fn_id", wire, "    ", mut out)
+                }
+            },
+            .FieldDetBool { field_name, optional, presence, target_idx, next_field } => {
+                let fn_id = b_ident(field_name)
+                let nf = b_ident(next_field)
+                let tc = b_type_ident(prog.types[target_idx].name)
+                emit_b_presence_encode_check(field_name, optional, presence, mut out)
+                if optional {
+                    b_push(mut out, "    if val.$fn_id is .Some(fv) {")
+                    b_push(mut out, "        ${tc}_encode_det(fv, mut w, .Skip, val.$nf.is_some())?")
+                    b_push(mut out, "    }")
+                } else {
+                    b_push(mut out, "    ${tc}_encode_det(val.$fn_id, mut w, .Skip, val.$nf.is_some())?")
+                }
+            },
+            .ContainingField { field_name, optional, presence, target_idx, det_name, det_bits, det_map, det_check_idx } => {
+                let fn_id = b_ident(field_name)
+                let fn_raw = b_raw_ident(field_name)
+                let dn = b_raw_ident(det_name)
+                let tc = b_type_ident(prog.types[target_idx].name)
+                let nbytes = det_bits / 8
+                emit_b_presence_encode_check(field_name, optional, presence, mut out)
+                let ind = if optional { "        " } else { "    " }
+                if optional {
+                    b_push(mut out, "    if val.$fn_id is .Some(fv) {")
+                }
+                let expr = if optional { "fv" } else { "val.$fn_id" }
+                b_push(mut out, "${ind}if w.bit_pos() != 0 { fail .NotByteAligned }")
+                b_push(mut out, "${ind}let body_start_$fn_raw = w.byte_pos()")
+                b_push(mut out, "${ind}${tc}_encode($expr, mut w, .Skip)?")
+                b_push(mut out, "${ind}w.pad_to_byte()")
+                b_push(mut out, "${ind}let body_len_$fn_raw = w.byte_pos() - body_start_$fn_raw")
+                if det_check_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "${ind}if !${ct}_is_valid(body_len_$fn_raw) { fail .InvalidConstraint }")
+                }
+                let patch_expr = if det_map is .Some(mfn) { "${mfn}_encode(body_len_$fn_raw)" } else { "body_len_$fn_raw" }
+                b_push(mut out, "${ind}w.patch_uint_be(pos_det_$dn, $patch_expr, $nbytes)?")
+                if optional {
+                    b_push(mut out, "    }")
+                }
+            },
+            .ChoiceField { field_name, optional, presence, choice_idx, tag_det, tag_bits, tag_check_idx, len_det, len_bits, len_map, len_check_idx } => {
+                let fn_id = b_ident(field_name)
+                let fn_raw = b_raw_ident(field_name)
+                let td = b_raw_ident(tag_det)
+                let ld = b_raw_ident(len_det)
+                let cc = b_type_ident(prog.types[choice_idx].name)
+                let tag_bytes = tag_bits / 8
+                let len_bytes = len_bits / 8
+                emit_b_presence_encode_check(field_name, optional, presence, mut out)
+                let ind = if optional { "        " } else { "    " }
+                if optional {
+                    b_push(mut out, "    if val.$fn_id is .Some(fv) {")
+                }
+                let expr = if optional { "fv" } else { "val.$fn_id" }
+                b_push(mut out, "${ind}if w.bit_pos() != 0 { fail .NotByteAligned }")
+                b_push(mut out, "${ind}let body_start_$fn_raw = w.byte_pos()")
+                b_push(mut out, "${ind}let tag_$fn_raw = ${cc}_encode($expr, mut w, .Skip)?")
+                b_push(mut out, "${ind}w.pad_to_byte()")
+                b_push(mut out, "${ind}let body_len_$fn_raw = w.byte_pos() - body_start_$fn_raw")
+                if tag_check_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "${ind}if !${ct}_is_valid(tag_$fn_raw) { fail .InvalidConstraint }")
+                }
+                if len_check_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "${ind}if !${ct}_is_valid(body_len_$fn_raw) { fail .InvalidConstraint }")
+                }
+                b_push(mut out, "${ind}w.patch_uint_be(pos_det_$td, tag_$fn_raw, $tag_bytes)?")
+                let len_expr = if len_map is .Some(mfn) { "${mfn}_encode(body_len_$fn_raw)" } else { "body_len_$fn_raw" }
+                b_push(mut out, "${ind}w.patch_uint_be(pos_det_$ld, $len_expr, $len_bytes)?")
+                if optional {
+                    b_push(mut out, "    }")
+                }
+            },
+        }
+    }
+}
+
+priv fn emit_b_seq_steps_decode(prog: LoweredProgram, fields: [LoweredField], steps: [WireStep], mut out: std.bytes.Bytes) {
+    // Map field name -> (optional, blood_inner_type, is_copy) for clean Option<T> decoding
+    let f_info: Map<str, (str, bool)> = Map.new()
+    for f in fields {
+        let inner = match f.kind {
+            .InlineInt { signed, .. } => if signed { "i64" } else { "u64" },
+            .Bool => "bool",
+            .Null => "()",
+            .FixedBytes | .VarBytes | .Ia5String => "Vec<u8>",
+            .SeqOf { elem_idx, .. } => "Vec<${b_repr_type(prog, elem_idx)}>",
+            .Named { target_idx } => b_repr_type(prog, target_idx),
+        }
+        f_info.insert(f.name.clone(), (move inner, b_field_is_copy(prog, f.kind)))
+    }
+
+    for step in steps {
+        match step {
+            .CheckChainOrder | .CheckPrmCount => {},
+            .InsertedNull { pattern } => {
+                for i in 0..pattern.len() {
+                    let want = if pattern.byte(i) == '1' { "true" } else { "false" }
+                    b_push(mut out, "    if r.read_bit()? != $want { fail .InvalidValue }")
+                }
+            },
+            .InsertedDetBool { true_bit, .. } => {
+                if true_bit {
+                    b_push(mut out, "    det_out = r.read_bit()?")
+                } else {
+                    b_push(mut out, "    det_out = !(r.read_bit()?)")
+                }
+            },
+            .ReserveDet { det_name, bits, role, check_type_idx } => {
+                let dn = b_raw_ident(det_name)
+                b_push(mut out, "    let raw_det_$dn = r.read_uint($bits)?")
+                let decode_map: Option<str> = match role {
+                    .ChoiceTag { decode_map } => decode_map.clone(),
+                    .ChoiceLen { map_fn } => map_fn.clone(),
+                    .ContainingLen { map_fn } => map_fn.clone(),
+                }
+                let det_expr = if decode_map is .Some(mfn) { "${mfn}_decode(raw_det_$dn)" } else { "raw_det_$dn" }
+                b_push(mut out, "    let det_$dn: u64 = $det_expr")
+                if check_type_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "    if !${ct}_is_valid(det_$dn) { fail .InvalidConstraint }")
+                }
+            },
+            .CountDet { det_name, bits, map_fn, check_type_idx, .. } => {
+                let dn = b_raw_ident(det_name)
+                b_push(mut out, "    let raw_det_$dn = r.read_uint($bits)?")
+                let det_expr = if map_fn is .Some(mfn) { "${mfn}_decode(raw_det_$dn)" } else { "raw_det_$dn" }
+                b_push(mut out, "    let det_$dn: u64 = $det_expr")
+                if check_type_idx is .Some(ci) {
+                    let ct = b_type_ident(prog.types[ci].name)
+                    b_push(mut out, "    if !${ct}_is_valid(det_$dn) { fail .InvalidConstraint }")
+                }
+            },
+            .Field { field_name, optional, presence, wire } => {
+                let fn_raw = b_raw_ident(field_name)
+                let (inner_ty, is_copy) = f_info.get_cloned(field_name) ?? ("u64", true)
+                let mv = if is_copy { "" } else { "move " }
+                if optional {
+                    let cond = match presence {
+                        .Always => "true",
+                        .Expr(te) => b_typed_expr(te, "f_"),
+                        .DottedBool { prev_field } => "det_more_${b_raw_ident(prev_field)}",
+                    }
+                    b_push(mut out, "    let f_$fn_raw: Option<$inner_ty> = if $cond {")
+                    emit_b_wire_decode(prog, "v_$fn_raw", wire, "        ", mut out)
+                    b_push(mut out, "        .Some(${mv}v_$fn_raw)")
+                    b_push(mut out, "    } else {")
+                    b_push(mut out, "        .None")
+                    b_push(mut out, "    }")
+                } else {
+                    emit_b_wire_decode(prog, "f_$fn_raw", wire, "    ", mut out)
+                }
+            },
+            .FieldDetBool { field_name, optional, presence, target_idx, .. } => {
+                let fn_raw = b_raw_ident(field_name)
+                let tc = b_type_ident(prog.types[target_idx].name)
+                let (inner_ty, is_copy) = f_info.get_cloned(field_name) ?? (tc.clone(), false)
+                let mv = if is_copy { "" } else { "move " }
+                b_push(mut out, "    let det_more_$fn_raw = false")
+                if optional {
+                    let cond = match presence {
+                        .Always => "true",
+                        .Expr(te) => b_typed_expr(te, "f_"),
+                        .DottedBool { prev_field } => "det_more_${b_raw_ident(prev_field)}",
+                    }
+                    b_push(mut out, "    let f_$fn_raw: Option<$inner_ty> = if $cond {")
+                    b_push(mut out, "        let (v_$fn_raw, more_$fn_raw) = ${tc}_decode_det(mut r)?")
+                    b_push(mut out, "        det_more_$fn_raw = more_$fn_raw")
+                    b_push(mut out, "        .Some(${mv}v_$fn_raw)")
+                    b_push(mut out, "    } else {")
+                    b_push(mut out, "        .None")
+                    b_push(mut out, "    }")
+                } else {
+                    b_push(mut out, "    let (f_$fn_raw, more_$fn_raw) = ${tc}_decode_det(mut r)?")
+                    b_push(mut out, "    det_more_$fn_raw = more_$fn_raw")
+                }
+            },
+            .ContainingField { field_name, optional, presence, target_idx, det_name, .. } => {
+                let fn_raw = b_raw_ident(field_name)
+                let dn = b_raw_ident(det_name)
+                let tc = b_type_ident(prog.types[target_idx].name)
+                let (inner_ty, is_copy) = f_info.get_cloned(field_name) ?? (tc.clone(), false)
+                let mv = if is_copy { "" } else { "move " }
+                if optional {
+                    let cond = match presence {
+                        .Always => "true",
+                        .Expr(te) => b_typed_expr(te, "f_"),
+                        .DottedBool { prev_field } => "det_more_${b_raw_ident(prev_field)}",
+                    }
+                    b_push(mut out, "    let f_$fn_raw: Option<$inner_ty> = if $cond {")
+                    b_push(mut out, "        let (saved_$fn_raw, end_$fn_raw) = r.begin_region(det_$dn)?")
+                    b_push(mut out, "        errdefer r.restore_end(saved_$fn_raw)")
+                    b_push(mut out, "        let v_$fn_raw = ${tc}_decode(mut r)?")
+                    b_push(mut out, "        r.end_region(saved_$fn_raw, end_$fn_raw)")
+                    b_push(mut out, "        .Some(${mv}v_$fn_raw)")
+                    b_push(mut out, "    } else {")
+                    b_push(mut out, "        .None")
+                    b_push(mut out, "    }")
+                } else {
+                    b_push(mut out, "    let (saved_$fn_raw, end_$fn_raw) = r.begin_region(det_$dn)?")
+                    b_push(mut out, "    errdefer r.restore_end(saved_$fn_raw)")
+                    b_push(mut out, "    let f_$fn_raw: $inner_ty = ${tc}_decode(mut r)?")
+                    b_push(mut out, "    r.end_region(saved_$fn_raw, end_$fn_raw)")
+                }
+            },
+            .ChoiceField { field_name, optional, presence, choice_idx, tag_det, len_det, .. } => {
+                let fn_raw = b_raw_ident(field_name)
+                let td = b_raw_ident(tag_det)
+                let ld = b_raw_ident(len_det)
+                let cc = b_type_ident(prog.types[choice_idx].name)
+                let (inner_ty, is_copy) = f_info.get_cloned(field_name) ?? (cc.clone(), false)
+                let mv = if is_copy { "" } else { "move " }
+                if optional {
+                    let cond = match presence {
+                        .Always => "true",
+                        .Expr(te) => b_typed_expr(te, "f_"),
+                        .DottedBool { prev_field } => "det_more_${b_raw_ident(prev_field)}",
+                    }
+                    b_push(mut out, "    let f_$fn_raw: Option<$inner_ty> = if $cond {")
+                    b_push(mut out, "        let v_$fn_raw = ${cc}_decode(mut r, det_$td, det_$ld)?")
+                    b_push(mut out, "        .Some(${mv}v_$fn_raw)")
+                    b_push(mut out, "    } else {")
+                    b_push(mut out, "        .None")
+                    b_push(mut out, "    }")
+                } else {
+                    b_push(mut out, "    let f_$fn_raw: $inner_ty = ${cc}_decode(mut r, det_$td, det_$ld)?")
+                }
+            },
+        }
+    }
+}
+
+priv fn seq_post_decode_is_redundant(prog: LoweredProgram, idx: u64, steps: [WireStep]) -> bool {
+    match prog.types[idx].decl {
+        .Seq { fields, constraints, .. } => {
+            if constraints.len() > 0 {
+                return false
+            }
+            for f in fields {
+                if !(f.kind is .Named) {
+                    return false
+                }
+            }
+            for step in steps {
+                match step {
+                    .Field { wire, .. } => {
+                        if !(wire is .CallCodec) {
+                            return false
+                        }
+                    },
+                    .FieldDetBool
+                    | .ContainingField
+                    | .ChoiceField
+                    | .CheckChainOrder
+                    | .CheckPrmCount
+                    | .InsertedNull
+                    | .InsertedDetBool
+                    | .ReserveDet
+                    | .CountDet => {},
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn find_seq_fields(prog: LoweredProgram, idx: u64) -> Vec<LoweredField> {
+    let t = prog.types[idx]
+    match t.decl {
+        .Seq { fields, .. } => fields.clone(),
+        .Alias { base_idx, .. } => find_seq_fields(prog, base_idx),
+        _ => [],
+    }
+}
+
+// ============================================================================
+// Per-type declaration, default, validator, and codec printer
+// ============================================================================
+
+priv fn emit_b_type(prog: LoweredProgram, idx: u64, mut out: std.bytes.Bytes) fails { CompileError } {
+    let t = prog.types[idx]
+    let tname = b_type_ident(t.name)
+    if b_is_reserved_type(tname) {
+        fail fail_at(t.module_slug, 0, 1, "'${t.name}': type name collides with reserved Blood/runtime identifier '$tname'")
+    }
+    let repr = b_repr_type(prog, idx)
+    let is_copy = b_is_copy_type(prog, idx)
+    let derive_attr = if is_copy { "@derive(Copy, Eq)" } else { "@derive(Eq)" }
+
+    // 1. Struct or Enum declaration (only for Seq and Choice; primitives/aliases use native types)
+    match t.decl {
+        .Seq { fields, .. } => {
+            b_push(mut out, derive_attr)
+            b_push(mut out, "pub struct $tname {")
+            for f in fields {
+                let fn_id = b_ident(f.name)
+                let ft = b_field_type(prog, f)
+                b_push(mut out, "    pub $fn_id: $ft")
+            }
+            b_push(mut out, "}")
+        },
+        .Choice { alts } => {
+            // Check for reserved or colliding variant names after UpperCamel normalization
+            let seen_vars: Set<str> = Set.new()
+            for a in alts {
+                let vname = b_variant_name(a.name)
+                if b_is_keyword(vname) {
+                    fail fail_at(t.module_slug, 0, 1, "'${t.name}.${a.name}': normalized Blood variant name '$vname' is a reserved keyword")
+                }
+                if seen_vars.contains(vname) {
+                    fail fail_at(t.module_slug, 0, 1, "'${t.name}': Blood variant name collision '$vname'")
+                }
+                let _ = seen_vars.insert(move vname)
+            }
+            b_push(mut out, derive_attr)
+            b_push(mut out, "pub enum $tname {")
+            for a in alts {
+                let vname = b_variant_name(a.name)
+                let target_r = b_repr_type(prog, a.target_idx)
+                b_push(mut out, "    $vname($target_r)")
+            }
+            b_push(mut out, "}")
+        },
+        _ => {},
+    }
+
+    // 2. Constraint validator
+    b_push(mut out, "pub fn ${tname}_is_valid(val: $repr) -> bool {")
+    match t.decl {
+        .Int { signed, ranges, .. } => {
+            let cond = b_range_cond("val", ranges.view_of(), signed)
+            if cond == "true" {
+                b_push(mut out, "    let _ = val")
+                b_push(mut out, "    true")
+            } else {
+                b_push(mut out, "    $cond")
+            }
+        },
+        .Bool | .Null => {
+            b_push(mut out, "    let _ = val")
+            b_push(mut out, "    true")
+        },
+        .FixedBytes { len } => {
+            b_push(mut out, "    val.len() == $len")
+        },
+        .VarBytes { ranges, .. } => {
+            let cond = b_range_cond("val.len()", ranges.view_of(), false)
+            b_push(mut out, "    $cond")
+        },
+        .Alias { base_idx, constraints } => {
+            let base_c = b_type_ident(prog.types[base_idx].name)
+            if constraints.len() == 0 {
+                b_push(mut out, "    ${base_c}_is_valid(val)")
+            } else {
+                b_push(mut out, "    let ok = ${base_c}_is_valid(val)")
+                emit_b_wc_check(prog, constraints.view_of(), mut out)
+                b_push(mut out, "    ok")
+            }
+        },
+        .Seq { fields, constraints, .. } => {
+            b_push(mut out, "    let ok = true")
+            for f in fields {
+                let fn_id = b_ident(f.name)
+                match f.kind {
+                    .InlineInt { signed, ranges, .. } => {
+                        if f.optional {
+                            let cond = b_range_cond("fv", ranges.view_of(), signed)
+                            if cond != "true" {
+                                b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) { if !($cond) { ok = false } } }")
+                            }
+                        } else {
+                            let cond = b_range_cond("val.$fn_id", ranges.view_of(), signed)
+                            if cond != "true" {
+                                b_push(mut out, "    if ok && !($cond) { ok = false }")
+                            }
+                        }
+                    },
+                    .FixedBytes { len } => {
+                        if f.optional {
+                            b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) { if fv.len() != $len { ok = false } } }")
+                        } else {
+                            b_push(mut out, "    if ok && val.$fn_id.len() != $len { ok = false }")
+                        }
+                    },
+                    .VarBytes { ranges, .. } => {
+                        if f.optional {
+                            let cond = b_range_cond("fv.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) { if !($cond) { ok = false } } }")
+                        } else {
+                            let cond = b_range_cond("val.$fn_id.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok && !($cond) { ok = false }")
+                        }
+                    },
+                    .Ia5String { ranges, .. } => {
+                        if f.optional {
+                            let cond = b_range_cond("fv.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) { if !($cond) || !ia5_is_ascii(fv.view_of()) { ok = false } } }")
+                        } else {
+                            let cond = b_range_cond("val.$fn_id.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok && (!($cond) || !ia5_is_ascii(val.$fn_id.view_of())) { ok = false }")
+                        }
+                    },
+                    .SeqOf { elem_idx, ranges, .. } => {
+                        let ec = b_type_ident(prog.types[elem_idx].name)
+                        if f.optional {
+                            let cond = b_range_cond("fv.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) {")
+                            b_push(mut out, "        if !($cond) { ok = false }")
+                            b_push(mut out, "        if ok { for item in fv { if !${ec}_is_valid(item) { ok = false; break } } }")
+                            b_push(mut out, "    } }")
+                        } else {
+                            let cond = b_range_cond("val.$fn_id.len()", ranges.view_of(), false)
+                            b_push(mut out, "    if ok && !($cond) { ok = false }")
+                            b_push(mut out, "    if ok { for item in val.$fn_id { if !${ec}_is_valid(item) { ok = false; break } } }")
+                        }
+                    },
+                    .Named { target_idx } => {
+                        let tc = b_type_ident(prog.types[target_idx].name)
+                        if f.optional {
+                            b_push(mut out, "    if ok { if val.$fn_id is .Some(fv) { if !${tc}_is_valid(fv) { ok = false } } }")
+                        } else {
+                            b_push(mut out, "    if ok && !${tc}_is_valid(val.$fn_id) { ok = false }")
+                        }
+                    },
+                    .Bool | .Null => {},
+                }
+            }
+            emit_b_wc_check(prog, constraints.view_of(), mut out)
+            b_push(mut out, "    let _ = val")
+            b_push(mut out, "    ok")
+        },
+        .Choice { alts } => {
+            b_push(mut out, "    match val {")
+            for a in alts {
+                let vname = b_variant_name(a.name)
+                let tc = b_type_ident(prog.types[a.target_idx].name)
+                b_push(mut out, "        .$vname(v) => ${tc}_is_valid(v),")
+            }
+            b_push(mut out, "    }")
+        },
+    }
+    b_push(mut out, "}")
+
+    // 3. Default constructor (sets OPTIONAL fields to .None and CHOICE to its first variant)
+    b_push(mut out, "pub fn ${tname}_default() -> $repr {")
+    match t.decl {
+        .Int { signed, init_val, .. } => {
+            b_push(mut out, "    ${b_int_lit(init_val, signed)}")
+        },
+        .Bool => b_push(mut out, "    false"),
+        .Null => b_push(mut out, "    ()"),
+        .FixedBytes { len } => b_push(mut out, "    Vec.filled<u8>($len, 0)"),
+        .VarBytes { min, .. } => {
+            if min > 0 {
+                b_push(mut out, "    Vec.filled<u8>($min, 0)")
+            } else {
+                b_push(mut out, "    []")
+            }
+        },
+        .Alias { base_idx, .. } => {
+            let base_c = b_type_ident(prog.types[base_idx].name)
+            b_push(mut out, "    ${base_c}_default()")
+        },
+        .Seq { fields, .. } => {
+            // Prepare non-trivial Vec/SeqOf defaults before struct literal
+            for f in fields {
+                if !f.optional {
+                    let fn_raw = b_raw_ident(f.name)
+                    if f.kind is .SeqOf { elem_idx, min, .. } {
+                        let ec = b_type_ident(prog.types[elem_idx].name)
+                        let er = b_repr_type(prog, elem_idx)
+                        let elem_copy = b_is_copy_type(prog, elem_idx)
+                        let mv = if elem_copy { "" } else { "move " }
+                        b_push(mut out, "    let d_$fn_raw: Vec<$er> = []")
+                        if min > 0 {
+                            b_push(mut out, "    for _ in 0..$min { let e = ${ec}_default(); d_$fn_raw.push(${mv}e) }")
+                        }
+                    }
+                }
+            }
+            b_push(mut out, "    $tname {")
+            for f in fields {
+                let fn_id = b_ident(f.name)
+                let fn_raw = b_raw_ident(f.name)
+                if f.optional {
+                    b_push(mut out, "        $fn_id: .None,")
+                } else {
+                    let init_e = match f.kind {
+                        .InlineInt { signed, init_val, .. } => b_int_lit(init_val, signed),
+                        .Bool => "false",
+                        .Null => "()",
+                        .FixedBytes { len } => "Vec.filled<u8>($len, 0)",
+                        .VarBytes { min, .. } => {
+                            if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
+                        },
+                        .Ia5String { min, .. } => {
+                            if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
+                        },
+                        .SeqOf => "move d_$fn_raw",
+                        .Named { target_idx } => {
+                            let tc = b_type_ident(prog.types[target_idx].name)
+                            "${tc}_default()"
+                        },
+                    }
+                    b_push(mut out, "        $fn_id: $init_e,")
+                }
+            }
+            b_push(mut out, "    }")
+        },
+        .Choice { alts } => {
+            if alts.len() > 0 {
+                let vname = b_variant_name(alts[0].name)
+                let tc = b_type_ident(prog.types[alts[0].target_idx].name)
+                b_push(mut out, "    .$vname(${tc}_default())")
+            }
+        },
+    }
+    b_push(mut out, "}")
+
+    // 4. ACN Encode / Decode
+    if t.codec is .Some(codec) {
+        let req_bits = t.max_bits
+        let req_bytes = (req_bits / 8) + (if (req_bits & 7) != 0 { 1 } else { 0 })
+        b_push(mut out, "pub const ${tname}_MAX_BYTES: u64 = $req_bytes")
+        b_push(mut out, "pub const ${tname}_MAX_BITS: u64 = $req_bits")
+
+        match codec {
+            .Prim(wire) => {
+                b_push(mut out, "pub fn ${tname}_encode(val: $repr, mut w: BitWriter, mode: CheckMode) fails { CodecError } {")
+                b_push(mut out, "    if mode == .Check && !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                emit_b_wire_encode(prog, "val", wire, "    ", mut out)
+                b_push(mut out, "}")
+
+                b_push(mut out, "pub fn ${tname}_decode(mut r: BitReader) -> $repr fails { CodecError } {")
+                emit_b_wire_decode(prog, "val", wire, "    ", mut out)
+                b_push(mut out, "    if !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                b_push(mut out, "    val")
+                b_push(mut out, "}")
+            },
+            .Seq { calling, steps } => {
+                let seq_fields = find_seq_fields(prog, idx)
+                let ctor_name = repr.clone()
+
+                match calling {
+                    .Standard => {
+                        b_push(mut out, "pub fn ${tname}_encode(val: $repr, mut w: BitWriter, mode: CheckMode) fails { CodecError } {")
+                        b_push(mut out, "    if mode == .Check && !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                        emit_b_seq_steps_encode(prog, steps.view_of(), mut out)
+                        b_push(mut out, "    let _ = val")
+                        b_push(mut out, "}")
+
+                        let skip_post_check = seq_post_decode_is_redundant(prog, idx, steps.view_of())
+                        b_push(mut out, "pub fn ${tname}_decode(mut r: BitReader) -> $repr fails { CodecError } {")
+                        emit_b_seq_steps_decode(prog, seq_fields.view_of(), steps.view_of(), mut out)
+                        b_push(mut out, "    let out = $ctor_name {")
+                        for f in seq_fields {
+                            let fn_id = b_ident(f.name)
+                            let fn_raw = b_raw_ident(f.name)
+                            let mv = if b_field_is_copy(prog, f.kind) { "" } else { "move " }
+                            b_push(mut out, "        $fn_id: ${mv}f_$fn_raw,")
+                        }
+                        b_push(mut out, "    }")
+                        if !skip_post_check {
+                            b_push(mut out, "    if !${tname}_is_valid(out) { fail .InvalidConstraint }")
+                        }
+                        b_push(mut out, "    out")
+                        b_push(mut out, "}")
+                    },
+                    .DetBoolOut => {
+                        b_push(mut out, "pub fn ${tname}_encode_det(val: $repr, mut w: BitWriter, mode: CheckMode, det_val: bool) fails { CodecError } {")
+                        b_push(mut out, "    if mode == .Check && !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                        emit_b_seq_steps_encode(prog, steps.view_of(), mut out)
+                        b_push(mut out, "    let _ = val")
+                        b_push(mut out, "}")
+
+                        b_push(mut out, "pub fn ${tname}_decode_det(mut r: BitReader) -> ($repr, bool) fails { CodecError } {")
+                        b_push(mut out, "    let det_out = false")
+                        emit_b_seq_steps_decode(prog, seq_fields.view_of(), steps.view_of(), mut out)
+                        b_push(mut out, "    let out = $ctor_name {")
+                        for f in seq_fields {
+                            let fn_id = b_ident(f.name)
+                            let fn_raw = b_raw_ident(f.name)
+                            let mv = if b_field_is_copy(prog, f.kind) { "" } else { "move " }
+                            b_push(mut out, "        $fn_id: ${mv}f_$fn_raw,")
+                        }
+                        b_push(mut out, "    }")
+                        b_push(mut out, "    if !${tname}_is_valid(out) { fail .InvalidConstraint }")
+                        let mv_out = if is_copy { "" } else { "move " }
+                        b_push(mut out, "    (${mv_out}out, det_out)")
+                        b_push(mut out, "}")
+                    },
+                    .PrmUInt { param_name } => {
+                        let pn = b_raw_ident(param_name)
+                        b_push(mut out, "pub fn ${tname}_encode_prm(val: $repr, mut w: BitWriter, mode: CheckMode, det_$pn: u64) fails { CodecError } {")
+                        b_push(mut out, "    if mode == .Check && !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                        emit_b_seq_steps_encode(prog, steps.view_of(), mut out)
+                        b_push(mut out, "    let _ = val")
+                        b_push(mut out, "}")
+
+                        b_push(mut out, "pub fn ${tname}_decode_prm(mut r: BitReader, det_$pn: u64) -> $repr fails { CodecError } {")
+                        emit_b_seq_steps_decode(prog, seq_fields.view_of(), steps.view_of(), mut out)
+                        b_push(mut out, "    let out = $ctor_name {")
+                        for f in seq_fields {
+                            let fn_id = b_ident(f.name)
+                            let fn_raw = b_raw_ident(f.name)
+                            let mv = if b_field_is_copy(prog, f.kind) { "" } else { "move " }
+                            b_push(mut out, "        $fn_id: ${mv}f_$fn_raw,")
+                        }
+                        b_push(mut out, "    }")
+                        b_push(mut out, "    if !${tname}_is_valid(out) { fail .InvalidConstraint }")
+                        b_push(mut out, "    out")
+                        b_push(mut out, "}")
+                    },
+                }
+            },
+            .Choice { alts, .. } => {
+                b_push(mut out, "pub fn ${tname}_encode(val: $repr, mut w: BitWriter, mode: CheckMode) -> u64 fails { CodecError } {")
+                b_push(mut out, "    if mode == .Check && !${tname}_is_valid(val) { fail .InvalidConstraint }")
+                b_push(mut out, "    let tag: u64 = match val {")
+                for a in alts {
+                    let vname = b_variant_name(a.name)
+                    let tc = b_type_ident(prog.types[a.target_idx].name)
+                    b_push(mut out, "        .$vname(v) => { ${tc}_encode(v, mut w, .Skip)?; ${a.tag} },")
+                }
+                b_push(mut out, "    }")
+                b_push(mut out, "    w.pad_to_byte()")
+                b_push(mut out, "    tag")
+                b_push(mut out, "}")
+
+                b_push(mut out, "pub fn ${tname}_decode(mut r: BitReader, tag: u64, len: u64) -> $repr fails { CodecError } {")
+                b_push(mut out, "    let (saved_end, region_end) = r.begin_region(len)?")
+                b_push(mut out, "    errdefer r.restore_end(saved_end)")
+                b_push(mut out, "    let out: $repr = match tag {")
+                for a in alts {
+                    let vname = b_variant_name(a.name)
+                    let tc = b_type_ident(prog.types[a.target_idx].name)
+                    let alt_copy = b_is_copy_type(prog, a.target_idx)
+                    let mv = if alt_copy { "" } else { "move " }
+                    b_push(mut out, "        ${a.tag} => { let v = ${tc}_decode(mut r)?; .$vname(${mv}v) },")
+                }
+                b_push(mut out, "        _ => { r.end_region(saved_end, region_end); fail .InvalidChoiceTag },")
+                b_push(mut out, "    }")
+                b_push(mut out, "    r.end_region(saved_end, region_end)")
+                b_push(mut out, "    if !${tname}_is_valid(out) { fail .InvalidConstraint }")
+                b_push(mut out, "    out")
+                b_push(mut out, "}")
+            },
+        }
+    }
+    b_push(mut out, "")
+}
+
+// ============================================================================
+// Public entry points
+// ============================================================================
+
+pub fn emit_blood_program(prog: LoweredProgram, pkg_name: str, ns: str) -> Vec<EmittedFile> fails { CompileError } {
+    let files = emit_blood_runtime(pkg_name, ns)
+
+    for lm in prog.modules {
+        let out = std.bytes.Bytes.with_capacity(4096)
+        b_push(mut out, "// Generated by spec/asn1c from ${lm.name}. Do not edit.")
+        b_push(mut out, "namespace $ns")
+        b_push(mut out, "")
+        if lm.mapping_decls.len() > 0 {
+            b_push(mut out, "// External ACN mapping functions expected in namespace $ns:")
+            b_push(mut out, "// Note: Blood traps on u64 underflow; decode mappings that subtract a header")
+            b_push(mut out, "// offset (e.g. lxxx - 2, lbox - 8, psot - 12) must guard `n < offset` and")
+            b_push(mut out, "// return `std.u64.MAX` so region bounds checks reject invalid lengths cleanly.")
+            for md in lm.mapping_decls {
+                if md.need_encode {
+                    b_push(mut out, "//   pub fn ${md.name}_encode(n: u64) -> u64")
+                }
+                if md.need_decode {
+                    b_push(mut out, "//   pub fn ${md.name}_decode(n: u64) -> u64")
+                }
+            }
+            b_push(mut out, "")
+        }
+
+        for tidx in lm.type_indices {
+            emit_b_type(prog, tidx, mut out)?
+        }
+
+        let content = out.to_str() catch {
+            std.Malformed { .. } => fail fail_at(lm.slug, 0, 1, "internal UTF-8 error emitting Blood module"),
+        }
+        let fname = "src/${b_file_slug(lm.slug)}.blood"
+        files.push(EmittedFile { name: move fname, content: move content })
+    }
+
+    files
+}
+
+pub fn emit_blood_pdus(model: ResolvedModel, root_names: [str]) -> Vec<EmittedFile> fails { CompileError } {
+    let prog = lower_pdus(model, root_names)?
+    emit_blood_program(prog, "j2k_wire", "j2k_wire")?
+}
+
+pub fn emit_blood_all(model: ResolvedModel) -> Vec<EmittedFile> fails { CompileError } {
+    let prog = lower_all(model)?
+    emit_blood_program(prog, "j2k_wire", "j2k_wire")?
+}
