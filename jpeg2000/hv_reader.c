@@ -1012,8 +1012,8 @@ typedef struct {
     hv_opacity opacity;         /* of the jp2h's cdef */
 } jpx_layers;
 
-/* The channels of the next codestream (hv_rule_channels), its signs
- * allocated where it has any of its own. */
+/* The channels of the next codestream (hv_rule_channels), its signs and
+ * depths allocated where it has any of its own. */
 static const char *read_channels(jpx_layers *x, const hv_header *own) {
     hv_channels *out = &x->streams[x->nstreams];
     int inherits = own == NULL || !(own->ihdr || own->bpcc || own->pclr || own->cmap);
@@ -1023,7 +1023,7 @@ static const char *read_channels(jpx_layers *x, const hv_header *own) {
         *out = hv_rule_channels(own, x->defaults);
         if (out->mixed) {
             const char *error;
-            out->is_signed = calloc(HV_CHANNEL_WORDS(out->count) + 1, sizeof *out->is_signed);
+            out->is_signed = calloc(HV_CHANNEL_WORDS(out->count), sizeof *out->is_signed);
             if (out->is_signed == NULL)
                 return "out of memory";
             if ((error = hv_rule_channel_signs(own, x->defaults, out, &x->work, x->size)) != NULL) {
@@ -1098,7 +1098,7 @@ static const char *check_layer(jpx_layers *x, const hv_box *jplh, uint64_t index
         hv_rule_opacity(h, &own);
         opacity = &own;
     }
-    if (h->opct_nch == 0 && !h->cdef && (h->opct || x->defaults == NULL || !x->defaults->cdef))
+    if (!h->opct && !h->cdef && (x->defaults == NULL || !x->defaults->cdef))
         return NULL;                    /* nothing to check */
     if (h->creg_entries != NULL && m > 1 && jclx->c == 0)
         m = 1;
@@ -1442,10 +1442,12 @@ const char *hv_read_siz(const uint8_t *buf, size_t size, SizFixed *fixed,
 
 /* COD: the shared cross-field rules, with the SIZ they depend on. SOP is
  * outside the profile, but only the full scope checks it: a transcoder's
- * input may carry SOP, its output may not. */
+ * input may carry SOP, its output may not. A tile's COD may override the
+ * main header's, which hv_segments then checks. */
 static const char *check_cod(const hv_codestream *cs, const Cod *c) {
     const char *error = hv_rule_cod(&c->scod, &c->spcod, profile_full(cs));
     if (error != NULL) return error;
+    if (cs->state == ST_MAIN && !packets_only(cs) && !profile_headers(cs)) return NULL;
     return packets_only(cs) && !profile_headers(cs)
                ? hv_rule_siz_geometry(&cs->siz, &c->sgcod)
                : hv_rule_siz(&cs->siz, &c->sgcod, profile_headers(cs));
@@ -1471,7 +1473,7 @@ void hv_plt_init(hv_plt_reader *r, hv_plt_mode mode) {
     memset(r, 0, sizeof *r);
     r->mode = mode;
     r->cached_byte = 256;
-    if (mode != HV_PLT_STANDARD && mode != HV_PLT_PADDING && mode != HV_PLT_PROFILE)
+    if (mode != HV_PLT_STANDARD && mode != HV_PLT_PROFILE)
         r->error = "invalid PLT mode";
 }
 
@@ -1490,14 +1492,12 @@ const char *hv_plt_begin(hv_plt_reader *r, const hv_plt *plt) {
         return r->error = "invalid PLT";
     r->pos = plt->start;
     r->end = plt->end;
-    r->rule_error = hv_rule_zplt(&r->zplt, plt->zplt,
-                                 r->mode != HV_PLT_STANDARD);
+    r->rule_error = hv_rule_zplt(&r->zplt, plt->zplt, r->mode == HV_PLT_PROFILE);
     return NULL;
 }
 
 int hv_plt_read(hv_plt_reader *r, const uint8_t *buf, uint64_t *value) {
     int profile = r->mode == HV_PLT_PROFILE;
-    int per_tile_part = r->mode == HV_PLT_PADDING;
     if (r->error != NULL) return -1;
     while (r->pos < r->end) {
         uint64_t v;
@@ -1529,9 +1529,7 @@ int hv_plt_read(hv_plt_reader *r, const uint8_t *buf, uint64_t *value) {
             continue;
         }
         if (r->rule_error != NULL) continue;
-        r->rule_error = per_tile_part
-            ? (v != 0 && r->zeros != 0 ? "plt.padding-position" : NULL)
-            : hv_rule_plt_entry(&r->count, v, profile);
+        r->rule_error = hv_rule_plt_entry(&r->count, v, profile);
         if (r->rule_error != NULL) continue;
         if (v == 0) {
             r->zeros++;
@@ -1668,8 +1666,7 @@ static int open_codestream_siz(hv_codestream *cs, const uint8_t *buf, size_t sta
     cs->mode = operation;
     if (operation < HV_READ_VALIDATE || operation > HV_READ_PACKETS_JPIP)
         return fail(cs, "invalid codestream read mode", start);
-    hv_plt_init(&cs->plt_reader, profile_full(cs) ? HV_PLT_PROFILE
-                : operation == HV_READ_PADDED ? HV_PLT_PADDING : HV_PLT_STANDARD);
+    hv_plt_init(&cs->plt_reader, profile_full(cs) ? HV_PLT_PROFILE : HV_PLT_STANDARD);
     if (start > end)
         return fail(cs, "codestream ends before it starts", start);
     if (HV_DECODE(MarkerCode, &m, buf, start, min_size(end - start, MARKER)) != 0 || m != HV_SOC)
@@ -1912,12 +1909,44 @@ static int decode_cod(hv_codestream *cs, CodSegment *cod, size_t end, hv_item *i
     return 0;
 }
 
+/* SCod (one byte), progression (one), layers (two), MCT (one): T.800
+ * Tables A.12-A.14. Do not decode SPcod. */
+static int cod_mct(const uint8_t *buf, const hv_marker *m) {
+    enum { MCT_OFFSET = 4 };
+    if (m->end - m->payload <= MCT_OFFSET || buf[m->payload + MCT_OFFSET] > 1) return -1;
+    return buf[m->payload + MCT_OFFSET];
+}
+
+/* Whether the main COD's MCT holds in some tile, the first SOT at pos: a
+ * tile's COD overrides it (A.6.1). It does where the tile-parts do not read
+ * through, whose validation is separate. */
+static int mct_in_tiles(const uint8_t *buf, size_t pos, size_t end) {
+    hv_marker m;
+    SotSegment sot;
+    while (hv_marker_read(buf, pos, end, &m) == NULL && m.code == HV_SOT) {
+        int mct = 1;
+        if (HV_DECODE(SotSegment, &sot, buf, pos + MARKER,
+                      min_size(end - pos - MARKER, HV_FIXED(SotSegment))) != 0)
+            return 1;
+        while (sot.tpsot == 0 && m.code != HV_SOD) {
+            if (hv_marker_read(buf, m.end, end, &m) != NULL) return 1;
+            if (m.code == HV_COD) mct = cod_mct(buf, &m);
+        }
+        if (sot.tpsot == 0 && mct != 0) return 1;
+        if (sot.psot == 0) return 0;
+        if (sot.psot > end - pos || m.end - pos > sot.psot) return 1;
+        pos += (size_t)sot.psot;
+    }
+    return m.code != HV_EOC;
+}
+
 /* Header boxes use SIZ and, for JP2 channel checks, COD's MCT byte.
  * Other coding fields stay opaque. Preserve framing and marker counts. */
 static int read_main_header(hv_codestream *cs, const uint8_t *buf, size_t start, size_t end,
                             int jpx, int *mct) {
     hv_marker m;
     const char *error;
+    size_t cod = 0;
     if (open_codestream_siz(cs, buf, start, end, HV_READ_VALIDATE, SIZ_HEADER) != 0)
         return -1;
     cs->pos = cs->siz_end;
@@ -1930,6 +1959,10 @@ static int read_main_header(hv_codestream *cs, const uint8_t *buf, size_t start,
                 return fail(cs, "codestream.one-cod-before-sot", m.start);
             if (cs->qcds != 1)
                 return fail(cs, "codestream.one-qcd-before-sot", m.start);
+            if (*mct != 0 && !mct_in_tiles(buf, m.start, end))
+                *mct = 0;
+            if ((error = hv_rule_siz_header(&cs->siz, *mct)) != NULL)
+                return fail(cs, error, cod);
             return 0;
         }
         if (m.code == HV_EOC)
@@ -1939,16 +1972,9 @@ static int read_main_header(hv_codestream *cs, const uint8_t *buf, size_t start,
         if (m.code == HV_COD) {
             if (cs->cods != 0)
                 return fail(cs, "codestream.one-cod-before-sot", m.start);
-            if (!jpx) {
-                /* SCod (one byte), progression (one), layers (two), MCT
-                 * (one): T.800 Tables A.12-A.14. Do not decode SPcod. */
-                enum { MCT_OFFSET = 4 };
-                if (m.end - m.payload <= MCT_OFFSET || buf[m.payload + MCT_OFFSET] > 1)
-                    return fail(cs, "invalid COD", m.start);
-                *mct = buf[m.payload + MCT_OFFSET];
-                if ((error = hv_rule_siz_header(&cs->siz, *mct)) != NULL)
-                    return fail(cs, error, m.start);
-            }
+            if (!jpx && (*mct = cod_mct(buf, &m)) < 0)
+                return fail(cs, "invalid COD", m.start);
+            cod = m.start;
             cs->cods++;
         } else if (m.code == HV_QCD) {
             if (cs->qcds != 0)
@@ -2143,13 +2169,11 @@ int hv_codestream_next(hv_codestream *cs, hv_item *item) {
             if (profile_full(cs) && cs->plts == 0)
                 return fail(cs, "codestream.no-plt", cs->tp_start);
             /* The PLT coverage, and at the standard layer the rules at the
-             * end of a tile-part header (hv_segments_data); zero entries
-             * HV_READ_PADDED has accepted are not passed on. */
+             * end of a tile-part header (hv_segments_data). */
             if (!packets_only(cs) && cs->mode != HV_READ_JPIP_INDEX) {
                 const hv_tile_plt plt = {
-                    (unsigned)cs->plts, cs->plt_reader.packets,
-                    cs->plt_reader.mode == HV_PLT_PADDING ? 0 : cs->plt_reader.zeros,
-                    cs->plt_reader.sum
+                    (unsigned)cs->plts, cs->plt_reader.packets, cs->plt_reader.zeros,
+                    cs->plt_reader.sum, cs->mode == HV_READ_PADDED
                 };
                 if (poc_records(cs) != 0)
                     return fail(cs, "out of memory", cs->tp_start);

@@ -102,9 +102,10 @@ typedef struct {
 } row;
 
 /* The first embedded codestream the reader rejects at the standard layer
- * (hv_codestream_check, flags 0), or NULL; a framing error of the boxes
- * too. */
-static const char *standard_codestreams(const uint8_t *buf, size_t size, size_t *at) {
+ * (hv_codestream_check, HV_READ_VALIDATE or HV_READ_PADDED), or NULL; a
+ * framing error of the boxes too. */
+static const char *standard_codestreams(const uint8_t *buf, size_t size, hv_read_mode mode,
+                                        size_t *at) {
     hv_boxes it;
     hv_box box;
     const char *error = NULL;
@@ -112,7 +113,7 @@ static const char *standard_codestreams(const uint8_t *buf, size_t size, size_t 
     hv_boxes_file(&it, buf, size);
     while ((status = hv_boxes_next(&it, &box, &error, at)) == 1)
         if (box.type == HV_BOX_JP2C &&
-            (error = hv_codestream_check(buf, box.payload, box.end, HV_READ_VALIDATE, at)) != NULL)
+            (error = hv_codestream_check(buf, box.payload, box.end, mode, at)) != NULL)
             return error;
     return status < 0 ? error : NULL;
 }
@@ -280,7 +281,7 @@ static void check_corpus(const char *dir) {
          * standard label and a codestream rule the manifest names. */
         {
             size_t at = 0;
-            const char *standard = standard_codestreams(buf, size, &at);
+            const char *standard = standard_codestreams(buf, size, HV_READ_VALIDATE, &at);
             snprintf(detail, sizeof detail, "%s: codestream check %s at %zu, manifest %s (%s)",
                      field[0], standard ? standard : "valid", at, field[2], field[4]);
             if (strcmp(field[2], "valid") == 0)
@@ -288,6 +289,11 @@ static void check_corpus(const char *dir) {
             else if (codestream_rule(field[4]))
                 check(standard != NULL && strcmp(standard, field[4]) == 0,
                       "(f) codestream rule name at the standard layer", detail);
+            if (standard == NULL) {
+                const char *padded = standard_codestreams(buf, size, HV_READ_PADDED, &at);
+                check(padded == NULL, "HV_READ_PADDED accepts what HV_READ_VALIDATE does",
+                      padded != NULL ? padded : field[0]);
+            }
         }
         valid += expected;
 

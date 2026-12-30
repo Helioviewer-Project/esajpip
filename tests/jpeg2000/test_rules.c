@@ -125,9 +125,9 @@ static void plt_boundaries(void) {
     for (delta = -1; delta <= 1; delta++) {
         rule(hv_rule_plt_coverage((uint64_t)(20 + delta), 20, 0),
              delta == 0 ? NULL : "plt.coverage", "PLT coverage without SOP");
-        rule(hv_rule_plt_coverage((uint64_t)(8 + delta), 20, 2),
+        rule(hv_rule_plt_coverage((uint64_t)(8 + delta), 20, 12),
              delta == 0 ? NULL : "plt.coverage", "PLT coverage excluding two SOPs");
-        rule(hv_rule_plt_coverage((uint64_t)(20 + delta), 20, 2),
+        rule(hv_rule_plt_coverage((uint64_t)(20 + delta), 20, 12),
              delta == 0 ? NULL : "plt.coverage", "PLT coverage including SOPs");
     }
     s.fixed = &f; f.csiz = 1; f.ysiz = 1; cod.layers = 1;
@@ -786,6 +786,7 @@ static void progression_sampling(void) {
         Cod cod = {0};
         Qcd q;
         const uint8_t poc[] = {0, 0, 0, 1, 33, 2, (uint8_t)order};
+        const uint8_t lrcp[] = {0, 0, 0, 1, 33, 2, 0};
         int fits = (order != 2 && order != 3) || (x & (x - 1)) == 0, own;
         f.xsiz = f.ysiz = f.xtsiz = f.ytsiz = 300; f.csiz = 2;
         k[0].xrsiz = k[0].yrsiz = k[1].xrsiz = 1; k[1].yrsiz = x;
@@ -804,9 +805,31 @@ static void progression_sampling(void) {
             rule(hv_segments_data(&s, poc, 0, &plt), fits ? NULL : "cod.progression-sampling",
                  "COD progression and sampling");
         }
-        hv_segments_init(&s, &siz, states, 0);
-        rule(hv_segments_main(&s, HV_POC, NULL, NULL, poc, sizeof poc),
-             fits ? NULL : "poc.progression-sampling", "POC progression and sampling");
+        /* A main POC, for a tile without one, and with one to LRCP; a
+         * tile's own POC. */
+        cod.sgcod.progression = 0;
+        for (own = 0; own < 3; own++) {
+            hv_poc_record records[2];
+            const uint8_t *tile_poc = own == 1 ? lrcp : poc;
+            memset(states, 0, sizeof states);
+            memset(&tile, 0, sizeof tile);
+            hv_segments_init(&s, &siz, states, 0);
+            s.records = records;
+            hv_segments_main(&s, HV_COD, &cod, NULL, NULL, 0);
+            hv_segments_main(&s, HV_QCD, NULL, &q, NULL, 0);
+            if (own < 2)
+                rule(hv_segments_main(&s, HV_POC, NULL, NULL, poc, sizeof poc), NULL,
+                     "main POC progression, for the tiles without a POC");
+            hv_segments_tile_part(&s, &tile, 0, 0, 100);
+            if (own > 0)
+                rule(hv_segments_tile(&s, HV_POC, NULL, NULL, tile_poc, sizeof poc),
+                     fits || own == 1 ? NULL : "poc.progression-sampling",
+                     "tile POC progression and sampling");
+            if (own < 2)
+                rule(hv_segments_data(&s, poc, 0, &plt),
+                     fits || own == 1 ? NULL : "poc.progression-sampling",
+                     "main POC progression and sampling");
+        }
     }
 }
 
@@ -1004,7 +1027,7 @@ static void layer_opacity(void) {
             unsigned kind = draw(&seed, 4), c, count = 1 + draw(&seed, CHANNELS);
             streams[i].count = count;
             streams[i].mixed = kind > 1;
-            streams[i].all_signed = kind == 1;
+            streams[i].depth = kind == 1 ? 0x87 : 7;
             streams[i].is_signed = kind > 1 ? words[i] : NULL;
             for (c = 0; kind > 1 && c < count; c++)
                 if (draw(&seed, 4) == 0) words[i][c / 64] |= (uint64_t)1 << (c % 64);
@@ -1016,7 +1039,7 @@ static void layer_opacity(void) {
             creg[i * HV_CREG_ENTRY + 1] = (uint8_t)s;
             for (c = 0; c < streams[s].count; c++)
                 is_signed[channels++] = streams[s].mixed ? words[s][c / 64] >> (c % 64) & 1
-                                                         : streams[s].all_signed != 0;
+                                                         : streams[s].depth >> 7;
         }
         layer.creg = 1;
         hv_rule_creg_entries(&layer, creg, STREAMS);
@@ -1044,7 +1067,8 @@ static void layer_opacity(void) {
     {   /* The work of reading signs is bounded, as a verdict of its own. */
         hv_header h;
         hv_channels c;
-        uint64_t signs[1] = {0}, work = 0;
+        uint64_t signs[HV_CHANNEL_WORDS(2)] = {0}, work = 0;
+        const uint8_t *kept = (const uint8_t *)(signs + 1);
         const uint8_t depths[2] = {7, 0x87};
         hv_header_init(&h, HV_BOX_JPCH, 1);
         h.ihdr = 1; h.image.nc = 2; h.image.bpc = 255;
@@ -1055,10 +1079,87 @@ static void layer_opacity(void) {
         c.is_signed = signs;
         rule(hv_rule_channel_signs(&h, NULL, &c, &work, 100), NULL, "signs of two channels");
         check(signs[0] == 2 && work == 2, "the second is signed");
+        check(kept[0] == 7 && kept[1] == 0x87, "their bit depths");
         work = (1u << 24) + 99;
         rule(hv_rule_channel_signs(&h, NULL, &c, &work, 100), "cdef.sign-limit",
              "signs past the limit");
     }
+}
+
+/* The opct of a layer against a channel by channel reading of its
+ * codestreams (T.801 M.11.7.6), whose chroma-key values are right but for one
+ * change in most rounds. */
+static void layer_opct(void) {
+    enum { STREAMS = 4, CHANNELS = 70, ROUNDS = 6000, LISTED = 3 };
+    uint32_t seed = 3;
+    unsigned seen[5] = {0};
+    int round;
+    for (round = 0; round < ROUNDS; round++) {
+        uint64_t words[STREAMS][HV_CHANNEL_WORDS(CHANNELS)] = {{0}}, work = 0;
+        hv_channels streams[STREAMS];
+        uint8_t depths[STREAMS][CHANNELS], creg[LISTED * HV_CREG_ENTRY] = {0};
+        uint8_t all[LISTED * CHANNELS], opct[2 + 5 * LISTED * CHANNELS + 1];
+        unsigned listed = 1 + draw(&seed, LISTED), change = draw(&seed, 6), i, c, k, at = 2, at_last = 2;
+        unsigned most = draw(&seed, 2) ? 2 : CHANNELS;
+        size_t channels = 0, n;
+        hv_header layer;
+        const char *want = NULL, *names[5] = {NULL, "opct.channels", "opct.opacity-signed",
+                                              "opct.length", "opct.padding"};
+        for (i = 0; i < STREAMS; i++) {
+            hv_header h;
+            unsigned count = 1 + draw(&seed, most), alike = draw(&seed, 2);
+            for (c = 0; c < count; c++)
+                depths[i][c] = alike && c > 0 ? depths[i][0]
+                                              : (uint8_t)(draw(&seed, 38) | draw(&seed, 2) << 7);
+            hv_header_init(&h, HV_BOX_JPCH, 1);
+            h.ihdr = 1; h.image.nc = count; h.image.bpc = alike ? depths[i][0] : 255;
+            if (!alike) {
+                h.bpcc = 1;
+                hv_rule_bpcc(&h, depths[i], count);
+            }
+            streams[i] = hv_rule_channels(&h, NULL);
+            check(streams[i].count == count && streams[i].mixed != (int)alike, "channels of a codestream");
+            if (streams[i].mixed) {
+                streams[i].is_signed = words[i];
+                rule(hv_rule_channel_signs(&h, NULL, &streams[i], &work, 1000), NULL, "their depths");
+            }
+        }
+        for (i = 0; i < listed; i++) {
+            unsigned s = draw(&seed, STREAMS);
+            creg[i * HV_CREG_ENTRY + 1] = (uint8_t)s;
+            for (c = 0; c < streams[s].count; c++) all[channels++] = depths[s][c];
+        }
+        opct[0] = (uint8_t)draw(&seed, 3);
+        n = 1;
+        if (opct[0] == 2) {
+            opct[1] = (uint8_t)channels;
+            for (c = 0; c < channels; c++) {
+                unsigned bits = (all[c] & 0x7Fu) + 1, bytes = (bits + 7) / 8;
+                uint64_t v = 0;
+                for (k = 0; k < bits; k++) v |= (uint64_t)draw(&seed, 2) << k;
+                if (all[c] >> 7 && v >> (bits - 1)) v |= ~(uint64_t)0 << bits;
+                at_last = at;
+                for (k = bytes; k-- > 0; ) opct[at++] = (uint8_t)(v >> (8 * k));
+            }
+            n = at;
+            c = (all[channels - 1] & 0x7Fu) + 1;
+            if (change == 1) { opct[1]++; want = names[1]; }
+            if (change == 2) { opct[n++] = 0; want = names[3]; }
+            if (change == 3) { n--; want = names[3]; }
+            if (change == 4 && c % 8 != 0) { opct[at_last] ^= 0x80; want = names[4]; }
+            if (n - 2 < opct[1]) continue;      /* the box tree rejects it */
+        } else {
+            want = channels < 2 ? names[1] : all[channels - 1] >> 7 ? names[2] : NULL;
+        }
+        hv_header_init(&layer, HV_BOX_JPLH, 1);
+        layer.creg = layer.opct = 1;
+        hv_rule_creg_entries(&layer, creg, listed);
+        hv_rule_opct(&layer, opct, n);
+        rule(hv_rule_layer_channels(&layer, NULL, NULL, streams, STREAMS, 0, (hv_creg_map){0, 0}),
+             want, "opct of a layer");
+        for (i = 0; i < 5; i++) seen[i] += names[i] == want;
+    }
+    for (round = 0; round < 5; round++) check(seen[round] > 100, "each outcome of an opct");
 }
 
 int main(void) {
@@ -1082,6 +1183,7 @@ int main(void) {
     main_poc_covers_all();
     channel_contexts();
     layer_opacity();
+    layer_opct();
     if (!failures) puts("all rule boundaries passed");
     return failures != 0;
 }

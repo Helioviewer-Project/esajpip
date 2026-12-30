@@ -171,8 +171,9 @@ length gives:
   Zplt of the header (in the profile
   `plt.zplt-sequence`, 0, 1, 2, ... in segment order; at the standard layer
   each once, in any order, `plt.zplt-index`), then each entry
-  (`plt.value-overflow`, the padding rules), then the header's entries
-  against the data at SOD (`plt.coverage`, `plt.zero-length`). An entry is
+  (`plt.value-overflow`, the profile's padding rules), then the header's
+  entries against the data at SOD (`plt.zero-length`, with `HV_READ_PADDED`
+  `plt.padding-position`, and `plt.coverage`). An entry is
   an `Iplt`, at most ten bytes, in the profile; at the standard layer any
   number of leading zero groups (Table A.36 sets no limit). The entries
   stay in the caller's buffer; `hv_plt_next` reads them as the standard
@@ -232,14 +233,14 @@ largest encoding of each type the reader and writer decode or encode.
 
 `MarkerCode`, `SegmentLength`, `DataReferenceCount`, `FeatureCount`,
 `FragmentCount`, `BitDepth`, `CdefCount`, `UuidCount` and `CrefType` are
-8-byte integers. `hv_codestream` is 10,616 bytes, of which `hv_segments`,
-the state of the rules across segments, is 8,568 (the PLM and PPM series
-and TLM's entries, 256 segments each); it allocates only SIZ's components
-(32 bytes each, at most 16,384: more is `invalid SIZ`), at the standard
-layer each component's state for `hv_segments` (60 bytes each), and the
-per-tile tile-part counts. `hv_header`, for the header box checks, is 832
-bytes: of the `bpcc`, `cmap` and `cdef` boxes it keeps where the entries
-are, which the file's buffer holds until the codestream's header is
+8-byte integers. `hv_codestream` is 13,688 bytes, of which `hv_segments`,
+the state of the rules across segments, is 11,592 (the PLM, PPM and PLT
+series and TLM's entries, 256 segments each); it allocates only SIZ's
+components (32 bytes each, at most 16,384: more is `invalid SIZ`), at the
+standard layer each component's state for `hv_segments` (292 bytes each),
+and the per-tile tile-part counts. `hv_header`, for the header box checks, is 880
+bytes: of the `bpcc`, `cmap`, `cdef` and `opct` boxes it keeps where the
+entries are, which the file's buffer holds until the codestream's header is
 checked, and the bit depths of the palette's columns. A `cdef` box's
 entries are allocated while it is read, with room to sort them (32 bytes
 each, at most 65,535), and the header checks allocate the extents of the
@@ -291,9 +292,12 @@ writers; it does not validate the declared profile's requirements.
   the model's standard layer; it may list fewer, as a tile's last packets may
   be dropped (T.800 B.11). A codestream with T.801 extensions, and tiles past
   2^24 resolutions of tile-components, are not counted.
-- `HV_READ_PADDED` (`hv_walk -p`) accepts trailing zero PLT entries in each
-  tile-part. Nonzero lengths after padding remain an error. This is a separate
-  validation operation; it is not combined with the serving mode.
+- `HV_READ_PADDED` (`hv_walk -p`) also accepts zero PLT entries after the last
+  packet of each tile-part, in the order of the Zplt. Nonzero lengths after
+  such padding remain an error. It accepts whatever `HV_READ_VALIDATE` does:
+  the PLT segments in any order, and with packed packet headers (PPM, PPT)
+  zero entries anywhere. This is a separate validation operation; it is not
+  combined with the serving mode.
 - `HV_READ_JPIP` (`hv_walk -P`) enforces serving geometry, supported markers,
   tile-part limits and complete PLT coverage. QCD/COM bodies remain opaque.
   `HV_READ_JPIP_INDEX` uses the same structure requirements but validates PLT
@@ -356,9 +360,9 @@ writers; it does not validate the declared profile's requirements.
   the `ihdr`'s IPR against the file's IPR boxes (`ihdr.ipr`); in a JPX
   file an IPR box in a `jpch` (`jpch.ipr`), one in the file for a
   codestream whose `ihdr` has IPR 1 (`jpx.ipr`), `creg` in every `jplh`, those of a `jclx`
-  included, or none (`jpx.creg`), the `cdef` of each compositing layer, and the
-  NCH of a chroma-key `opct`, against the channels of its codestreams
-  (`hv_rule_layer_channels`), the layers a `jclx` defines M times over
+  included, or none (`jpx.creg`), the `cdef` or `opct` of each compositing
+  layer against the channels of its codestreams, their number, signs and,
+  for a chroma key, bit depths (`hv_rule_layer_channels`), the layers a `jclx` defines M times over
   included, each of its boxes read once, in a baseline file the first
   compositing layer's rules
   (`jpxb.*`), and in a file that lists `jp2 ` the JP2 file's rules on

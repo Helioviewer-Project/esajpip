@@ -40,6 +40,10 @@ static inline hv_siz cf_siz_view(const Siz *s) {
 const char *cf_check_jpx(const Jp2Family *file, const unsigned char *data, size_t len);
 const char *cf_check_jp2(const Jp2File *file, const unsigned char *data, size_t len);
 
+/* The multiple component transform of a codestream's main COD, 0 where the
+ * CODs of its tiles all turn it off (-1 without a COD). */
+int cf_mct(const Codestream *cs);
+
 /* Layer-2 struct families. */
 const char *cf_check_jp2_profile(const Jp2File_Profile *file);
 const char *cf_check_jpx_profile(const JpxFile_Profile *file);

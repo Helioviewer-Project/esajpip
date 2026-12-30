@@ -2046,6 +2046,74 @@ static void rule_sop_ends_ff(Jp2Family *f, int box) {
     cs->segments.arr[3].tilePart.rest.headers.arr[1].ppt.body.data.arr[0] = 1;
 }
 
+/* Two packets with an SOP each, the tile cut in the second: `left` bytes of
+ * its SOP are there, 2 to 5 (T.800 B.11). The PLT lists them, or leaves the
+ * SOP out. */
+static void sop_cut(Jp2Family *f, int box, int left, int outside) {
+    static const unsigned char data[13] = {0xFF, 0x91, 0, 4, 0, 0, 0, 0xFF, 0x91, 0, 4, 0, 0};
+    int lengths[2] = {7, 0};
+    lengths[1] = left;
+    cod_of(f, box)->scod.sopMarkers = 1;
+    set_packets(f, box, data, lengths, 2);
+    if (outside) {
+        Plt *plt = &first_tile_part(f, box)->rest.headers.arr[0].plt.body;
+        plt->entries.nCount = 1;
+        plt->entries.arr[0].b0.bits = 1;
+    }
+}
+static void rule_sop_cut_two(Jp2Family *f, int box) { sop_cut(f, box, 2, 0); }
+static void rule_sop_cut_five(Jp2Family *f, int box) { sop_cut(f, box, 5, 0); }
+static void rule_sop_cut_no_plt(Jp2Family *f, int box) {
+    sop_cut(f, box, 3, 0);
+    rule_no_plt(f, box);
+}
+static void rule_sop_cut_outside(Jp2Family *f, int box) { sop_cut(f, box, 4, 1); }
+static void rule_sop_cut_length(Jp2Family *f, int box) {
+    sop_cut(f, box, 4, 0);
+    first_tile_part(f, box)->rest.data.arr[10] = 5;
+}
+static void rule_sop_cut_nsop(Jp2Family *f, int box) {
+    sop_cut(f, box, 5, 0);
+    first_tile_part(f, box)->rest.data.arr[11] = 1;
+}
+static void rule_sop_cut_position(Jp2Family *f, int box) {
+    Plt *plt;
+    sop_cut(f, box, 3, 0);
+    plt = &first_tile_part(f, box)->rest.headers.arr[0].plt.body;
+    plt->entries.arr[0].b0.bits = 8;
+    plt->entries.arr[1].b0.bits = 2;
+}
+/* Two tile-parts, the first ending in a cut SOP. */
+static void rule_sop_cut_not_last(Jp2Family *f, int box) {
+    TilePart *last;
+    sop_cut(f, box, 2, 0);
+    rule_two_tile_parts(f, box);
+    last = &cs_of(f, box)->segments.arr[3].tilePart;
+    last->rest.data.nCount = 1;
+    last->rest.data.arr[0] = 0;
+    last->rest.headers.arr[0].plt.body.entries.nCount = 1;
+    last->rest.headers.arr[0].plt.body.entries.arr[0].b0.bits = 1;
+}
+
+/* A main header's value that the first tile's header overrides, alone or
+ * before a second tile that takes it (T.800 A.6.1, A.6.6). */
+static void rule_main_mct(Jp2Family *f, int box) {
+    rule_tile_cod(f, box);                                 /* one component */
+    cod_of(f, box)->sgcod.mct = 1;
+}
+static void rule_main_mct_taken(Jp2Family *f, int box) {
+    rule_two_tiles(f, box);
+    rule_main_mct(f, box);
+}
+static void rule_main_poc_sampling(Jp2Family *f, int box) {
+    rule_poc_sampling(f, box);
+    add_tile_body(f, box, HV_POC, "\x00\x00\x00\x01\x21\x01\x00", 7);
+}
+static void rule_main_poc_sampling_taken(Jp2Family *f, int box) {
+    rule_two_tiles(f, box);
+    rule_main_poc_sampling(f, box);
+}
+
 /* Two tiles and three layers. The POC of tile 0 goes to layer 1 in its first
  * tile-part and to layer `last` in its second, `at` 3 or 4 among the
  * tile-parts; tile 1, the other, has one to layer 3. */
@@ -2070,6 +2138,89 @@ static void poc_tiles(Jp2Family *f, int box, int at, int last) {
 static void rule_poc_interleaved(Jp2Family *f, int box) { poc_tiles(f, box, 4, 2); }
 static void rule_poc_in_order(Jp2Family *f, int box) { poc_tiles(f, box, 3, 2); }
 static void rule_poc_interleaved_all(Jp2Family *f, int box) { poc_tiles(f, box, 4, 3); }
+
+/* Two layers in two tile-parts, a POC in each: the first tile-part has both
+ * packets, the second none, and the first POC goes to layer `last`. With
+ * `tiles`, a tile-part of another tile is between them. */
+static void poc_late(Jp2Family *f, int box, int last, int tiles) {
+    static const int two[] = {1, 1};
+    Codestream *cs = cs_of(f, box);
+    TilePart *second;
+    set_packets(f, box, "\0\0", two, 2);
+    if (tiles) {
+        poc_tiles(f, box, 4, 2);
+        cod_of(f, box)->sgcod.layers = 2;
+    } else {
+        rule_two_tile_parts(f, box);
+        add_part_poc(f, box, 0, 1);
+        add_part_poc(f, box, 1, 2);
+    }
+    cs->segments.arr[2].tilePart.rest.headers.arr[1].poc.body.data.arr[3] = (unsigned char) last;
+    second = &cs->segments.arr[tiles ? 4 : 3].tilePart;
+    second->rest.headers.arr[0] = second->rest.headers.arr[1];
+    second->rest.headers.nCount = 1;
+    second->rest.data.nCount = 0;
+}
+static void rule_poc_late(Jp2Family *f, int box) { poc_late(f, box, 1, 0); }
+static void rule_poc_repeated(Jp2Family *f, int box) { poc_late(f, box, 2, 0); }
+static void rule_poc_late_tiles(Jp2Family *f, int box) { poc_late(f, box, 1, 1); }
+
+/* Two layers in two tile-parts, PPT in the second alone; the first with its
+ * packet in the data, or without data. */
+static void rule_ppt_late(Jp2Family *f, int box) {
+    TilePart first = *first_tile_part(f, box);
+    rule_ppt(f, box);
+    rule_two_tile_parts(f, box);
+    cs_of(f, box)->segments.arr[2].tilePart.rest = first.rest;
+}
+static void rule_ppt_second(Jp2Family *f, int box) {
+    TilePart *first;
+    rule_ppt_late(f, box);
+    first = first_tile_part(f, box);
+    first->rest.headers.nCount = 0;
+    first->rest.data.nCount = 0;
+}
+/* A PLM with one run, of these n lengths. */
+static void plm_lengths(Jp2Family *f, int box, const char *lengths, int n) {
+    unsigned char body[2 + 16] = {0};
+    body[1] = (unsigned char) n;
+    memcpy(body + 2, lengths, (size_t) n);
+    add_main_body(f, box, HV_PLM, body, (size_t) n + 2);
+}
+/* One packet of two bytes, which the PLM lists as two. */
+static void rule_plm_packets(Jp2Family *f, int box) {
+    one_packet(f, box, "\x80", 2);
+    plm_lengths(f, box, "\1\1", 2);
+}
+/* Two packets of 1 and 2 bytes by the PLT, of 2 and 1 by the PLM. */
+static void rule_plm_plt(Jp2Family *f, int box) {
+    static const int lengths[] = {1, 2};
+    set_packets(f, box, "\x00\x80", lengths, 2);
+    plm_lengths(f, box, "\2\1", 2);
+}
+/* A run of two lengths over two PLM segments, Zplm 1 before Zplm 0. */
+static void rule_plm_series(Jp2Family *f, int box) {
+    add_main_body(f, box, HV_PLM, "\1\1", 2);
+    add_main_body(f, box, HV_PLM, "\0\2\1", 3);
+}
+/* The first of two packets, listed in the PLM alone (T.800 B.11). */
+static void rule_plm_dropped(Jp2Family *f, int box) {
+    static const int lengths[] = {1};
+    set_packets(f, box, "\0", lengths, 1);
+    rule_no_plt(f, box);
+    plm_lengths(f, box, "\1", 1);
+}
+/* Two packets with an SOP each, which the PLM counts and the PLT does not. */
+static void rule_plm_sop(Jp2Family *f, int box) {
+    rule_sop_outside(f, box);
+    plm_lengths(f, box, "\x09\x09", 2);
+}
+/* The SOP after the first byte of the second packet, no PLT. */
+static void rule_plm_sop_position(Jp2Family *f, int box) {
+    rule_sop_in_packet(f, box);
+    rule_no_plt(f, box);
+    plm_lengths(f, box, "\1\x08", 2);
+}
 
 /* Both rule tables use array positions in fixture names; append new entries. */
 static const RuleMutant rule_mutants[] = {
@@ -2482,6 +2633,74 @@ static const RuleMutant rule_mutants[] = {
     { "sop.position", rule_sop_outside_moved,
       "the second of two SOP before the end of the first packet, the PLT without the SOP (T.800 A.8.1)",
       0, 1, X_STD, "sop.position", "decode" },
+    { "sop.length", rule_sop_cut_two,
+      "the tile cut after 2 bytes of the last SOP (T.800 B.11): valid; profile invalid", 0, 1, X_PROF,
+      "decode", NULL },
+    { "sop.length", rule_sop_cut_five,
+      "the tile cut after 5 bytes of the last SOP (T.800 B.11): valid; profile invalid", 0, 1, X_PROF,
+      "decode", NULL },
+    { "sop.length", rule_sop_cut_no_plt,
+      "the tile cut after 3 bytes of the last SOP, no PLT: valid; profile invalid", 0, 1, X_PROF,
+      "decode", NULL },
+    { "sop.length", rule_sop_cut_outside,
+      "the tile cut after 4 bytes of the last SOP, the PLT without the SOP: valid; profile invalid", 0,
+      1, X_PROF, "decode", NULL },
+    { "sop.length", rule_sop_cut_length, "a last SOP cut after Lsop, which is 5 (T.800 Table A.40)", 0,
+      1, X_STD, "sop.length", "decode" },
+    { "sop.sequence", rule_sop_cut_nsop,
+      "a last SOP cut in Nsop, whose first byte is 1 for the second packet", 0, 1, X_STD,
+      "sop.sequence", "decode" },
+    { "sop.sequence", rule_sop_cut_two, "a cut SOP after the only packet of a tile (T.800 A.8.1)", 0,
+      0, X_STD, "sop.sequence", "decode" },
+    { "sop.position", rule_sop_cut_position,
+      "a cut SOP after the first byte of the last packet of the PLT (T.800 A.8.1)", 0, 1, X_STD,
+      "sop.position", "decode" },
+    { "sop.length", rule_sop_cut_not_last,
+      "a cut SOP at the end of the first of two tile-parts with data (T.800 B.11)", 0, 1, X_STD,
+      "sop.length", "decode" },
+    { "siz.mct-components", rule_main_mct,
+      "MCT in the main COD with one component, not in the tile's (T.800 A.6.1): valid; profile invalid",
+      0, 0, X_PROF, "decode", NULL },
+    { "siz.mct-components", rule_main_mct_taken,
+      "MCT in the main COD with one component, not in the first tile's, but in the second", 0, 0,
+      X_STD, "siz.mct-components", "decode" },
+    { "poc.progression-sampling", rule_main_poc_sampling,
+      "a main POC to RPCL with XRsiz 3, the tile's to LRCP (T.800 A.6.6): valid; profile invalid", 0,
+      0, X_PROF, "decode", NULL },
+    { "poc.progression-sampling", rule_main_poc_sampling_taken,
+      "a main POC to RPCL with XRsiz 3, the first tile's to LRCP, none in the second", 0, 0, X_STD,
+      "poc.progression-sampling", "decode" },
+    { "poc.before-packets", rule_poc_late,
+      "the packets of both layers before the POC of the second (T.800 A.6.6)", 0, 0, X_STD,
+      "poc.before-packets", "decode" },
+    { "poc.before-packets", rule_poc_repeated,
+      "a second POC after all packets, which the first covers: valid; profile invalid", 0, 0, X_PROF,
+      "decode", NULL },
+    { "poc.before-packets", rule_poc_late_tiles,
+      "tile 0's packets of both layers before its POC of the second, tile 1 between them", 0, 0,
+      X_STD, "poc.before-packets", "decode" },
+    { "ppt.packet-headers", rule_ppt_late,
+      "a packet with its header in the data, then a PPT in the tile's second tile-part (T.800 A.7.5)",
+      0, 0, X_STD, "ppt.packet-headers", "decode" },
+    { "ppt.packet-headers", rule_ppt_second,
+      "a tile-part without data, then a PPT in the tile's second: valid; profile invalid", 0, 0,
+      X_PROF, "decode", NULL },
+    { "plm.packet-count", rule_plm_packets, "PLM with two lengths for one packet (T.800 A.7.2)", 0, 0,
+      X_LENIENT, "plm.packet-count", NULL },
+    { "plm.plt", rule_plm_plt, "PLM and PLT with other lengths for two packets (T.800 A.7.2, A.7.3)",
+      0, 1, X_LENIENT, "plm.plt", NULL },
+    { "plm.packet-count", rule_plm_series,
+      "PLM lengths of a tile-part over two segments, Zplm 1 before 0: valid (T.800 A.7.2)", 0, 1,
+      X_VALID, NULL, NULL },
+    { "plm.packet-count", rule_plm_dropped,
+      "PLM of the first of two packets, the second dropped (T.800 B.11), no PLT: valid; profile invalid",
+      0, 1, X_PROF, "codestream.no-plt", NULL },
+    { "plm.plt", rule_plm_sop,
+      "SOP in each of two packets, counted in the PLM but not in the PLT: valid; profile invalid", 0,
+      1, X_PROF, "decode", NULL },
+    { "sop.position", rule_plm_sop_position,
+      "an SOP after the first byte of a packet of the PLM, no PLT (T.800 A.8.1)", 0, 1, X_STD,
+      "sop.position", "decode" },
 };
 
 /* Rule mutants specific to linked JPX (need the linked base). */
@@ -2807,18 +3026,12 @@ static void sync_headers(Jp2Family *f) {
         if (p->kind == TopPayload_jp2h_PRESENT && header == NULL) header = &p->u.jp2h;
         if (p->kind != TopPayload_jp2c_PRESENT) continue;
         if (stream++ == 0 && header != NULL && header->children.nCount > 0) {
-            int s;
             sync_ihdr(&header->children.arr[0], &p->u.jp2c.siz.body);
             /* T.800 I.5.3.6: with the multiple component transform, an
              * RGB colourspace: sRGB for the first colr. */
-            for (s = 0; s < p->u.jp2c.segments.nCount; ++s)
-                if (p->u.jp2c.segments.arr[s].code == HV_COD) {
-                    if (p->u.jp2c.segments.arr[s].cod.body.sgcod.mct == 1 &&
-                        header->children.nCount > 1 &&
-                        header->children.arr[1].payload.kind == InnerPayload_colr_PRESENT)
-                        header->children.arr[1].payload.u.colr.header.enumcs = 16;
-                    break;
-                }
+            if (cf_mct(&p->u.jp2c) == 1 && header->children.nCount > 1 &&
+                header->children.arr[1].payload.kind == InnerPayload_colr_PRESENT)
+                header->children.arr[1].payload.u.colr.header.enumcs = 16;
         }
         for (k = 0; k < f->boxes.nCount; ++k) {
             TopPayload *q = &f->boxes.arr[k].payload;
@@ -3662,7 +3875,23 @@ static void hdr_jpx_colr_in_jpch(Jp2Family *f, int box) {
     (void) box;
     set_colr(f, append_child(jpch_of(f)), 1, 17);
 }
-static void hdr_jpx_opct(Jp2Family *f, int box) { (void) box; other_child(add_jplh(f), "opct", "\x00", 1); }
+/* The first layer, of n channels from a palette of `depths` (BitDepth) in its
+ * codestream's jpch, with an opct of these bytes. */
+static void palette_opct(Jp2Family *f, const char *depths, int n, const void *opct, size_t size) {
+    InnerBox *c = append_child(jpch_of(f));
+    Pclr *p = &c->payload.u.pclr;
+    int i, bytes = 0;
+    set_pclr_columns(c, n);
+    for (i = 0; i < n; ++i) {
+        p->header.depths.arr[i] = (unsigned char) depths[i];
+        bytes += 2 * (((depths[i] & 0x7F) + 8) / 8);
+    }
+    memset(p->entries.arr, 0, (size_t) bytes);
+    p->entries.nCount = bytes;
+    set_cmap_columns(append_child(jpch_of(f)), n);
+    other_child(add_jplh(f), "opct", opct, size);
+}
+static void hdr_jpx_opct(Jp2Family *f, int box) { (void) box; palette_opct(f, "\7\7", 2, "\0", 1); }
 static void hdr_jpx_opct_in_jpch(Jp2Family *f, int box) {
     (void) box;
     other_child(jpch_of(f), "opct", "\x00", 1);
@@ -3710,7 +3939,7 @@ static void add_comp(Jp2Family *f, int copt_first) {
     unsigned char payload[64];
     size_t n = 0;
     static const unsigned char copt[] = { 0, 0, 0, 4, 0, 0, 0, 4, 0 };
-    static const unsigned char inst[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const unsigned char inst[] = { 0, 0, 0, 0, 0, 0, 0, 0 };    /* M.11.10.2: Ityp 0 */
     if (copt_first) n += put_box(payload + n, "copt", copt, sizeof copt);
     n += put_box(payload + n, "inst", inst, sizeof inst);
     other_top(f, "comp", payload, n);
@@ -3921,6 +4150,52 @@ static void hdr_inst_jclx(Jp2Family *f, int box) {
     hdr_inst_comp(f, box);
     add_jclx_with(f, 1, 0, 1, 1, 1, boxes, n);
 }
+/* A comp whose inst has this Ityp, REPT 0, TICK 0 and these n bytes. */
+static void comp_inst(Jp2Family *f, unsigned ityp, const void *instructions, size_t n) {
+    static const unsigned char copt[] = {0, 0, 0, 4, 0, 0, 0, 4, 0};
+    unsigned char payload[160], inst[128] = {0};
+    size_t k = put_box(payload, "copt", copt, sizeof copt);
+    inst[0] = (unsigned char) (ityp >> 8);
+    inst[1] = (unsigned char) ityp;
+    memcpy(inst + 8, instructions, n);
+    k += put_box(payload + k, "inst", inst, 8 + n);
+    other_top(f, "comp", payload, k);
+}
+/* Two instructions of every parameter: XO, YO, WIDTH, HEIGHT, PERSIST and
+ * LIFE, NEXT-USE, XC, YC, WC, HC, ROT. */
+static const unsigned char instructions[2 * 44] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0x80, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0x80, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 1 };
+static void hdr_inst_all(Jp2Family *f, int box) { (void) box; comp_inst(f, 0x6B, instructions, 88); }
+static void hdr_inst_part(Jp2Family *f, int box) { (void) box; comp_inst(f, 0x6B, instructions, 84); }
+static void hdr_inst_rotation(Jp2Family *f, int box) { (void) box; comp_inst(f, 0x40, "\0\0\0\2", 4); }
+static void hdr_inst_offset(Jp2Family *f, int box) { (void) box; comp_inst(f, 1, "\0\0\0\0", 4); }
+static void hdr_inst_none(Jp2Family *f, int box) { (void) box; comp_inst(f, 0, "\0\0", 2); }
+static void hdr_inst_reserved(Jp2Family *f, int box) { (void) box; comp_inst(f, 4, "", 0); }
+static void hdr_inst_reserved_high(Jp2Family *f, int box) {
+    (void) box;
+    comp_inst(f, 0x8001, "\0\0\0\0\0\0\0\0", 8);
+}
+static void hdr_inst_short(Jp2Family *f, int box) {
+    static const unsigned char comp[] = {0, 0, 0, 17, 'c', 'o', 'p', 't', 0, 0, 0, 4, 0, 0, 0, 4, 0,
+                                         0, 0, 0, 14, 'i', 'n', 's', 't', 0, 0, 0, 0, 0, 0};
+    (void) box;
+    other_top(f, "comp", comp, sizeof comp);
+}
+/* The inst of a jclx: Ityp 0x20 and `n` bytes. */
+static void jclx_inst(Jp2Family *f, size_t n) {
+    unsigned char inst[8 + 32] = {0, 0x20}, boxes[64];
+    size_t k = put_box(boxes, "jplh", "", 0);
+    inst[8 + 11] = inst[8 + 15] = 4;                        /* WC, HC */
+    k += put_box(boxes + k, "inst", inst, 8 + n);
+    add_jplh(f);
+    add_comp(f, 1);
+    add_jclx_with(f, 1, 0, 1, 1, 1, boxes, k);
+}
+static void hdr_inst_jclx_crop(Jp2Family *f, int box) { (void) box; jclx_inst(f, 16); }
+static void hdr_inst_jclx_part(Jp2Family *f, int box) { (void) box; jclx_inst(f, 20); }
 /* A jclx whose thread has F 0, then another jclx: F 0 only in the last. */
 static void hdr_jpx_jclx_frames(Jp2Family *f, int box) {
     static const unsigned char boxes[] = { 0, 0, 0, 8, 'j', 'p', 'l', 'h',
@@ -4298,7 +4573,7 @@ static void hdr_jpx_creg_cdef_signed(Jp2Family *f, int box) {
 static void hdr_jpx_opct_default(Jp2Family *f, int box) {
     (void) box;
     set_cdef(append_child(jp2h_of(f)), 1, 5, 0, 1);
-    other_child(add_jplh(f), "opct", "\x00", 1);
+    palette_opct(f, "\7\7", 2, "\0", 1);
 }
 static void hdr_jpx_default_cdef(Jp2Family *f, int box) {
     (void) box;
@@ -4462,9 +4737,10 @@ static void jclx_remapped_opct(Jp2Family *f, int nch) {
 }
 static void hdr_jpx_jclx_remapped_opct(Jp2Family *f, int box) { (void) box; jclx_remapped_opct(f, 2); }
 static void hdr_jpx_jclx_remapped_opct_nch(Jp2Family *f, int box) { (void) box; jclx_remapped_opct(f, 1); }
-/* Grey from codestream 0 and opacity from 3 and 5; those signed, or 2 and 4. */
-static void jclx_remapped_cdef(Jp2Family *f, int is_signed) {
-    static const unsigned char cdef[14] = {0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0};
+/* Grey from codestream 0 and opacity from 3 and 5, by this box; those signed,
+ * or 2 and 4. */
+static void jclx_remapped_opacity(Jp2Family *f, int is_signed, const char *type, const void *payload,
+                                  size_t size) {
     unsigned char image[14] = {0}, ihdr[22];
     size_t n;
     put32(image, BASE_H);
@@ -4474,7 +4750,11 @@ static void jclx_remapped_cdef(Jp2Family *f, int is_signed) {
     image[11] = 7;
     n = put_box(ihdr, "ihdr", image, sizeof image);
     jclx_remapped(f, is_signed ? 1u << 3 | 1u << 5 : 1u << 2 | 1u << 4, ihdr, is_signed ? 0 : n,
-                  ihdr, is_signed ? n : 0, 1, "cdef", cdef, sizeof cdef);
+                  ihdr, is_signed ? n : 0, 1, type, payload, size);
+}
+static void jclx_remapped_cdef(Jp2Family *f, int is_signed) {
+    static const unsigned char cdef[14] = {0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0};
+    jclx_remapped_opacity(f, is_signed, "cdef", cdef, sizeof cdef);
 }
 static void hdr_jpx_jclx_remapped_cdef(Jp2Family *f, int box) { (void) box; jclx_remapped_cdef(f, 0); }
 static void hdr_jpx_jclx_remapped_signed(Jp2Family *f, int box) { (void) box; jclx_remapped_cdef(f, 1); }
@@ -4558,6 +4838,71 @@ static void own_bpcc_opacity(Jp2Family *f, int layers) {
 }
 static void hdr_jpx_own_bpcc_opacity(Jp2Family *f, int box) { (void) box; own_bpcc_opacity(f, 1); }
 static void hdr_jpx_own_bpcc_signed(Jp2Family *f, int box) { (void) box; own_bpcc_opacity(f, 2); }
+/* An opct against its layer (T.801 M.11.7.6): Otyp 0 and 1, */
+static void hdr_jpx_opct_alone(Jp2Family *f, int box) { (void) box; other_child(add_jplh(f), "opct", "\0", 1); }
+static void hdr_jpx_opct_premultiplied(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\x87\x87\7", 3, "\1", 1);
+}
+static void hdr_jpx_opct_signed(Jp2Family *f, int box) { (void) box; palette_opct(f, "\7\x87", 2, "\0", 1); }
+static void hdr_jpx_opct_creg_signed(Jp2Family *f, int box) {
+    int second = box_index(f, TopPayload_jp2c_PRESENT, 1);
+    hdr_jpx_creg_two(f, box);
+    other_child(&f->boxes.arr[box_index(f, TopPayload_jplh_PRESENT, 0)].payload.u.jplh, "opct",
+                "\1", 1);
+    cs_of(f, second)->siz.body.components.arr[0].isSigned = 1;
+    f->boxes.arr[box_index(f, TopPayload_jpch_PRESENT, 1)].payload.u.jpch.children.arr[0]
+        .payload.u.ihdr.bpc |= 0x80;
+}
+/* on the second channel of codestream `i` of default_bpcc, */
+static void bpcc_opct(Jp2Family *f, int i, const void *opct, size_t size) {
+    Superbox *l;
+    default_bpcc(f);
+    l = add_jplh(f);
+    if (i == 1) l = add_jplh(f);
+    other_child(l, "opct", opct, size);
+}
+static void hdr_jpx_opct_bpcc(Jp2Family *f, int box) { (void) box; bpcc_opct(f, 0, "\0", 1); }
+static void hdr_jpx_opct_bpcc_signed(Jp2Family *f, int box) { (void) box; bpcc_opct(f, 1, "\0", 1); }
+/* and in a jclx; */
+static void hdr_jpx_jclx_opct_opacity(Jp2Family *f, int box) {
+    (void) box;
+    jclx_remapped_opacity(f, 0, "opct", "\0", 1);
+}
+static void hdr_jpx_jclx_opct_signed(Jp2Family *f, int box) {
+    (void) box;
+    jclx_remapped_opacity(f, 1, "opct", "\0", 1);
+}
+/* a chroma key of 8 and signed 10 bits, 8 and 9 bits, or 1 and 38. */
+static void hdr_jpx_opct_key_signed(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\7\x89", 2, "\2\2\xFF\xFE\0", 5);
+}
+static void hdr_jpx_opct_key_zeros(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\7\x89", 2, "\2\2\xFF\2\0", 5);
+}
+static void hdr_jpx_opct_key_ones(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\7\x89", 2, "\2\2\xFF\xFD\xFF", 5);
+}
+static void hdr_jpx_opct_key_short(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\7\x89", 2, "\2\2\xFF\0", 4);
+}
+static void hdr_jpx_opct_key_long(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\7\x89", 2, "\2\2\xFF\0\0\0", 6);
+}
+static void hdr_jpx_opct_key_bpcc(Jp2Family *f, int box) { (void) box; bpcc_opct(f, 0, "\2\2\xFF\1\xFF", 5); }
+static void hdr_jpx_opct_key_unsigned(Jp2Family *f, int box) {
+    (void) box;
+    bpcc_opct(f, 0, "\2\2\xFF\xFF\xFF", 5);
+}
+static void hdr_jpx_opct_key_wide(Jp2Family *f, int box) {
+    (void) box;
+    palette_opct(f, "\0\x25", 2, "\2\2\1\x3F\xFF\xFF\xFF\xFF", 8);
+}
 
 static const RuleMutant header_mutants[] = {
     { "jp2h.palette", hdr_palette, "pclr (2 entries) and cmap through it: valid", CF_JP2, 0,
@@ -4830,7 +5175,7 @@ static const RuleMutant header_mutants[] = {
       X_LENIENT, "decode", NULL },
     { "colr.placement", hdr_jpx_colr_in_jpch, "colr in a jpch (T.801 M.11.7.2)", CF_JPX, 0,
       X_LENIENT, "colr.placement", NULL },
-    { "jplh.opct", hdr_jpx_opct, "jplh with an opct: valid", CF_JPX, 0, X_VALID, NULL, NULL },
+    { "jplh.opct", hdr_jpx_opct, "jplh with an opct, for two channels: valid", CF_JPX, 0, X_VALID, NULL, NULL },
     { "opct.placement", hdr_jpx_opct_in_jpch, "opct in a jpch (T.801 M.11.7.6: only in jplh)",
       CF_JPX, 0, X_LENIENT, "opct.placement", NULL },
     { "opct.once", hdr_jpx_two_opct, "two opct in a jplh (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
@@ -5218,6 +5563,74 @@ static const RuleMutant header_mutants[] = {
     { "cdef.opacity-signed", hdr_jpx_own_bpcc_signed,
       "opacity from a channel signed by the bpcc of the second jpch (T.800 Table I.16)", CF_JPX, 0,
       X_LENIENT, "cdef.opacity-signed", NULL },
+    { "opct.channels", hdr_jpx_opct_alone, "opct of Otyp 0 in a layer of one channel (T.801 M.11.7.6)",
+      CF_JPX, 0, X_LENIENT, "opct.channels", NULL },
+    { "jplh.opct", hdr_jpx_opct_premultiplied,
+      "opct of Otyp 1, two signed channels and an unsigned one from a palette: valid", CF_JPX, 0,
+      X_VALID, NULL, NULL },
+    { "opct.opacity-signed", hdr_jpx_opct_signed,
+      "opct of Otyp 0, the last channel from a signed palette column (T.800 Table I.16)", CF_JPX, 0,
+      X_LENIENT, "opct.opacity-signed", NULL },
+    { "opct.opacity-signed", hdr_jpx_opct_creg_signed,
+      "opct of Otyp 1, the last channel codestream 1 by a creg, signed (T.800 Table I.16)", CF_JPX,
+      0, X_LENIENT, "opct.opacity-signed", NULL },
+    { "jplh.opct", hdr_jpx_opct_bpcc, "opct of Otyp 0, two unsigned channels by jp2h's bpcc: valid",
+      CF_JPX, 0, X_VALID, NULL, NULL },
+    { "opct.opacity-signed", hdr_jpx_opct_bpcc_signed,
+      "opct of Otyp 0, the last channel signed by the bpcc of the second jpch (T.800 Table I.16)",
+      CF_JPX, 0, X_LENIENT, "opct.opacity-signed", NULL },
+    { "jplh.opct", hdr_jpx_jclx_opct_opacity,
+      "second jclx, opct of Otyp 0, opacity from 3 and 5, with 2 and 4 signed (T.801 M.11.21): valid",
+      CF_JPX, 0, X_VALID, NULL, NULL },
+    { "opct.opacity-signed", hdr_jpx_jclx_opct_signed,
+      "second jclx, opct of Otyp 0, opacity from 3 and 5, which are signed (T.801 M.11.21)", CF_JPX,
+      0, X_LENIENT, "opct.opacity-signed", NULL },
+    { "opct.chroma-key", hdr_jpx_opct_key_signed,
+      "opct: values of 8 and signed 10 bits, -512 padded with ones (T.801 M.11.7.6): valid", CF_JPX,
+      0, X_VALID, NULL, NULL },
+    { "opct.padding", hdr_jpx_opct_key_zeros,
+      "opct: -512 of signed 10 bits padded with zeros (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
+      "opct.padding", NULL },
+    { "opct.padding", hdr_jpx_opct_key_ones,
+      "opct: 511 of signed 10 bits padded with ones (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
+      "opct.padding", NULL },
+    { "opct.length", hdr_jpx_opct_key_short,
+      "opct: one byte for a channel of signed 10 bits (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
+      "opct.length", NULL },
+    { "opct.length", hdr_jpx_opct_key_long,
+      "opct: three bytes for a channel of signed 10 bits (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
+      "opct.length", NULL },
+    { "opct.chroma-key", hdr_jpx_opct_key_bpcc,
+      "opct: values of 8 and 9 bits by jp2h's bpcc (T.801 M.11.7.6): valid", CF_JPX, 0, X_VALID, NULL,
+      NULL },
+    { "opct.padding", hdr_jpx_opct_key_unsigned,
+      "opct: 511 of unsigned 9 bits padded with ones (T.801 M.11.7.6)", CF_JPX, 0, X_LENIENT,
+      "opct.padding", NULL },
+    { "opct.chroma-key", hdr_jpx_opct_key_wide,
+      "opct: values of 1 and 38 bits, in 1 and 5 bytes (T.801 M.11.7.6): valid", CF_JPX, 0, X_VALID,
+      NULL, NULL },
+    { "comp.inst", hdr_inst_all, "inst of Ityp 0x006B, two instructions of 44 bytes: valid", CF_JPX, 0,
+      X_VALID, NULL, NULL },
+    { "comp.inst", hdr_inst_rotation, "inst of Ityp 0x0040, one instruction of a ROT: valid", CF_JPX,
+      0, X_VALID, NULL, NULL },
+    { "jclx.inst", hdr_inst_jclx_crop, "jclx with an inst of Ityp 0x0020, one crop: valid", CF_JPX, 0,
+      X_VALID, NULL, NULL },
+    { "inst.length", hdr_inst_none, "inst of Ityp 0, no instructions, and 2 bytes (T.801 Table M.38)",
+      CF_JPX, 0, X_LENIENT, "inst.length", NULL },
+    { "inst.length", hdr_inst_short, "inst that ends in its TICK (T.801 Table M.39)", CF_JPX, 0,
+      X_LENIENT, "inst.length", NULL },
+    { "inst.length", hdr_inst_offset, "inst of Ityp 1 with XO and no YO (T.801 Table M.40)", CF_JPX, 0,
+      X_LENIENT, "inst.length", NULL },
+    { "inst.length", hdr_inst_part,
+      "inst of Ityp 0x006B, the second instruction without its ROT (T.801 Table M.40)", CF_JPX, 0,
+      X_LENIENT, "inst.length", NULL },
+    { "inst.length", hdr_inst_jclx_part, "jclx with an inst of Ityp 0x0020 and 20 bytes", CF_JPX, 0,
+      X_LENIENT, "inst.length", NULL },
+    { "inst.ityp", hdr_inst_reserved, "inst of Ityp 4 (T.801 Table M.38: reserved)", CF_JPX, 0,
+      X_LENIENT, "inst.ityp", NULL },
+    { "inst.ityp", hdr_inst_reserved_high,
+      "inst of Ityp 0x8001 with XO and YO (T.801 Table M.38: reserved)", CF_JPX, 0, X_LENIENT,
+      "inst.ityp", NULL },
 };
 
 /* ------------------------------------------------------------------------ */

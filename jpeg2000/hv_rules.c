@@ -265,9 +265,8 @@ uint64_t hv_rule_packets(const hv_siz *siz, const Sgcod *sgcod, const Spcod *spc
     return total > 2147483647u ? 0 : total;
 }
 
-const char *hv_rule_plt_coverage(uint64_t sum, uint64_t data_size, uint64_t sops) {
-    return sum != data_size && (sops == 0 || sum != data_size - 6 * sops)
-        ? "plt.coverage" : NULL;
+const char *hv_rule_plt_coverage(uint64_t sum, uint64_t data_size, uint64_t sop_bytes) {
+    return sum != data_size && sum != data_size - sop_bytes ? "plt.coverage" : NULL;
 }
 
 const char *hv_rule_plt_packets(const hv_plt_count *count, uint64_t packets, int profile) {
@@ -500,7 +499,10 @@ static const char *poc_segment(hv_segments *s, const uint8_t *body, size_t n) {
         if (poc_change(s, body, pos, n, &p, &used) != 0) return decode_error;
         if (p.repoc <= p.rspoc) return "poc.resolution";
         if (p.cepoc <= p.cspoc) return "poc.component";
-        if (!order_fits(s, p.ppoc)) return "poc.progression-sampling";
+        if (!order_fits(s, p.ppoc)) {
+            if (!in_main(s)) return "poc.progression-sampling";
+            s->poc_misfit = 1;          /* where no tile's POC overrides it: tile_coding */
+        }
         if (pos == 0 && s->rsiz_profile == 1 && (p.rspoc != 0 || p.cspoc != 0))
             return "codestream.profile-0";
         pos += used;
@@ -602,14 +604,46 @@ static const char *tlm_entry(hv_segments *s, uint64_t isot, uint64_t tpsot, uint
     return v != length ? "tlm.tile-parts" : NULL;
 }
 
+/* The packet lengths of a tile-part, from its PLT or from its run of the
+ * PLM: a copy reads them again. */
+typedef struct {
+    const hv_series *series;        /* NULL: none */
+    unsigned z;                     /* the next length: segment Z, */
+    size_t pos;                     /* the byte in it, */
+    uint64_t left;                  /* and the bytes from there on */
+    uint64_t sum, packets, zeros;   /* of all of them; packets counts the zeros */
+    const char *coverage;           /* the rule they fail against the data */
+} packet_lengths;
+
+/* The next length: 0, or -1 after the last. */
+static int next_length(packet_lengths *l, uint64_t *length) {
+    const hv_series *s = l->series;
+    size_t start;
+    while (l->z < s->end && l->pos >= s->size[l->z]) {
+        l->z++;
+        l->pos = 0;
+    }
+    if (l->left == 0 || l->z == s->end) return -1;
+    start = l->pos;
+    if (hv_rule_packet_length(s->body[l->z], &l->pos, s->size[l->z], 0, length) != NULL) return -1;
+    l->left -= l->pos - start;
+    return 0;
+}
+
 /* The next run of a PLM series (A.7.2): Nplm, then Nplm bytes of whole
- * packet lengths in its segment, the sum and how many are zero. NULL; -1 as
- * *nplm at the end of the series. */
-static const char *plm_run(hv_series *p, int *nplm, uint64_t *sum, uint64_t *zeros) {
+ * packet lengths in its segment. NULL; run->series NULL at the end of the
+ * series. */
+static const char *plm_run(hv_series *p, packet_lengths *run) {
+    int nplm = series_byte(p);
     uint64_t left, value;
-    *sum = *zeros = 0;
-    if ((*nplm = series_byte(p)) < 0) return NULL;
-    for (left = (uint64_t)*nplm; left > 0; ) {
+    memset(run, 0, sizeof *run);
+    if (nplm < 0) return NULL;
+    run->series = p;
+    run->z = p->z;
+    run->pos = p->pos;
+    run->left = (uint64_t)nplm;
+    run->coverage = "plm.coverage";
+    for (left = run->left; left > 0; ) {
         size_t start;
         const char *error;
         if (series_next(p) != 0) return "plm.length";
@@ -619,8 +653,9 @@ static const char *plm_run(hv_series *p, int *nplm, uint64_t *sum, uint64_t *zer
             return strcmp(error, decode_error) == 0 ? "plm.length" : error;
         if (p->pos - start > left) return "plm.length";
         left -= p->pos - start;
-        *sum = value > UINT64_MAX - *sum ? UINT64_MAX : *sum + value;
-        *zeros += value == 0;
+        run->sum = value > UINT64_MAX - run->sum ? UINT64_MAX : run->sum + value;
+        run->packets++;
+        run->zeros += value == 0;
     }
     return NULL;
 }
@@ -877,10 +912,9 @@ static const char *main_end(hv_segments *s) {
     /* Count the runs of PLM and PPM, checking each, then read them from the
      * start again. */
     for (;;) {
-        int nplm;
-        uint64_t sum, zeros;
-        if ((error = plm_run(&s->plm, &nplm, &sum, &zeros)) != NULL) return error;
-        if (nplm < 0) break;
+        packet_lengths run;
+        if ((error = plm_run(&s->plm, &run)) != NULL) return error;
+        if (run.series == NULL) break;
         s->plm.runs++;
     }
     for (;;) {
@@ -936,9 +970,9 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
         s->tile_layers = (uint16_t)cod->sgcod.layers;
         s->tile_progression = (uint8_t)cod->sgcod.progression;
         s->tile_mct = (uint8_t)cod->sgcod.mct;
-        s->tile->flags = (uint8_t)((s->tile->flags & ~(HV_TILE_SOP | HV_TILE_EPH)) | HV_TILE_COD |
-                                   (cod->scod.sopMarkers ? HV_TILE_SOP : 0) |
-                                   (cod->scod.ephMarkers ? HV_TILE_EPH : 0));
+        s->tile->flags = (uint16_t)((s->tile->flags & ~(HV_TILE_SOP | HV_TILE_EPH)) | HV_TILE_COD |
+                                    (cod->scod.sopMarkers ? HV_TILE_SOP : 0) |
+                                    (cod->scod.ephMarkers ? HV_TILE_EPH : 0));
         return codeblock_profile(s, &cod->spcod);
     case HV_QCD:
         if (s->rsiz_profile == 1) return "codestream.profile-0";
@@ -956,10 +990,12 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
         return series_add(&s->plt, zplt, body + used, n - used, "plt.zplt-index");
     case HV_PPT:
         /* A.7.5: Zppt once each in a header, then at least one byte (Lppt 4
-         * to 65,535, Table A.39); not with PPM (A.7.4). */
+         * to 65,535, Table A.39); not with PPM (A.7.4), nor after packets of
+         * the tile with their headers in the data. */
         if (HV_DECODE_USED(Zppt, &z, body, 0, n, &used) != 0 || n - used == 0) return decode_error;
         if (s->ppm) return "ppm.ppt";
         if (s->rsiz_profile == 1) return "codestream.profile-0";
+        if (s->tile->flags & HV_TILE_HEADERS) return "ppt.packet-headers";
         if (s->ppt_seen[z / 8] & (1u << (z % 8))) return "ppt.index";
         s->ppt_seen[z / 8] |= (uint8_t)(1u << (z % 8));
         s->tile->flags |= HV_TILE_PPT;
@@ -991,8 +1027,10 @@ static int segments_packed(const hv_segments *s) {
  * tile-component's transform against its quantization (quant_fits), the
  * transform of components 0 to 2 under the multiple component transform
  * (G.2, G.3: the reversible one with the 5-3 filter, the irreversible one
- * with the 9-7), the COD's progression order where no POC overrides it
- * (A.6.6), and Profile 1's LL resolution. The components the
+ * with the 9-7), the components the main COD's multiple component transform
+ * takes, where no tile COD overrides it (A.6.1), the main POC's progression
+ * orders where no tile POC does, the COD's where no POC does (A.6.6), and
+ * Profile 1's LL resolution. The components the
  * header sets are checked one by one, the others by the main header's
  * transform/style classes and level/coverage counts. */
 static const char *tile_coding(hv_segments *s) {
@@ -1000,6 +1038,8 @@ static const char *tile_coding(hv_segments *s) {
     hv_quant_counts quant = s->quant;
     uint32_t c, remaining = (uint32_t)s->siz->ncomponents;
     unsigned t, q;
+    const char *error;
+    if (!s->tile_cod && (error = mct_geometry(s->siz, s->mct)) != NULL) return error;
     memcpy(pairs, s->pairs, sizeof pairs);
     for (c = s->touched; c != 0; c = s->components[c - 1].next) {
         coding_class tile = tile_class(s, c - 1);
@@ -1035,6 +1075,7 @@ static const char *tile_coding(hv_segments *s) {
         (tile_class(s, 0).transform != tile_class(s, 1).transform ||
          tile_class(s, 0).transform != tile_class(s, 2).transform))
         return "codestream.mct-transform";
+    if (s->poc_misfit && !s->tile_poc) return "poc.progression-sampling";
     if (!s->main_poc && !s->tile_poc &&
         !order_fits(s, s->tile_cod ? s->tile_progression : s->progression))
         return "cod.progression-sampling";
@@ -1264,18 +1305,15 @@ size_t hv_segments_records(const hv_segments *s) {
     return n;
 }
 
-/* A record of the current tile, after its first, which tile->poc gives. */
+/* A record of the current tile, after its last; tile->poc gives the first. */
 static hv_poc_record *add_record(hv_segments *s, uint16_t code) {
     hv_poc_record *record = &s->records[s->nrecords++], *first;
     memset(record, 0, sizeof *record);
     record->code = code;
-    if (s->tile->poc == 0) {
-        s->tile->poc = (uint32_t)s->nrecords;
-    } else {
-        first = &s->records[s->tile->poc - 1];
-        record->next = first->next;
-        first->next = (uint32_t)s->nrecords;
-    }
+    if (s->tile->poc == 0) s->tile->poc = (uint32_t)s->nrecords;
+    first = &s->records[s->tile->poc - 1];
+    if (first != record) s->records[first->last - 1].next = (uint32_t)s->nrecords;
+    first->last = (uint32_t)s->nrecords;
     return record;
 }
 
@@ -1290,63 +1328,125 @@ static void keep_poc(hv_segments *s) {
         record->index = (uint16_t)s->isot;
         record->layers = (uint16_t)tile_layers(s);
         record->cod = (uint8_t)s->tile_cod;
-        record->levels = s->tile_coding.levels;
+        record->of.coding = s->tile_coding;
         for (c = s->touched; c != 0; c = s->components[c - 1].next)
             if (s->components[c - 1].coc_header == s->header) {
                 record = add_record(s, HV_COC);
                 record->index = (uint16_t)(c - 1);
-                record->levels = s->components[c - 1].tile_coc.levels;
+                record->of.coding = s->components[c - 1].tile_coc;
             }
     }
     record = add_record(s, HV_POC);
-    record->body = s->tile_poc_body;
+    record->of.poc.body = s->tile_poc_body;
+    record->of.poc.seen = s->tile->next;
     record->size = (uint16_t)s->tile_poc_size;
 }
 
-/* The tiles with POCs of their own, at EOC: the levels and layers of each,
+/* Adds to *covered the packets of the tile that a POC's changes cover, but
+ * for those of the POCs before it (B.12.2), with the layers covered so far
+ * in `reach`. */
+static const char *cover_packets(hv_segments *s, const hv_poc_record *poc, uint32_t layers,
+                                 uint64_t *covered) {
+    const tile_area t = current_tile(s);
+    size_t pos, used;
+    PocChange_Wide p;
+    for (pos = 0; pos < poc->size &&
+                  poc_change(s, poc->of.poc.body, pos, poc->size, &p, &used) == 0; pos += used) {
+        uint16_t end = (uint16_t)(p.lyepoc < layers ? p.lyepoc : layers);
+        uint32_t c;
+        unsigned r;
+        for (c = (uint32_t)p.cspoc; c < p.cepoc && c < s->siz->ncomponents; c++) {
+            uint16_t *reach = s->components[c].reach;
+            unsigned levels = component_coding(s, c)->levels;
+            const char *error = poc_work(s, levels);
+            if (error != NULL) return error;
+            for (r = (unsigned)p.rspoc; r < p.repoc && r <= levels; r++) {
+                if (reach[r] >= end) continue;
+                *covered = sat_add(*covered, sat_mul(precincts(s, &t, c, r), end - reach[r]));
+                reach[r] = end;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* A.6.6: each progression "shall be described in any tile-part header
+ * before any packets of that progression are found". The packets of a tile
+ * are in the order of its POCs, so before each POC there are no more than
+ * those the POCs up to then cover. `record` is the first of them; no work
+ * where they cover all that is known to be before the last. */
+static const char *poc_order(hv_segments *s, const hv_poc_record *tile,
+                             const hv_poc_record *record) {
+    uint64_t covered = 0, seen = s->records[tile->last - 1].of.poc.seen;
+    const char *error;
+    poc_reset(s);
+    while (covered < seen) {
+        if ((error = cover_packets(s, record, tile->layers, &covered)) != NULL) return error;
+        record = &s->records[record->next - 1];
+        if (record->of.poc.seen > covered) return "poc.before-packets";
+    }
+    return NULL;
+}
+
+/* The tiles with POCs of their own, at EOC: the coding and layers of each,
  * as at the end of its first tile-part's header, and all its POCs. */
 static const char *tile_poc_coverage(hv_segments *s) {
     size_t i;
     for (i = 0; i < s->nrecords; i++) {
-        const hv_poc_record *tile = &s->records[i], *record;
+        const hv_poc_record *tile = &s->records[i], *record, *poc;
         const char *error;
         uint32_t next;
         if (tile->code != HV_SOT) continue;
         s->header++;                /* of no COC yet */
         s->isot = tile->index;
         s->tile_cod = tile->cod;
-        s->tile_coding.levels = tile->levels;
+        s->tile_coding = tile->of.coding;
+        for (poc = &s->records[tile->next - 1]; poc->code == HV_COC;
+             poc = &s->records[poc->next - 1]) {
+            s->components[poc->index].coc_header = s->header;
+            s->components[poc->index].tile_coc = poc->of.coding;
+        }
+        if ((error = poc_order(s, tile, poc)) != NULL) return error;
         poc_reset(s);
-        for (next = tile->next; next != 0; next = record->next) {
-            record = &s->records[next - 1];
-            if (record->code == HV_COC) {
-                s->components[record->index].coc_header = s->header;
-                s->components[record->index].tile_coc.levels = record->levels;
-            } else {
-                poc_changes(s, record->body, record->size, tile->layers);
-            }
+        for (next = 1, record = poc; next != 0; record = &s->records[next - 1]) {
+            poc_changes(s, record->of.poc.body, record->size, tile->layers);
+            next = record->next;
         }
         if ((error = poc_coverage(s)) != NULL) return error;
     }
     return NULL;
 }
 
-/* The packets of a tile-part's data, one after another, by its PLT. */
+/* The packets of a tile-part's data, one after another, by their lengths. */
 typedef struct {
-    hv_series *plt;                 /* NULL: no PLT, and only `ephs` is used */
+    packet_lengths *lengths;        /* NULL: none, and only `ephs` is used */
     int outside;                    /* the lengths leave out the SOP markers */
     int packed, headers;            /* packed packet headers; an EPH in each packet */
-    size_t size;                    /* of the data */
+    size_t size;                    /* of the data, without an SOP cut at its end that they
+                                     * leave out */
     size_t start, end;              /* the current packet, */
     uint64_t count;                 /* and the packets up to it */
-    int ephs;                       /* in it, or without a PLT since the last SOP */
+    int ephs;                       /* in it, or without lengths since the last SOP */
 } packet_walk;
 
-/* The next length of the PLT: 0, or -1 after the last. */
-static int plt_length(hv_series *plt, uint64_t *length) {
-    return series_next(plt) != 0 ||
-           hv_rule_packet_length(plt->body[plt->z], &plt->pos, plt->size[plt->z], 0,
-                                 length) != NULL ? -1 : 0;
+/* With HV_READ_PADDED, how many of the zero lengths of a tile-part's PLT
+ * are packets. None with the headers in the data, where they are padding
+ * after the last packet (plt.padding-position). With packed headers a zero
+ * before a nonzero length is a packet without a body (A.7.3); those after
+ * the last may be either and are left out. In the order of the Zplt. */
+static const char *padded_zeros(const hv_segments *s, packet_lengths plt, uint64_t *zeros) {
+    uint64_t length, last = 0;
+    *zeros = 0;
+    while (next_length(&plt, &length) == 0) {
+        if (length == 0) {
+            last++;
+        } else if (last != 0) {
+            if (!segments_packed(s)) return "plt.padding-position";
+            *zeros += last;
+            last = 0;
+        }
+    }
+    return NULL;
 }
 
 /* To the next packet, which begins at `start`. Every packet with another
@@ -1356,7 +1456,8 @@ static const char *next_packet(packet_walk *w, size_t start) {
     uint64_t length;
     if (w->headers && w->count != 0 && !w->ephs) return "codestream.eph-missing";
     do {
-        if (plt_length(w->plt, &length) != 0 || length > w->size - start) return "plt.coverage";
+        if (start > w->size || next_length(w->lengths, &length) != 0 || length > w->size - start)
+            return w->lengths->coverage;
     } while (length == 0 && !w->packed);
     w->start = start;
     w->end = start + (size_t)length;
@@ -1365,13 +1466,75 @@ static const char *next_packet(packet_walk *w, size_t start) {
     return NULL;
 }
 
-/* To the packet of the SOP at `at`, which is in front of it (A.8.1). */
-static const char *sop_packet(packet_walk *w, size_t at) {
+/* To the packet of the SOP at `at`, which is in front of it (A.8.1), and
+ * has `bytes` bytes, 6 but where the tile is cut in it. */
+static const char *sop_packet(packet_walk *w, size_t at, size_t bytes) {
     const char *error;
     while (w->outside ? w->end < at : w->end <= at)
         if ((error = next_packet(w, w->end)) != NULL) return error;
-    if (w->outside) return w->end != at ? "sop.position" : next_packet(w, at + 6);
-    return w->start != at || w->end - at < 6 ? "sop.position" : NULL;
+    if (!w->outside) return w->start != at || w->end - at < bytes ? "sop.position" : NULL;
+    if (w->end != at) return "sop.position";
+    if (at != w->size) return next_packet(w, at + 6);
+    /* Cut, and nothing of its packet for the lengths to list. */
+    if (w->headers && w->count != 0 && !w->ephs) return "codestream.eph-missing";
+    w->count++;
+    w->ephs = 0;
+    return NULL;
+}
+
+/* Whether the n bytes at p are the first of an SOP marker segment, up to
+ * Nsop (Table A.40). */
+static int sop_begins(const uint8_t *p, size_t n) {
+    static const uint8_t sop[4] = {0xFF, 0x91, 0, 4};
+    return memcmp(p, sop, n < sizeof sop ? n : sizeof sop) == 0;
+}
+
+/* The SOP marker segments of a tile-part's data, whose bytes the packet
+ * lengths of a PLT or PLM may leave out: how many bytes, and whether a last
+ * 0xFF may begin one more, cut there. */
+typedef struct {
+    uint64_t bytes;
+    int ff;
+} sop_bytes;
+
+/* Whether packet lengths of this sum list the n bytes of data (A.7.2,
+ * A.7.3). T.800 does not say whether a packet's length counts the SOP
+ * before it; either sum is taken. */
+static int lengths_cover(uint64_t sum, size_t n, const sop_bytes *sops) {
+    return hv_rule_plt_coverage(sum, n, sops->bytes) == NULL ||
+           (sops->ff && hv_rule_plt_coverage(sum, n, sops->bytes + 1) == NULL);
+}
+
+/* Whether the PLT and the PLM of a tile-part, whose sums cover its data, list
+ * the same packets: A.7.2 and A.7.3 define one length for a packet. When
+ * only one counts the SOP markers, it has their bytes more at each packet
+ * that begins with one, and an entry more for a last SOP that the tile is
+ * cut in (sop_packet). `padded` (HV_READ_PADDED) takes zeros after the last packet of the
+ * PLT. */
+static int same_packets(packet_lengths plt, packet_lengths plm, int padded, const uint8_t *data,
+                        size_t n) {
+    int swap = plt.sum != n && plm.sum == n, one = (plt.sum == n) != (plm.sum == n);
+    size_t at = 0;                  /* the packet, in the list that counts the SOP markers */
+    for (;;) {
+        uint64_t t = 0, m = 0, more, less;
+        int has_t = next_length(&plt, &t) == 0, has_m = next_length(&plm, &m) == 0;
+        size_t sop = 0;
+        if (!has_t && !has_m) return 1;
+        if (has_t && !has_m && t == 0 && padded) continue;
+        more = swap ? m : t;
+        less = swap ? t : m;
+        if (one && more != 0 && data[at] == 0xFF && (n - at == 1 || data[at + 1] == 0x91))
+            sop = n - at < 6 ? n - at : 6;
+        if (has_t && has_m) {
+            /* A last 0xFF may be either. */
+            if (more != less + sop && !(sop == 1 && more == less)) return 0;
+        } else if (swap ? !has_m : !has_t) {
+            return 0;
+        } else if (sop == 0 || sop == 6 || more != sop) {
+            return 0;
+        }
+        if (one) at += (size_t)more;
+    }
 }
 
 /* The SOP and EPH markers in the data (A.8), which the coded data cannot
@@ -1379,21 +1542,23 @@ static const char *sop_packet(packet_walk *w, size_t at) {
  * D.4's NOTE keep the packet headers and the coded data from making one).
  *
  * SOP only where the tile's COD signals it (A.6.1), with Lsop 4 (Table
- * A.40), in front of a packet of the PLT, and Nsop the packet's index in the
- * tile, mod 65,536 (A.8.1). A packet may have no SOP and still counts. The
- * PLT counts them, and so do the EPH markers, one in each. Without either,
+ * A.40), in front of a packet of the PLT or PLM, and Nsop the packet's index
+ * in the tile, mod 65,536 (A.8.1). A packet may have no SOP and still counts.
+ * The lengths of the PLT or PLM count them, and so do the EPH markers, one in
+ * each. Without either,
  * the index is known only at the start of the tile's data, and with packed
  * headers it never is: a packet without a body leaves nothing in the data,
  * and PLTs without its zero length exist (hv_rewrite leaves zeros out).
  * There, the index is the least that Nsop can stand for, past the packets
- * known to be before it: those of the PLT, the last SOP's, and one that
+ * known to be before it: those of the lengths, the last SOP's, and one that
  * begins a tile-part without an SOP (B.11: tile-parts divide at packets).
  * It is a packet of the tile.
  *
  * EPH only where the COD signals it and the packet headers are in the data,
  * and there one in each packet (A.8.2). The headers are not read here:
- * packets show by the PLT, or else by an SOP or the end of the tile-part.
- * Only the last packet of a tile may be cut short (B.11), before its EPH.
+ * packets show by the lengths, or else by an SOP or the end of the tile-part.
+ * Only the last packet of a tile may be cut short (B.11), before its EPH
+ * or in its SOP: then the bytes there are the first of the SOP.
  *
  * No other code from 0xFF90 to 0xFFFF: a packet header and the bytes of a
  * code-block do not end in 0xFF (B.10.1, B.10.7) and hold none (B.10.1,
@@ -1401,63 +1566,75 @@ static const char *sop_packet(packet_walk *w, size_t at) {
  * there. Those are left alone in a codestream with T.801 extensions, whose
  * coding is not known here.
  *
- * *sops the SOP markers. */
+ * *sops the bytes of the SOP markers. */
 static const char *markers_in_data(hv_segments *s, const uint8_t *data, size_t n,
-                                   const hv_tile_plt *plt, uint64_t *sops) {
+                                   packet_lengths lengths, sop_bytes *sops) {
     hv_tile_count *t = s->tile;
     int cod = t->flags & HV_TILE_COD;
     int sop = cod ? (t->flags & HV_TILE_SOP) != 0 : s->cod_sop;
     int eph = cod ? (t->flags & HV_TILE_EPH) != 0 : s->cod_eph;
     int packed = segments_packed(s), headers = eph && !packed;
     int known = !(t->flags & HV_TILE_UNCOUNTED) && !packed;     /* t->next, mod 65,536 */
-    uint64_t first = t->next;                       /* the first packet of the PLT */
-    packet_walk w = {&s->plt, plt->sum != n, packed, headers, n, 0, 0, 0, 0};
+    uint64_t first = t->next;                       /* the first packet of the lengths */
+    packet_walk w = {&lengths, lengths.sum != n, packed, headers, n, 0, 0, 0, 0};
     const uint8_t *p = data, *end = data + n;
     const char *error;
-    *sops = 0;
-    /* Not by a PLT whose sum is wrong (plt.coverage), nor where a packet of
-     * length 0 may have an SOP. */
-    if (plt->segments == 0 ||
-        (w.outside && (packed || !sop || plt->sum > n || (n - plt->sum) % 6 != 0)))
-        w.plt = NULL;
+    sops->bytes = 0;
+    sops->ff = 0;
+    /* Not by lengths whose sum is wrong (plt.coverage, plm.coverage), nor
+     * where a packet of length 0 may have an SOP. */
+    if (lengths.series == NULL || (w.outside && (packed || !sop || lengths.sum > n))) {
+        w.lengths = NULL;
+    } else if (w.outside) {
+        size_t cut = (n - (size_t)lengths.sum) % 6; /* of a last SOP */
+        w.size -= cut;
+        if (!sop_begins(data + w.size, cut)) w.lengths = NULL;
+    }
     if (n != 0) {
+        if (t->flags & HV_TILE_CUT_SOP) return "sop.length";
         if (t->flags & HV_TILE_NO_EPH) return "codestream.eph-missing";
         if (t->flags & HV_TILE_FF) return "codestream.marker-in-data";
-        if (w.plt == NULL && !headers && !(n >= 2 && data[0] == 0xFF && data[1] == 0x91))
+        if (w.lengths == NULL && !headers && !(n >= 2 && data[0] == 0xFF && data[1] == 0x91))
             t->next++;
     }
     while (p < end && (p = memchr(p, 0xFF, (size_t)(end - p))) != NULL && end - p >= 2) {
         size_t at = (size_t)(p - data);
         if (p[1] == 0x91) {
             uint64_t nsop, least, skipped;
-            int exact = known && (w.plt != NULL || headers || at == 0);
+            size_t bytes = end - p < 6 ? (size_t)(end - p) : 6;
+            int exact = known && (w.lengths != NULL || headers || at == 0);
             if (!sop) return "codestream.sop-unsignalled";
-            if (end - p < 6 || p[2] != 0 || p[3] != 4) return "sop.length";
-            nsop = (uint64_t)p[4] << 8 | p[5];
-            if (w.plt != NULL) {
-                if ((error = sop_packet(&w, at)) != NULL) return error;
+            if (!sop_begins(p, bytes)) return "sop.length";
+            if (w.lengths != NULL) {
+                if ((error = sop_packet(&w, at, bytes)) != NULL) return error;
             } else if (headers && at != 0 && !w.ephs) {
                 return "codestream.eph-missing";
             }
-            least = w.plt != NULL ? first + w.count - 1 : t->next;
+            least = w.lengths != NULL ? first + w.count - 1 : t->next;
+            /* Of a cut Nsop, the bytes there are; the least it can be. */
+            nsop = least & 0xFFFF;
+            if (bytes == 6) nsop = (uint64_t)p[4] << 8 | p[5];
+            else if (bytes == 5 && nsop >> 8 != p[4]) nsop = (uint64_t)p[4] << 8;
             skipped = (nsop - least) & 0xFFFF;
             if ((exact && skipped != 0) || least >= t->packets || skipped >= t->packets - least)
                 return "sop.sequence";
-            if (w.plt != NULL) {
+            if (w.lengths != NULL) {
                 first += skipped;
                 known = !packed;
             } else if (!headers) {
                 t->next = least + skipped + 1;
             }
             w.ephs = 0;
-            (*sops)++;
-            p += 6;
+            t->flags |= HV_TILE_SOP_SEEN;
+            sops->bytes += bytes;
+            if (bytes < 6) t->flags |= HV_TILE_CUT_SOP;
+            p += bytes;
             continue;
         }
         if (p[1] == 0x92) {
             if (packed) return "codestream.eph-in-data";
             if (!eph) return "codestream.eph-unsignalled";
-            if (w.plt != NULL) {
+            if (w.lengths != NULL) {
                 while (w.end <= at)
                     if ((error = next_packet(&w, w.end)) != NULL) return error;
                 if (w.end - at < 2) return "codestream.eph-missing";
@@ -1471,16 +1648,26 @@ static const char *markers_in_data(hv_segments *s, const uint8_t *data, size_t n
         }
         p++;
     }
-    if (w.plt != NULL) {
-        while (headers && w.end < n)
+    if (w.lengths != NULL) {
+        while (headers && w.end < w.size)
             if ((error = next_packet(&w, w.end)) != NULL) return error;
-        t->next = first + plt->packets + plt->zeros;
+        t->next = sat_add(first, lengths.packets);
+        if (n - w.size == 1) {          /* a 0xFF after the packets listed */
+            if (t->next >= t->packets) return lengths.coverage;
+            if (headers && w.count != 0 && !w.ephs) return "codestream.eph-missing";
+        }
+        t->next = sat_add(t->next, (uint64_t)(w.size != n));
     } else if (!headers && n != 0) {
         known = 0;
     }
-    t->flags = (uint8_t)((t->flags & ~HV_TILE_UNCOUNTED) | (known ? 0 : HV_TILE_UNCOUNTED));
-    if (headers && n != 0 && !w.ephs) t->flags |= HV_TILE_NO_EPH;
+    t->flags = (uint16_t)((t->flags & ~HV_TILE_UNCOUNTED) | (known ? 0 : HV_TILE_UNCOUNTED));
+    if (headers && n != 0 && !w.ephs) {
+        t->flags |= HV_TILE_NO_EPH;
+        t->next = sat_add(t->next, (uint64_t)(w.lengths == NULL));   /* the packet cut there */
+    }
+    if (t->next < sat_add(first, lengths.packets)) t->next = sat_add(first, lengths.packets);
     /* A lone 0xFF at the end; that of an SOP's Nsop is behind p. */
+    sops->ff = sop && p != NULL && p < end;
     if (p != NULL && p < end && !part2_rsiz(s->siz->fixed->rsiz)) t->flags |= HV_TILE_FF;
     return NULL;
 }
@@ -1488,7 +1675,10 @@ static const char *markers_in_data(hv_segments *s, const uint8_t *data, size_t n
 const char *hv_segments_data(hv_segments *s, const uint8_t *data, size_t n,
                              const hv_tile_plt *plt) {
     const char *error;
-    uint64_t sops = 0;
+    packet_lengths listed = {NULL, 0, 0, UINT64_MAX, plt->sum, plt->packets + plt->zeros,
+                             plt->zeros, "plt.coverage"};
+    packet_lengths run = {NULL, 0, 0, 0, 0, 0, 0, NULL};
+    sop_bytes sops = {0, 0};
     if (!s->profile) {
         if (s->tpsot == 0) {
             if ((error = tile_coding(s)) != NULL) return error;
@@ -1498,26 +1688,40 @@ const char *hv_segments_data(hv_segments *s, const uint8_t *data, size_t n,
             s->tile->packets = tile_packets(s);
         }
         keep_poc(s);
-        if (plt->zeros != 0 && !segments_packed(s)) return "plt.zero-length";
-        if ((error = markers_in_data(s, data, n, plt, &sops)) != NULL) return error;
+        if (plt->segments != 0) listed.series = &s->plt;
+        if (plt->zeros != 0 && plt->padded) {
+            if ((error = padded_zeros(s, listed, &listed.zeros)) != NULL) return error;
+            listed.packets = plt->packets + listed.zeros;
+        } else if (plt->zeros != 0 && !segments_packed(s)) {
+            return "plt.zero-length";
+        }
+        if (s->plm.end > 0) {
+            if (s->plm.used++ == s->plm.runs) return "plm.tile-parts";
+            if ((error = plm_run(&s->plm, &run)) != NULL) return error;
+            if (run.zeros != 0 && !segments_packed(s)) return "plm.zero-length";
+        }
+        if ((error = markers_in_data(s, data, n, plt->segments != 0 ? listed : run,
+                                     &sops)) != NULL)
+            return error;
+        if (n != 0 && !segments_packed(s)) s->tile->flags |= HV_TILE_HEADERS;
     }
-    /* A.7.3: the PLT entries of a tile-part list every packet in it. Where
-     * its COD allows SOP markers, T.800 does not say whether a packet's
-     * length counts the SOP before it; either sum is taken. */
-    if (plt->segments != 0 && (error = hv_rule_plt_coverage(plt->sum, n, sops)) != NULL)
-        return error;
+    /* A.7.3: the PLT entries of a tile-part list every packet in it. */
+    if (plt->segments != 0 && !lengths_cover(plt->sum, n, &sops)) return "plt.coverage";
     if (s->profile) return NULL;
-    s->tile->listed.packets += plt->packets + plt->zeros;
+    s->tile->listed.packets += listed.packets;
     if ((error = hv_rule_plt_packets(&s->tile->listed, s->tile->packets, 0)) != NULL)
         return error;
     if (s->plm.end > 0) {
-        int nplm;
-        uint64_t sum, zeros;
-        if (s->plm.used++ == s->plm.runs) return "plm.tile-parts";
-        if ((error = plm_run(&s->plm, &nplm, &sum, &zeros)) != NULL) return error;
-        if (zeros != 0 && !segments_packed(s)) return "plm.zero-length";
-        if (sum != n && (sops == 0 || sum != n - 6 * sops)) return "plm.coverage";
+        /* A.7.2: so do those of the PLM. Fewer than the tile has where the
+         * last ones are dropped (B.11). */
+        if (!lengths_cover(run.sum, n, &sops)) return "plm.coverage";
+        s->tile->plm += run.packets;
+        if (s->tile->plm > s->tile->packets) return "plm.packet-count";
+        if (listed.series != NULL && !same_packets(listed, run, plt->padded, data, n))
+            return "plm.plt";
     }
+    if ((s->tile->flags & HV_TILE_SOP_SEEN) && s->tile->next > s->tile->packets)
+        return "sop.sequence";
     if (s->ppm_series.end > 0) {
         int more;
         uint64_t nppm;
@@ -1764,6 +1968,23 @@ static uint32_t be16(const uint8_t *p) {
     return (uint32_t)p[0] << 8 | p[1];
 }
 
+/* The n bytes of an inst (T.801 M.11.10.2): Ityp, REPT and TICK, then whole
+ * instructions of the parameters Ityp has bits for (Tables M.38 to M.40),
+ * none with Ityp 0. */
+static const char *inst(const uint8_t *p, size_t n) {
+    unsigned ityp;
+    size_t size;
+    if (n < 8) return "inst.length";
+    ityp = be16(p);
+    if ((ityp & ~0x6Bu) != 0) return "inst.ityp";
+    size = (ityp & 0x01 ? 8 : 0) +          /* XO, YO */
+           (ityp & 0x02 ? 8 : 0) +          /* WIDTH, HEIGHT */
+           (ityp & 0x08 ? 8 : 0) +          /* PERSIST and LIFE, NEXT-USE */
+           (ityp & 0x20 ? 16 : 0) +         /* XC, YC, WC, HC */
+           (ityp & 0x40 ? 4 : 0);           /* ROT */
+    return (size == 0 ? n - 8 : (n - 8) % size) != 0 ? "inst.length" : NULL;
+}
+
 /* The n bytes of an opct (T.801 M.11.7.6): Otyp 0 or 1 alone, or 2 with
  * NCH, the channels, and a chroma-key value of each, 1 to 38 bits in whole
  * bytes. */
@@ -1997,6 +2218,7 @@ static const char *tree_box(tree_walk *w, const hv_box *box, int depth, size_t *
         return "copt.size";
     if (t == HV_BOX_INST && parent != HV_BOX_COMP && parent != HV_BOX_JCLX)
         return "inst.placement";
+    if (t == HV_BOX_INST && (r = inst(buf + box->payload, n)) != NULL) return r;
     if (t == HV_BOX_DREP && w->dreps++ > 0) return "drep.once";
     if (t == HV_BOX_GTSO && parent != HV_BOX_DREP) return "gtso.placement";
     if (t == HV_BOX_GTSO && w->gtsos++ > 0) return "gtso.once";
@@ -2846,11 +3068,11 @@ static const hv_header *pick(const hv_header *h, const hv_header *d, int present
     return present_h ? h : present_d ? d : NULL;
 }
 
-/* Whether a JP2 channel's samples are signed (I.5.3.5, I.5.3.6): those
- * of the component or palette column the cmap maps it from, else of
- * component `cn`, as bpcc or ihdr give them. -1 where the boxes do not
- * say (a rule on them fails then). */
-static int channel_signed(const hv_header *h, uint64_t cn) {
+/* The BitDepth of a channel's samples (I.5.3.5, I.5.3.6): that of the
+ * component or palette column the cmap maps it from, else of component
+ * `cn`, as bpcc or ihdr give it. -1 where the boxes do not say (a rule on
+ * them fails then). */
+static int channel_depth(const hv_header *h, uint64_t cn) {
     uint64_t component = cn;
     if (h->cmap_entries != NULL) {
         CmapEntry e;
@@ -2858,12 +3080,17 @@ static int channel_signed(const hv_header *h, uint64_t cn) {
             HV_DECODE(CmapEntry, &e, h->cmap_entries, (size_t)cn * HV_FIXED(CmapEntry),
                       HV_FIXED(CmapEntry)) != 0)
             return -1;
-        if (e.mtyp == 1) return e.pcol < h->npc ? h->pclr_depths[e.pcol] >> 7 : -1;
+        if (e.mtyp == 1) return e.pcol < h->npc ? h->pclr_depths[e.pcol] : -1;
         component = e.cmp;
     }
-    if (h->image.bpc != 255) return (int)(h->image.bpc >> 7);
-    return h->bpcc_depths != NULL && component < h->bpcc_count
-               ? h->bpcc_depths[component] >> 7 : -1;
+    if (h->image.bpc != 255) return (int)h->image.bpc;
+    return h->bpcc_depths != NULL && component < h->bpcc_count ? h->bpcc_depths[component] : -1;
+}
+
+/* Whether they are signed, or -1. */
+static int channel_signed(const hv_header *h, uint64_t cn) {
+    int depth = channel_depth(h, cn);
+    return depth < 0 ? -1 : depth >> 7;
 }
 
 /* The channel rules of a JP2 file's jp2h (T.800 I.5.3.6), on the entries
@@ -3025,11 +3252,13 @@ void hv_rule_creg_entries(hv_header *h, const uint8_t *entries, size_t n) {
 }
 
 void hv_rule_opct(hv_header *h, const uint8_t *payload, size_t n) {
-    if (h->opct == 1 && n >= 2 && payload[0] == 2) h->opct_nch = payload[1];
+    if (h->opct != 1) return;
+    h->opct_payload = payload;
+    h->opct_size = n;
 }
 
 /* The boxes that say what the channels of a codestream are, h's over d's,
- * in one header, as channel_signed reads them: 0, or -1 without an ihdr. */
+ * in one header, as channel_depth reads them: 0, or -1 without an ihdr. */
 static int channel_view(const hv_header *h, const hv_header *d, hv_header *view) {
     static const hv_header none;
     const hv_header *ihdr, *pclr, *cmap;
@@ -3057,8 +3286,14 @@ hv_channels hv_rule_channels(const hv_header *h, const hv_header *d) {
     if (channel_view(h, d, &view) != 0) return c;
     c.count = view.cmap_entries != NULL ? view.cmap_count : view.image.nc;
     c.mixed = view.image.bpc == 255 || view.cmap_palette;
-    c.all_signed = !c.mixed && view.image.bpc >> 7;
+    c.depth = (uint8_t)view.image.bpc;
     return c;
+}
+
+/* The BitDepths of the first 255 channels of a mixed codestream, after its
+ * words of signs. */
+static uint8_t *channel_depths(const hv_channels *c) {
+    return (uint8_t *)(c->is_signed + (c->count + 63) / 64);
 }
 
 enum { SIGN_WORK_MAX = 1 << 24 };
@@ -3070,8 +3305,12 @@ const char *hv_rule_channel_signs(const hv_header *h, const hv_header *d, hv_cha
     if (channel_view(h, d, &view) != 0) return NULL;
     *work += c->count;
     if (*work > SIGN_WORK_MAX + size) return "cdef.sign-limit";
-    for (i = 0; i < c->count; i++)
-        if (channel_signed(&view, i) == 1) c->is_signed[i / 64] |= (uint64_t)1 << (i % 64);
+    for (i = 0; i < c->count; i++) {
+        int depth = channel_depth(&view, i);
+        if (depth < 0) continue;
+        if (depth >> 7) c->is_signed[i / 64] |= (uint64_t)1 << (i % 64);
+        if (i < HV_CHANNEL_DEPTHS) channel_depths(c)[i] = (uint8_t)depth;
+    }
     return NULL;
 }
 
@@ -3093,7 +3332,7 @@ void hv_rule_opacity(const hv_header *h, hv_opacity *opacity) {
  * channels are those from `first` on in the layer. */
 static int signed_opacity(const hv_opacity *opacity, uint64_t first, const hv_channels *c) {
     uint64_t i;
-    if (!c->mixed && !c->all_signed) return 0;
+    if (!c->mixed && !(c->depth >> 7)) return 0;
     for (i = 0; i < c->count && first + i <= 65535; i += 64) {
         size_t word = (size_t)((first + i) / 64);
         unsigned shift = (unsigned)(first % 64);
@@ -3106,25 +3345,47 @@ static int signed_opacity(const hv_opacity *opacity, uint64_t first, const hv_ch
     return 0;
 }
 
+/* The chroma-key values of a codestream's channels at cv + *pos, of n bytes,
+ * and *pos past them (T.801 M.11.7.6): each in the bytes its channel's bit
+ * depth takes, "padded to a multiple of 8 bits with bits equal to the sign
+ * bit", which are 0 for unsigned samples, the value in the low-order bits. */
+static const char *chroma_key(const uint8_t *cv, size_t n, size_t *pos, const hv_channels *c) {
+    uint64_t i;
+    for (i = 0; i < c->count && i < HV_CHANNEL_DEPTHS; i++) {
+        uint8_t depth = c->mixed ? channel_depths(c)[i] : c->depth;
+        unsigned bytes = value_bytes(depth), used = ((depth & 0x7Fu) + 1) % 8;
+        if (n - *pos < bytes) return "opct.length";
+        if (used != 0) {
+            unsigned top = cv[*pos], negative = depth >> 7 & top >> (used - 1);
+            if (top >> used != (negative & 1 ? 0xFFu >> used : 0)) return "opct.padding";
+        }
+        *pos += bytes;
+    }
+    return NULL;
+}
+
 const char *hv_rule_layer_channels(const hv_header *layer, const hv_header *d,
                                const hv_opacity *opacity, const hv_channels *streams, size_t n,
                                size_t index, hv_creg_map map) {
     static const hv_header none;
     const hv_header *cdef;
+    const hv_channels *last = NULL;
+    const char *key = NULL;
     uint64_t channels = 0;
-    size_t i, count;
-    int is_signed = 0;
+    size_t i, count, pos = 2;       /* the opct's Otyp and NCH */
+    int is_signed = 0, otyp;
     if (layer == NULL) layer = &none;
     if (d == NULL) d = &none;
     /* M.11.7: with an opct, "any default Channel Definition box ... shall
      * be ignored". */
     cdef = layer->cdef ? layer : d->cdef && !layer->opct ? d : NULL;
-    if (cdef == NULL && layer->opct_nch == 0) return NULL;
+    otyp = layer->opct_payload != NULL ? layer->opct_payload[0] : -1;
+    if (cdef == NULL && otyp < 0) return NULL;
     if (cdef == NULL || (!cdef->opacity && !cdef->premultiplied)) opacity = NULL;
     /* M.5.1.2: the channels of the layer's codestreams, in the order of
      * its creg. Cn is 16 bits. */
     count = layer->creg_entries != NULL ? layer->creg_count : 1;
-    for (i = 0; i < count && channels <= 65535; i++) {
+    for (i = 0; i < count && (otyp >= 0 || channels <= 65535); i++) {
         uint64_t s = index;
         if (layer->creg_entries != NULL) {
             s = be16(layer->creg_entries + i * HV_CREG_ENTRY);
@@ -3133,9 +3394,24 @@ const char *hv_rule_layer_channels(const hv_header *layer, const hv_header *d,
         if (s >= n) return NULL;            /* one whose header is not at hand */
         if (opacity != NULL && !is_signed)
             is_signed = signed_opacity(opacity, channels, &streams[s]);
-        channels += streams[s].count;
+        last = &streams[s];
+        if (otyp == 2 && key == NULL && channels < HV_CHANNEL_DEPTHS)
+            key = chroma_key(layer->opct_payload, layer->opct_size, &pos, last);
+        channels += last->count;
     }
-    if (layer->opct_nch != 0 && layer->opct_nch != channels) return "opct.channels";
+    if (otyp == 2) {
+        if (layer->opct_payload[1] != channels) return "opct.channels";
+        if (key != NULL) return key;
+        if (pos != layer->opct_size) return "opct.length";
+    } else if (otyp >= 0) {
+        /* "Only colour channels followed by a single opacity channel";
+         * Table I.16: "All opacity channels shall be mapped from unsigned
+         * components." */
+        uint64_t c = channels < 2 ? 0 : last->count - 1;
+        if (channels < 2) return "opct.channels";
+        if (last->mixed ? last->is_signed[c / 64] >> (c % 64) & 1 : last->depth >> 7)
+            return "opct.opacity-signed";
+    }
     if (cdef != NULL && cdef->cdef_cn >= channels) return "cdef.channel";
     return is_signed ? "cdef.opacity-signed" : NULL;
 }

@@ -230,6 +230,17 @@ jp2-rule-poc.coverage-157.jp2	jp2	invalid	invalid	poc.coverage	poc.coverage	thre
 jp2-rule-poc.coverage-158.jp2	jp2	invalid	invalid	poc.coverage	poc.coverage	three layers, tile 0's POCs up to 1 and 2, tile 1 after its tile-parts	-	decode
 jp2-rule-poc.coverage-159.jp2	jp2	valid	invalid	decode	poc.coverage	three layers, tile 0's POCs up to 1 and 3, tile 1 between its tile-parts: valid; profile invalid	-	decode
 jp2-rule-codestream.eph-165.jp2	jp2	valid	valid	-	codestream.eph	EPH signalled, none in the tile's one packet, which may be cut (T.800 B.11): valid	-	-
+jp2-rule-sop.sequence-181.jp2	jp2	invalid	invalid	sop.sequence	sop.sequence	a cut SOP after the only packet of a tile (T.800 A.8.1)	-	decode
+jp2-rule-siz.mct-components-184.jp2	jp2	valid	invalid	decode	siz.mct-components	MCT in the main COD with one component, not in the tile's (T.800 A.6.1): valid; profile invalid	-	decode
+jp2-rule-siz.mct-components-185.jp2	jp2	invalid	invalid	siz.mct-components	siz.mct-components	MCT in the main COD with one component, not in the first tile's, but in the second	-	decode
+jp2-rule-poc.progression-sampling-186.jp2	jp2	valid	invalid	decode	poc.progression-sampling	a main POC to RPCL with XRsiz 3, the tile's to LRCP (T.800 A.6.6): valid; profile invalid	-	decode
+jp2-rule-poc.progression-sampling-187.jp2	jp2	invalid	invalid	poc.progression-sampling	poc.progression-sampling	a main POC to RPCL with XRsiz 3, the first tile's to LRCP, none in the second	-	decode
+jp2-rule-poc.before-packets-188.jp2	jp2	invalid	invalid	poc.before-packets	poc.before-packets	the packets of both layers before the POC of the second (T.800 A.6.6)	-	decode
+jp2-rule-poc.before-packets-189.jp2	jp2	valid	invalid	decode	poc.before-packets	a second POC after all packets, which the first covers: valid; profile invalid	-	decode
+jp2-rule-poc.before-packets-190.jp2	jp2	invalid	invalid	poc.before-packets	poc.before-packets	tile 0's packets of both layers before its POC of the second, tile 1 between them	-	decode
+jp2-rule-ppt.packet-headers-191.jp2	jp2	invalid	invalid	ppt.packet-headers	ppt.packet-headers	a packet with its header in the data, then a PPT in the tile's second tile-part (T.800 A.7.5)	-	decode
+jp2-rule-ppt.packet-headers-192.jp2	jp2	valid	invalid	decode	ppt.packet-headers	a tile-part without data, then a PPT in the tile's second: valid; profile invalid	-	decode
+jp2-rule-plm.packet-count-193.jp2	jp2	invalid	valid	plm.packet-count	plm.packet-count	PLM with two lengths for one packet (T.800 A.7.2)	-	-
 jp2-header-jp2h.palette-0.jp2	jp2	valid	valid	-	jp2h.palette	pclr (2 entries) and cmap through it: valid	-	-
 jp2-header-jp2h.resolution-1.jp2	jp2	valid	valid	-	jp2h.resolution	res with resc and resd: valid	-	-
 jp2-header-jp2h.other-box-2.jp2	jp2	valid	valid	-	jp2h.other-box	xml box in jp2h after colr: valid and skipped (T.800 I.5.3)	-	-
@@ -442,6 +453,19 @@ jp2-precincts-rule-sop.sequence-171.jp2	jp2	invalid	invalid	sop.sequence	sop.seq
 jp2-precincts-rule-sop.position-172.jp2	jp2	invalid	invalid	sop.position	sop.position	an SOP after the first byte of a packet of the PLT (T.800 A.8.1)	-	decode
 jp2-precincts-rule-codestream.eph-173.jp2	jp2	valid	invalid	decode	codestream.eph	SOP and EPH in each of two packets, the PLT without the SOP (T.800 A.7.3): valid; profile invalid	-	decode
 jp2-precincts-rule-sop.position-174.jp2	jp2	invalid	invalid	sop.position	sop.position	the second of two SOP before the end of the first packet, the PLT without the SOP (T.800 A.8.1)	-	decode
+jp2-precincts-rule-sop.length-175.jp2	jp2	valid	invalid	decode	sop.length	the tile cut after 2 bytes of the last SOP (T.800 B.11): valid; profile invalid	-	decode
+jp2-precincts-rule-sop.length-176.jp2	jp2	valid	invalid	decode	sop.length	the tile cut after 5 bytes of the last SOP (T.800 B.11): valid; profile invalid	-	decode
+jp2-precincts-rule-sop.length-177.jp2	jp2	valid	invalid	decode	sop.length	the tile cut after 3 bytes of the last SOP, no PLT: valid; profile invalid	-	decode
+jp2-precincts-rule-sop.length-178.jp2	jp2	valid	invalid	decode	sop.length	the tile cut after 4 bytes of the last SOP, the PLT without the SOP: valid; profile invalid	-	decode
+jp2-precincts-rule-sop.length-179.jp2	jp2	invalid	invalid	sop.length	sop.length	a last SOP cut after Lsop, which is 5 (T.800 Table A.40)	-	decode
+jp2-precincts-rule-sop.sequence-180.jp2	jp2	invalid	invalid	sop.sequence	sop.sequence	a last SOP cut in Nsop, whose first byte is 1 for the second packet	-	decode
+jp2-precincts-rule-sop.position-182.jp2	jp2	invalid	invalid	sop.position	sop.position	a cut SOP after the first byte of the last packet of the PLT (T.800 A.8.1)	-	decode
+jp2-precincts-rule-sop.length-183.jp2	jp2	invalid	invalid	sop.length	sop.length	a cut SOP at the end of the first of two tile-parts with data (T.800 B.11)	-	decode
+jp2-precincts-rule-plm.plt-194.jp2	jp2	invalid	valid	plm.plt	plm.plt	PLM and PLT with other lengths for two packets (T.800 A.7.2, A.7.3)	-	-
+jp2-precincts-rule-plm.packet-count-195.jp2	jp2	valid	valid	-	plm.packet-count	PLM lengths of a tile-part over two segments, Zplm 1 before 0: valid (T.800 A.7.2)	-	-
+jp2-precincts-rule-plm.packet-count-196.jp2	jp2	valid	invalid	codestream.no-plt	plm.packet-count	PLM of the first of two packets, the second dropped (T.800 B.11), no PLT: valid; profile invalid	-	codestream.no-plt
+jp2-precincts-rule-plm.plt-197.jp2	jp2	valid	invalid	decode	plm.plt	SOP in each of two packets, counted in the PLM but not in the PLT: valid; profile invalid	-	decode
+jp2-precincts-rule-sop.position-198.jp2	jp2	invalid	invalid	sop.position	sop.position	an SOP after the first byte of a packet of the PLM, no PLT (T.800 A.8.1)	-	decode
 jpx-embedded.jpx	jpx	valid	valid	-	-	base	-	-
 jpx-embedded-sig-bad.jpx	jpx	invalid	invalid	file.signature	jP.contents	signature contents zeroed (T.800 I.5.1)	-	file.signature
 jpx-embedded-len-0-11.jpx	jpx	invalid	invalid	decode	LBox@0x0	length patched	-	decode
@@ -723,6 +747,17 @@ jpx-embedded-rule-poc.coverage-157.jpx	jpx	invalid	invalid	poc.coverage	poc.cove
 jpx-embedded-rule-poc.coverage-158.jpx	jpx	invalid	invalid	poc.coverage	poc.coverage	three layers, tile 0's POCs up to 1 and 2, tile 1 after its tile-parts	-	decode
 jpx-embedded-rule-poc.coverage-159.jpx	jpx	valid	invalid	decode	poc.coverage	three layers, tile 0's POCs up to 1 and 3, tile 1 between its tile-parts: valid; profile invalid	-	decode
 jpx-embedded-rule-codestream.eph-165.jpx	jpx	valid	valid	-	codestream.eph	EPH signalled, none in the tile's one packet, which may be cut (T.800 B.11): valid	-	-
+jpx-embedded-rule-sop.sequence-181.jpx	jpx	invalid	invalid	sop.sequence	sop.sequence	a cut SOP after the only packet of a tile (T.800 A.8.1)	-	decode
+jpx-embedded-rule-siz.mct-components-184.jpx	jpx	valid	invalid	decode	siz.mct-components	MCT in the main COD with one component, not in the tile's (T.800 A.6.1): valid; profile invalid	-	decode
+jpx-embedded-rule-siz.mct-components-185.jpx	jpx	invalid	invalid	siz.mct-components	siz.mct-components	MCT in the main COD with one component, not in the first tile's, but in the second	-	decode
+jpx-embedded-rule-poc.progression-sampling-186.jpx	jpx	valid	invalid	decode	poc.progression-sampling	a main POC to RPCL with XRsiz 3, the tile's to LRCP (T.800 A.6.6): valid; profile invalid	-	decode
+jpx-embedded-rule-poc.progression-sampling-187.jpx	jpx	invalid	invalid	poc.progression-sampling	poc.progression-sampling	a main POC to RPCL with XRsiz 3, the first tile's to LRCP, none in the second	-	decode
+jpx-embedded-rule-poc.before-packets-188.jpx	jpx	invalid	invalid	poc.before-packets	poc.before-packets	the packets of both layers before the POC of the second (T.800 A.6.6)	-	decode
+jpx-embedded-rule-poc.before-packets-189.jpx	jpx	valid	invalid	decode	poc.before-packets	a second POC after all packets, which the first covers: valid; profile invalid	-	decode
+jpx-embedded-rule-poc.before-packets-190.jpx	jpx	invalid	invalid	poc.before-packets	poc.before-packets	tile 0's packets of both layers before its POC of the second, tile 1 between them	-	decode
+jpx-embedded-rule-ppt.packet-headers-191.jpx	jpx	invalid	invalid	ppt.packet-headers	ppt.packet-headers	a packet with its header in the data, then a PPT in the tile's second tile-part (T.800 A.7.5)	-	decode
+jpx-embedded-rule-ppt.packet-headers-192.jpx	jpx	valid	invalid	decode	ppt.packet-headers	a tile-part without data, then a PPT in the tile's second: valid; profile invalid	-	decode
+jpx-embedded-rule-plm.packet-count-193.jpx	jpx	invalid	valid	plm.packet-count	plm.packet-count	PLM with two lengths for one packet (T.800 A.7.2)	-	-
 jpx-embedded-header-jpx.header-defaults-50.jpx	jpx	valid	valid	-	jpx.header-defaults	jp2h ihdr and colr as the default for both codestreams, empty jpch: valid	-	-
 jpx-embedded-header-jpch.palette-51.jpx	jpx	valid	valid	-	jpch.palette	pclr and cmap in a jpch: valid	-	-
 jpx-embedded-header-jpx.no-jp2h-52.jpx	jpx	valid	valid	-	jpx.no-jp2h	no jp2h, an ihdr in each jpch, the colours in a jplh's cgrp (T.801 M.11.5, M.11.7.1): valid	-	-
@@ -763,7 +798,7 @@ jpx-embedded-header-file.one-ftyp-98.jpx	jpx	invalid	valid	file.one-ftyp	file.on
 jpx-embedded-header-box.nested-top-level-127.jpx	jpx	invalid	valid	box.nested-top-level	box.nested-top-level	jp2h inside a jplh (T.801 M.11.5)	-	-
 jpx-embedded-header-box.nested-top-level-128.jpx	jpx	invalid	valid	decode	box.nested-top-level	rreq inside an asoc (T.801 M.11.1), where InnerPayload has no rreq alternative	-	-
 jpx-embedded-header-colr.placement-129.jpx	jpx	invalid	valid	colr.placement	colr.placement	colr in a jpch (T.801 M.11.7.2)	-	-
-jpx-embedded-header-jplh.opct-130.jpx	jpx	valid	valid	-	jplh.opct	jplh with an opct: valid	-	-
+jpx-embedded-header-jplh.opct-130.jpx	jpx	valid	valid	-	jplh.opct	jplh with an opct, for two channels: valid	-	-
 jpx-embedded-header-opct.placement-131.jpx	jpx	invalid	valid	opct.placement	opct.placement	opct in a jpch (T.801 M.11.7.6: only in jplh)	-	-
 jpx-embedded-header-opct.once-132.jpx	jpx	invalid	valid	opct.once	opct.once	two opct in a jplh (T.801 M.11.7.6)	-	-
 jpx-embedded-header-opct.cdef-133.jpx	jpx	invalid	valid	opct.cdef	opct.cdef	opct and cdef in a jplh (T.801 M.11.7)	-	-
@@ -908,6 +943,32 @@ jpx-embedded-header-bpcc.count-288.jpx	jpx	invalid	valid	bpcc.count	bpcc.count	j
 jpx-embedded-header-ihdr.bpcc-289.jpx	jpx	invalid	valid	ihdr.bpcc	ihdr.bpcc	jp2h: BPC 255 without bpcc, one in the second jpch (T.801 M.11.5.1: in the ihdr's box)	-	-
 jpx-embedded-header-jpch.bpcc-cdef-290.jpx	jpx	valid	valid	-	jpch.bpcc-cdef	opacity from an unsigned channel of jp2h's bpcc, signed in the second jpch's: valid	-	-
 jpx-embedded-header-cdef.opacity-signed-291.jpx	jpx	invalid	valid	cdef.opacity-signed	cdef.opacity-signed	opacity from a channel signed by the bpcc of the second jpch (T.800 Table I.16)	-	-
+jpx-embedded-header-opct.channels-292.jpx	jpx	invalid	valid	opct.channels	opct.channels	opct of Otyp 0 in a layer of one channel (T.801 M.11.7.6)	-	-
+jpx-embedded-header-jplh.opct-293.jpx	jpx	valid	valid	-	jplh.opct	opct of Otyp 1, two signed channels and an unsigned one from a palette: valid	-	-
+jpx-embedded-header-opct.opacity-signed-294.jpx	jpx	invalid	valid	opct.opacity-signed	opct.opacity-signed	opct of Otyp 0, the last channel from a signed palette column (T.800 Table I.16)	-	-
+jpx-embedded-header-opct.opacity-signed-295.jpx	jpx	invalid	valid	opct.opacity-signed	opct.opacity-signed	opct of Otyp 1, the last channel codestream 1 by a creg, signed (T.800 Table I.16)	-	-
+jpx-embedded-header-jplh.opct-296.jpx	jpx	valid	valid	-	jplh.opct	opct of Otyp 0, two unsigned channels by jp2h's bpcc: valid	-	-
+jpx-embedded-header-opct.opacity-signed-297.jpx	jpx	invalid	valid	opct.opacity-signed	opct.opacity-signed	opct of Otyp 0, the last channel signed by the bpcc of the second jpch (T.800 Table I.16)	-	-
+jpx-embedded-header-jplh.opct-298.jpx	jpx	valid	valid	-	jplh.opct	second jclx, opct of Otyp 0, opacity from 3 and 5, with 2 and 4 signed (T.801 M.11.21): valid	-	-
+jpx-embedded-header-opct.opacity-signed-299.jpx	jpx	invalid	valid	opct.opacity-signed	opct.opacity-signed	second jclx, opct of Otyp 0, opacity from 3 and 5, which are signed (T.801 M.11.21)	-	-
+jpx-embedded-header-opct.chroma-key-300.jpx	jpx	valid	valid	-	opct.chroma-key	opct: values of 8 and signed 10 bits, -512 padded with ones (T.801 M.11.7.6): valid	-	-
+jpx-embedded-header-opct.padding-301.jpx	jpx	invalid	valid	opct.padding	opct.padding	opct: -512 of signed 10 bits padded with zeros (T.801 M.11.7.6)	-	-
+jpx-embedded-header-opct.padding-302.jpx	jpx	invalid	valid	opct.padding	opct.padding	opct: 511 of signed 10 bits padded with ones (T.801 M.11.7.6)	-	-
+jpx-embedded-header-opct.length-303.jpx	jpx	invalid	valid	opct.length	opct.length	opct: one byte for a channel of signed 10 bits (T.801 M.11.7.6)	-	-
+jpx-embedded-header-opct.length-304.jpx	jpx	invalid	valid	opct.length	opct.length	opct: three bytes for a channel of signed 10 bits (T.801 M.11.7.6)	-	-
+jpx-embedded-header-opct.chroma-key-305.jpx	jpx	valid	valid	-	opct.chroma-key	opct: values of 8 and 9 bits by jp2h's bpcc (T.801 M.11.7.6): valid	-	-
+jpx-embedded-header-opct.padding-306.jpx	jpx	invalid	valid	opct.padding	opct.padding	opct: 511 of unsigned 9 bits padded with ones (T.801 M.11.7.6)	-	-
+jpx-embedded-header-opct.chroma-key-307.jpx	jpx	valid	valid	-	opct.chroma-key	opct: values of 1 and 38 bits, in 1 and 5 bytes (T.801 M.11.7.6): valid	-	-
+jpx-embedded-header-comp.inst-308.jpx	jpx	valid	valid	-	comp.inst	inst of Ityp 0x006B, two instructions of 44 bytes: valid	-	-
+jpx-embedded-header-comp.inst-309.jpx	jpx	valid	valid	-	comp.inst	inst of Ityp 0x0040, one instruction of a ROT: valid	-	-
+jpx-embedded-header-jclx.inst-310.jpx	jpx	valid	valid	-	jclx.inst	jclx with an inst of Ityp 0x0020, one crop: valid	-	-
+jpx-embedded-header-inst.length-311.jpx	jpx	invalid	valid	inst.length	inst.length	inst of Ityp 0, no instructions, and 2 bytes (T.801 Table M.38)	-	-
+jpx-embedded-header-inst.length-312.jpx	jpx	invalid	valid	inst.length	inst.length	inst that ends in its TICK (T.801 Table M.39)	-	-
+jpx-embedded-header-inst.length-313.jpx	jpx	invalid	valid	inst.length	inst.length	inst of Ityp 1 with XO and no YO (T.801 Table M.40)	-	-
+jpx-embedded-header-inst.length-314.jpx	jpx	invalid	valid	inst.length	inst.length	inst of Ityp 0x006B, the second instruction without its ROT (T.801 Table M.40)	-	-
+jpx-embedded-header-inst.length-315.jpx	jpx	invalid	valid	inst.length	inst.length	jclx with an inst of Ityp 0x0020 and 20 bytes	-	-
+jpx-embedded-header-inst.ityp-316.jpx	jpx	invalid	valid	inst.ityp	inst.ityp	inst of Ityp 4 (T.801 Table M.38: reserved)	-	-
+jpx-embedded-header-inst.ityp-317.jpx	jpx	invalid	valid	inst.ityp	inst.ityp	inst of Ityp 0x8001 with XO and YO (T.801 Table M.38: reserved)	-	-
 jp2-unknown-top-wxyz.jp2	jp2	valid	valid	-	file.unknown-box	unlisted top-level box type: valid and skipped	-	-
 jp2-unknown-top-binary.jp2	jp2	valid	valid	-	file.unknown-box	unlisted non-ASCII box type: valid and skipped	-	-
 jpx-unknown-top-wxyz.jpx	jpx	valid	valid	-	file.unknown-box	unlisted top-level box type: valid and skipped	-	-

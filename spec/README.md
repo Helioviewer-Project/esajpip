@@ -665,7 +665,7 @@ From each base:
    the JP2 header boxes, the JPX codestream headers and the box tree.
    Valid shapes (a palette, a resolution box, `jp2h` defaults with empty
    `jpch` boxes, a restricted ICC profile, a `uinf`, a `uuid`, an `opct`,
-   `comp`, `drep` or `cref` where T.801 puts them, a `j2cx`, a JPX file
+   `comp`, `inst`, `drep` or `cref` where T.801 puts them, a `j2cx`, a JPX file
    that lists `jp2 `, one named `.jp2`, ...) and one violation per header
    rule, box tree rule or field range, plus the `rreq` mask length and a
    `jp2c` or `flst` inside `jp2h`. The boxes the model keeps opaque are

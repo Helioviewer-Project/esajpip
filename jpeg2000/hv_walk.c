@@ -5,9 +5,10 @@
  * rewritten identically), 1 otherwise, 2 on usage errors.
  *
  *   -v  print every box and codestream item
- *   -p  accept trailing zero PLT entries of each tile-part
- *       (HV_READ_PADDED), as deployed files carry them; not with -P,
- *       whose profile accepts them after the last packet only
+ *   -p  also accept zero PLT entries after the last packet of each
+ *       tile-part (HV_READ_PADDED), as deployed files carry them; whatever
+ *       is valid without -p is valid with it. Not with -P, whose profile
+ *       accepts them after the last packet of the codestream only
  *   -P  check the served profile (hv_check_served): the file rules, and
  *       HV_READ_JPIP for every codestream, embedded or in a linked file;
  *       the superboxes the server skips are opaque

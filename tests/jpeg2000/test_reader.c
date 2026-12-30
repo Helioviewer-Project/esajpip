@@ -1264,6 +1264,48 @@ static size_t begin_jclx(bytes *r, uint32_t m, uint32_t c, uint32_t l) {
     end(r, info);
     return at;
 }
+/* An inst in a comp (T.801 M.11.10.2), of each Ityp up to 0xFF and with each
+ * bit above, and of every length to three instructions and a byte: the sizes
+ * of the parameters of each bit, 0 where it is reserved. */
+static void check_instructions(void) {
+    static const unsigned sizes[16] = {8, 8, 0, 8, 0, 16, 4};
+    unsigned k, bit, valid = 0;
+    for (k = 0; k < 256 + 8; k++) {
+        const unsigned ityp = k < 256 ? k : 1u << (k - 248) | 1;
+        size_t size = 0, n, i;
+        int reserved = 0;
+        for (bit = 0; bit < 16; bit++) {
+            if ((ityp >> bit & 1) == 0) continue;
+            size += sizes[bit];
+            reserved |= sizes[bit] == 0;
+        }
+        for (n = 0; n <= 8 + 3 * size + 1; n++) {
+            const int whole = n == 8 || (size != 0 && n > 8 && (n - 8) % size == 0);
+            const char *want = n >= 8 && reserved ? "inst.ityp" : !whole ? "inst.length" : NULL,
+                       *error;
+            bytes r = {NULL, 0, 0}, b, payload = {NULL, 0, 0};
+            size_t at, comp, inst;
+            u16(&payload, ityp);
+            for (i = 2; i < n; i++) u8(&payload, 0);
+            add(&r, &JPCH);
+            add(&r, &JP2C);
+            comp = begin(&r, "comp");
+            box(&r, "copt", "\0\0\0\x04\0\0\0\x04\0", 9);
+            inst = r.n;
+            box(&r, "inst", payload.d, n);
+            end(&r, comp);
+            b = jpx_with(&r);
+            error = jpx_headers(&b, &at);
+            expect("an inst", error, at, want, 32 + RREQ.n + JPX_JP2H.n + inst);
+            valid += error == NULL;
+            release(&b);
+            release(&r);
+            release(&payload);
+        }
+    }
+    check(valid == 1 + 31 * 4, "each Ityp with 0 to 3 instructions", NULL);
+}
+
 /* A creg of the `n` codestreams from `first` on. */
 static void put_creg(bytes *r, int first, int n) {
     size_t at = begin(r, "creg");
@@ -3046,6 +3088,10 @@ static void check_marker_packets(void) {
          "sop.sequence", 1},
         {"packed, an SOP for a zero length", SOPS | PPT,
          {PART(SOP("\0") SOP("\1") "\0", "\0\1")}, NULL, 0},
+        {"packed, Nsop 7 with a packet after it", SOPS | PPT,
+         {PART(SOP("\7") "\0\0", "\7\1")}, "sop.sequence", 0},
+        {"packed, Nsop 7 then another tile-part", SOPS | PPT,
+         {PART(SOP("\7") "\0", "\7"), PART("\0", "\1")}, "sop.sequence", 1},
 #undef PART
     };
     size_t k, j;
@@ -4097,6 +4143,7 @@ int main(int argc, char **argv) {
     check_many_channels();
     check_jclx_layers();
     check_creg_replicas();
+    check_instructions();
     check_rreqs();
     check_marker_framing();
     check_selected_header();

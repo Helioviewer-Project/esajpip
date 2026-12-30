@@ -633,13 +633,14 @@ command -v "$opj" > /dev/null 2>&1 ||
 limits=$(cat << 'EOF_LIMITS'
 *rule-siz.xsiz-52.*	Image coordinates above INT_MAX	coordinates to INT_MAX; Xsiz is up to 2^32 - 1 (Table A.9)
 *rule-codestream.packet-count-29.*	Integer overflow	fewer than 2^32 packets; T.800 sets no limit
-*rule-main.packet-headers-moved-48.*|*rule-tile.packed-headers-91.*|jp2-rule-ppm.index-112.jp2|jpx-embedded-rule-ppm.index-112.jpx	Failed to decode tile	a tile without data, its packet headers in PPM or PPT (A.7.4, A.7.5)
+*rule-main.packet-headers-moved-48.*|*rule-tile.packed-headers-91.*|jp2-rule-ppm.index-112.jp2|jpx-embedded-rule-ppm.index-112.jpx|*rule-ppt.packet-headers-192.*	Failed to decode tile	a tile without data, its packet headers in PPM or PPT (A.7.4, A.7.5)
 *rule-codestream.eph-153.*|*rule-codestream.eph-160.*|*rule-codestream.eph-165.*	Not enough space for required EPH marker	a tile whose last packet is cut short (B.11)
+*rule-sop.length-175.*|*rule-sop.length-176.*|*rule-sop.length-177.*|*rule-sop.length-178.*	segment too long	a tile cut in its last SOP (B.11)
 *tile-unknown.*|*tile-ff30.*|*code-*-65392.*	Not sure how that happened|Sot length is less than	an unknown marker segment, or 0xFF30 to 0xFF3F, in a tile-part header, which a decoder skips (A.1, A.1.3)
 *jpx.no-jp2h-52.jpx|*jp2h.position-55.jpx	JP2H box missing	a jp2h before the codestreams; T.801 M.11.5 lets a JPX file omit it or place it anywhere at the top level
 jpx-embedded-header-jpx.cdef-colour-197.jpx	Need to read a PCLR box before the CMAP box	JP2-only component mapping; T.801 M.11.6 permits direct channel mapping without a palette
 jpx-embedded-header-opct.default-cdef-256.jpx	Invalid component index	no compositing layers; T.801 M.11.7 ignores the default cdef of a layer with an opct
-jpx-embedded-header-jpch.bpcc-286.jpx|jpx-embedded-header-jpch.bpcc-cdef-290.jpx	Error generating raw or yuv file	decoded, but components of different depths in a raw file; T.800 I.5.3.2 allows them
+jpx-embedded-header-jpch.bpcc-286.jpx|jpx-embedded-header-jpch.bpcc-cdef-290.jpx|jpx-embedded-header-jplh.opct-296.jpx|jpx-embedded-header-opct.chroma-key-305.jpx	Error generating raw or yuv file	decoded, but components of different depths in a raw file; T.800 I.5.3.2 allows them
 jpx-linked*.jpx|jpx-graph-*.jpx	Expected a SOC marker	no Fragment Table boxes (T.801 M.11.3)
 EOF_LIMITS
 )

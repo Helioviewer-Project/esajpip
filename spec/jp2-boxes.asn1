@@ -759,7 +759,9 @@ END
 --     else (comp.once, comp.copt-first, copt.placement), a copt of 9
 --     bytes with a HEIGHT and WIDTH (copt.length, copt.size, Table M.37),
 --     an inst in a comp (comp.inst, M.11.10), inst only in comp
---     or jclx (inst.placement, M.11.10.2), at most one drep,
+--     or jclx (inst.placement, M.11.10.2), of an Ityp without reserved bits
+--     and whole instructions of its parameters, none with Ityp 0
+--     (inst.ityp, inst.length, Tables M.38 to M.40), at most one drep,
 --     gtso only in it and once (drep.once, gtso.placement, gtso.once), two
 --     or more boxes in an asoc (asoc.children), one or more 4-byte
 --     entries of Table M.42 in an nlst (nlst.length, nlst.entry,
@@ -887,8 +889,13 @@ END
 --     channels of the layer (cdef.channel), opacity from unsigned ones
 --     (cdef.opacity-signed); the layer's channels are those of the
 --     codestreams of its creg in order, or of the codestream with the
---     layer's number (M.5.1.2, M.11.7.5), as their headers give them, and as
---     many as the NCH of a chroma-key opct (opct.channels; M.11.7.6).
+--     layer's number (M.5.1.2, M.11.7.5), as their headers give them. An
+--     opct (M.11.7.6) of Otyp 0 or 1 is for two channels or more
+--     (opct.channels), the last one, opacity, unsigned
+--     (opct.opacity-signed; T.800 Table I.16); a chroma key has a value for
+--     each channel (opct.channels), of the bytes its bit depth takes, by
+--     ihdr, bpcc or, through cmap, pclr (opct.length), padded with the sign
+--     bit, or with zeros for unsigned samples (opct.padding).
 --     A file whose headers map the channels of a large default cmap over
 --     and over, in more than 2^24 steps beyond its bytes, is
 --     cdef.sign-limit: validation is incomplete, not a verdict. The creg
@@ -897,8 +904,8 @@ END
 --     codestream leaves its layer unchecked, and more than 2^24 entries
 --     beyond the file's bytes, read again for each replica, are
 --     creg.replica-limit, likewise no verdict.
---   Not checked: the CV values of an opct against the depths of the
---     channels; the header of a linked codestream against the linked file's
+--   Not checked: the values of an inst's TICK, NEXT-USE and ROT;
+--     the header of a linked codestream against the linked file's
 --     SIZ, and a header in a jclx, or of a codestream in a j2cx, against its
 --     codestream's; the boxes a cref stands for; the baseline rules on
 --     compositing layers, codestreams and cross-references (M.9.2.2,

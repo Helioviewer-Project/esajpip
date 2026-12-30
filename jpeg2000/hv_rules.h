@@ -63,7 +63,9 @@ const char *hv_rule_rsiz(uint64_t rsiz);
 /* SIZ (A.5.1, B.3): Csiz against the components decoded (siz.csiz-count),
  * the image area and the tile grid. Given the Sgcod of a COD (NULL before
  * there is one), also what the multiple component transform requires of
- * the first three components (A.6.1, G.2). The standard layer checks Rsiz
+ * the first three components (A.6.1, G.2). At the standard layer that is
+ * for a tile's COD only: the main header's is checked by hv_segments_data
+ * for the tiles without one of their own. The standard layer checks Rsiz
  * too: it validates 0, 1 and 2 and the existing Part 2 declarations
  * (hv_rule_codestream_header keeps the latter out of a JP2 file).
  * Other recognized Part 1 profiles return siz.unsupported-profile;
@@ -107,10 +109,11 @@ typedef struct {
 typedef struct {
     uint16_t parts;         /* tile-parts seen */
     uint8_t tnsot;          /* the nonzero TNsot seen, or 0 */
-    uint8_t flags;          /* HV_TILE_*, for hv_segments, */
+    uint16_t flags;         /* HV_TILE_*, for hv_segments, */
     uint32_t poc;           /* the record of its first POC, + 1, */
     uint64_t packets;       /* as are the packets its coding lays out, */
     hv_plt_count listed;    /* those its PLT segments list so far, */
+    uint64_t plm;           /* and the PLM, */
     uint64_t next;          /* and the index of the next packet, or the least it
                              * can be (HV_TILE_UNCOUNTED) */
 } hv_tile_count;
@@ -144,9 +147,9 @@ const char *hv_rule_iplt(const Iplt *entry, uint64_t *value);
  * after a zero one). The standard ignores them here: the caller counts them
  * for hv_segments_data, which
  * accepts them only where the packet headers are packed (plt.zero-length:
- * with the headers in the bit stream a packet has at least one byte). The
- * reader's HV_READ_PADDED applies plt.padding-position, under the
- * same name, to each tile-part instead of the codestream (hv_reader.h). */
+ * with the headers in the bit stream a packet has at least one byte).
+ * With hv_tile_plt.padded it applies plt.padding-position, under the
+ * same name, to each tile-part instead of the codestream. */
 const char *hv_rule_plt_entry(hv_plt_count *count, uint64_t value, int profile);
 
 /* The Zplt of the PLT segments of one tile-part header. The profile takes
@@ -166,8 +169,9 @@ const char *hv_rule_zplt(hv_zplt *z, uint64_t zplt, int profile);
  * it exceeds INT32_MAX, which the server's signed JPIP state cannot hold. */
 uint64_t hv_rule_packets(const hv_siz *siz, const Sgcod *sgcod, const Spcod *spcod);
 
-/* PLT sum against packet data, allowing SOP bytes outside the lengths. */
-const char *hv_rule_plt_coverage(uint64_t sum, uint64_t data_size, uint64_t sops);
+/* PLT sum against packet data, whose `sop_bytes` bytes of SOP marker
+ * segments the lengths may leave out. */
+const char *hv_rule_plt_coverage(uint64_t sum, uint64_t data_size, uint64_t sop_bytes);
 
 /* The counted PLT entries against the packets. Standard: those of a tile
  * (hv_segments), no more entries than packets, fewer where the tile's last
@@ -185,9 +189,10 @@ const char *hv_rule_plt_packets(const hv_plt_count *count, uint64_t packets, int
  * the quantization style, enough quantization entries for its decomposition,
  * and the multiple component transform, Profile 0
  * and Profile 1 (Rsiz 1 and 2, Table A.45), the tile-part lengths of TLM,
- * the packet lengths of PLM, the packet headers of PPM and PPT against
- * the tile-parts, and the SOP and EPH markers in the tile-part data, and in each tile no more PLT entries than packets. Layer
- * 1 only: the profile keeps QCC, RGN, TLM, PLM and CRG opaque, as the
+ * the packet lengths of PLM and the packet headers of PPM and PPT against
+ * the tile-parts, the SOP and EPH markers in the tile-part data, in each
+ * tile no more PLT or PLM entries than packets, and the same ones in both.
+ * Layer 1 only: the profile keeps QCC, RGN, TLM, PLM and CRG opaque, as the
  * server skips them, and excludes the others (j2k-codestream.asn1);
  * hv_segments_data applies the PLT rules of both layers at the end of a
  * tile-part header.
@@ -221,7 +226,8 @@ typedef struct {
     uint32_t coc_header, qcc_header, rgn_header;
     uint16_t next;                  /* hv_segments.touched: the next, + 1 */
     uint16_t reach[33];             /* per resolution, the furthest CEpoc of the progression
-                                     * changes that start at it (hv_rules.c, poc_changes) */
+                                     * changes that start at it (hv_rules.c, poc_changes), or
+                                     * the layers they cover (cover_packets) */
     uint16_t cover[2][33];          /* and the layers of the main POC (poc_cover) */
 } hv_component;
 
@@ -232,22 +238,31 @@ enum {
     HV_TILE_POC = 16,                                    /* a POC in the first tile-part */
     HV_TILE_UNCOUNTED = 32,                              /* packets so far of unknown number */
     HV_TILE_NO_EPH = 64,                                 /* data whose last packet has no EPH, */
-    HV_TILE_FF = 128                                     /* or that ends in 0xFF */
+    HV_TILE_FF = 128,                                    /* or that ends in 0xFF, */
+    HV_TILE_CUT_SOP = 256,                               /* or in the first bytes of an SOP */
+    HV_TILE_HEADERS = 512,                               /* data with its packet headers */
+    HV_TILE_SOP_SEEN = 1024                              /* an SOP marker segment was seen */
 };
 
 /* What the POCs of a tile are checked with at EOC, when all of them are
  * known, whatever tile-parts of other tiles are between its own: one
  * record for the tile, by `code` HV_SOT, one for each COC of its first
- * header, and one for each POC. */
+ * header, and one for each POC, in codestream order. */
 typedef struct {
-    const uint8_t *body;            /* POC: its progression changes, */
+    union {
+        struct {
+            const uint8_t *body;    /* its progression changes, */
+            uint64_t seen;          /* and the packets known to be before it */
+        } poc;                      /* POC */
+        hv_coding coding;           /* COC: its; SOT: that of the tile's COD, if any */
+    } of;
     uint32_t next;                  /* the tile's next record, + 1 */
+    uint32_t last;                  /* SOT: its last, + 1 */
     uint16_t code;
-    uint16_t size;                  /* in so many bytes */
+    uint16_t size;                  /* POC: of `body`, in bytes */
     uint16_t index;                 /* SOT: Isot; COC: the component */
     uint16_t layers;                /* SOT: the tile's */
     uint8_t cod;                    /* SOT: it has a COD */
-    uint8_t levels;                 /* of that COD, or of the COC */
 } hv_poc_record;
 
 /* A PLM, PLT or PPM series, or TLM's entries, in the order of increasing Z. */
@@ -287,6 +302,7 @@ typedef struct {
     uint32_t layout_work;           /* component resolutions laid out so far */
     const uint8_t *poc;             /* the body of its POC, */
     size_t poc_size;
+    int poc_misfit;                 /* it has an order the sampling does not allow */
     hv_quant_counts quant;
     uint64_t pairs[2][2];           /* components by main transform and style class */
     /* The current tile-part. */
@@ -340,10 +356,13 @@ const char *hv_segments_tile(hv_segments *s, uint16_t code, const Cod *cod, cons
 
 /* The PLT segments of a tile-part, which hv_segments_tile has seen: how
  * many, how many of their entries are not zero and how many are, and the sum
- * of the entries. */
+ * of the entries. `padded` (HV_READ_PADDED) also takes zero entries after
+ * the last packet of the tile-part as padding; it rejects nothing that the
+ * standard layer accepts. */
 typedef struct {
     unsigned segments;
     uint64_t packets, zeros, sum;
+    int padded;
 } hv_tile_plt;
 
 /* The records the next hv_segments_data may add to s->records, for a
@@ -496,7 +515,8 @@ typedef struct {
  *     in each, and not with a cdef (M.11.7, M.11.7.6).
  *   opct.otyp, opct.length: Otyp 0, 1 or 2; nothing after 0 or 1, and
  *     after 2 NCH, not 0, and NCH values of 1 to 5 bytes (M.11.7.6; the
- *     text, which Table M.34 inverts).
+ *     text, which Table M.34 inverts). Against the channels:
+ *     hv_rule_layer_channels.
  *   creg.placement, creg.once: creg only in jplh, at most one in each
  *     (M.11.7.7); its contents as hv_rule_creg.
  *   creg.codestream: the CDN of a creg in a top-level jplh a top-level
@@ -518,6 +538,9 @@ typedef struct {
  *   copt.length, copt.size: a copt is 9 bytes, HEIGHT and WIDTH not 0
  *     (Table M.37); comp.inst: a comp holds an inst (M.11.10).
  *   inst.placement: inst only in comp or jclx (M.11.10.2).
+ *   inst.ityp, inst.length: no reserved bit in Ityp (Table M.38), and after
+ *     TICK whole instructions of the parameters it gives, or nothing with
+ *     Ityp 0 (Tables M.39, M.40).
  *   drep.once, gtso.placement, gtso.once: at most one drep in the file,
  *     gtso only in drep and at most one (M.11.15, M.11.15.1).
  *   asoc.children: an asoc holds two or more boxes (M.11.11).
@@ -769,7 +792,8 @@ typedef struct {
     uint32_t cdef_cn;           /* their largest Cn */
     int resc, resd;             /* children of the current res box */
     int ipr, creg, opct;        /* jp2i, creg and opct children */
-    uint8_t opct_nch;           /* the NCH of an opct of Otyp 2, else 0 */
+    const uint8_t *opct_payload;       /* the first opct, as in the box: Otyp, */
+    size_t opct_size;           /* and with 2 NCH and the values */
     const uint8_t *creg_entries;       /* the entries of the first creg, as
                                         * in the box, HV_CREG_ENTRY bytes each */
     size_t creg_count;          /* how many */
@@ -862,7 +886,8 @@ const char *hv_rule_cgrp_end(hv_header *h, const hv_header *g);
  * box h (NULL for none) over the JP2 Header box's defaults (NULL for none),
  * SIZ, the codestream's (NULL when the codestream is not at hand: its
  * checks are skipped), and `mct`, its main COD's multiple component
- * transform (0 or 1; -1 when not at hand).
+ * transform, 0 where the tiles' CODs all turn it off (0 or 1; -1 when not
+ * at hand).
  *   JP2 (T.800 I.5.3), h the jp2h and no defaults: at least one colr;
  *     pclr exactly with cmap.
  *   JPX (T.801 M.11.6), h the jpch and defaults the jp2h: an ihdr in
@@ -915,24 +940,29 @@ const char *hv_rule_jpx_ipr(const hv_header *h, const hv_header *defaults, int i
  * checked; h keeps the pointer. */
 void hv_rule_creg_entries(hv_header *h, const uint8_t *entries, size_t n);
 
-/* The payload of a jplh's opct, whose contents hv_rule_box_tree has checked:
- * Otyp, and with 2 NCH (T.801 M.11.7.6). */
+/* The payload of a jplh's opct, whose Otyp and length hv_rule_box_tree has
+ * checked (T.801 M.11.7.6); h keeps the pointer. */
 void hv_rule_opct(hv_header *h, const uint8_t *payload, size_t n);
 
 /* The channels of a JPX codestream whose header hv_rule_codestream_header
- * accepts, h (NULL for none) over the defaults: their number, and whether
- * they are signed. Where they are not all alike (mixed), the caller gives
- * is_signed, HV_CHANNEL_WORDS(count) words of 0, and hv_rule_channel_signs
- * sets bit i % 64 of word i / 64 for a signed channel i. A header without
- * ihdr, bpcc, pclr and cmap has the channels of the defaults, whose words
- * can be shared. */
+ * accepts, h (NULL for none) over the defaults: their number and BitDepths
+ * (T.800 Table I.6: bit 7 for signed samples). Where they are not all alike
+ * (mixed), the caller gives is_signed, HV_CHANNEL_WORDS(count) words of 0,
+ * and hv_rule_channel_signs sets bit i % 64 of word i / 64 for a signed
+ * channel i, and in the bytes after those bits the BitDepth of each of the
+ * first 255 channels, as many as an opct can have. A header without ihdr,
+ * bpcc, pclr and cmap has the channels of the defaults, whose words can be
+ * shared. */
 typedef struct {
     uint64_t count;
-    int mixed, all_signed;      /* all_signed: when not mixed */
+    int mixed;
+    uint8_t depth;              /* the BitDepth of all, when not mixed */
     uint64_t *is_signed;        /* when mixed */
     int borrowed;               /* the caller's: is_signed is another's */
 } hv_channels;
-#define HV_CHANNEL_WORDS(count) ((size_t)(((count) + 63) / 64))
+enum { HV_CHANNEL_DEPTHS = 255 };
+#define HV_CHANNEL_WORDS(count) \
+    ((size_t)(((count) + 63) / 64 + ((count) < HV_CHANNEL_DEPTHS ? (count) + 7 : 256) / 8))
 hv_channels hv_rule_channels(const hv_header *h, const hv_header *defaults);
 
 /* NULL, or cdef.sign-limit: *work, 0 at first, counts the channels read in
@@ -956,9 +986,14 @@ void hv_rule_opacity(const hv_header *h, hv_opacity *opacity);
  * (cdef.channel; T.800 I.5.3.6), and an opacity channel unsigned
  * (cdef.opacity-signed; Table I.16); `opacity` is that of the layer's own
  * cdef, else of the defaults', which the caller reads once for all the
- * layers it is for (hv_rule_opacity). The NCH of a chroma-key opct is the
- * number of channels (opct.channels; M.11.7.6). A layer with a codestream
- * that is not in streams is not checked. */
+ * layers it is for (hv_rule_opacity). An opct (M.11.7.6) of Otyp 0 or 1 is
+ * for at least one colour channel and the opacity channel after it
+ * (opct.channels), which is unsigned (opct.opacity-signed); the NCH of a
+ * chroma key is the number of channels (opct.channels), and its values, one
+ * for each, have the bytes of the channel's bit depth (opct.length) and the
+ * bits above it equal to the sign bit, 0 for unsigned samples
+ * (opct.padding). A layer with a codestream that is not in streams is not
+ * checked. */
 const char *hv_rule_layer_channels(const hv_header *layer, const hv_header *defaults,
                                const hv_opacity *opacity, const hv_channels *streams, size_t n,
                                size_t index, hv_creg_map map);

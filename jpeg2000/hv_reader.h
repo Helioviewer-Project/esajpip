@@ -107,7 +107,7 @@ const char *hv_url_read(const uint8_t *buf, const hv_box *box,
  * hv_check_jp2h, for a JP2 file (any brand but 'jpx '): one or more
  * codestreams; exactly one jp2h, before the first; its children decoded
  * by the model's types and checked by hv_rules.c; ihdr and bpcc against
- * the first codestream's SIZ and main COD MCT; and the ihdr's IPR against
+ * the first codestream's SIZ and the MCT its tiles take from the main COD; and the ihdr's IPR against
  * the file's IPR boxes (ihdr.ipr).
  * hv_check_jpx_headers, for a JPX file (the brand 'jpx '): the count
  * rules of hv_rule_jpx at the standard layer (one Reader Requirements box,
@@ -119,9 +119,9 @@ const char *hv_url_read(const uint8_t *buf, const hv_box *box,
  * jp2c, ftbl, mdat, jpch and jplh; the children of jp2h, jplh and jpch, in box
  * order; each codestream's header (its jpch over jp2h's defaults, T.801
  * M.11.6) against its SIZ where the codestream is embedded; creg in every
- * jplh or none (jpx.creg); the cdef of each layer, and the NCH of its opct,
- * against the channels of its codestreams (hv_rule_layer_channels), with
- * the layers and headers of jclx boxes; in a baseline file (jpxb) its first layer's
+ * jplh or none (jpx.creg); the cdef or opct of each layer against the
+ * channels of its codestreams (hv_rule_layer_channels), with the layers and
+ * headers of jclx boxes; in a baseline file (jpxb) its first layer's
  * rules (hv_rule_jpxb_layer); and in a file that lists 'jp2 ' the JP2
  * rules on jp2h and the first codestream.
  * Both expect framing hv_boxes_next accepts at the top level. NULL, or the
@@ -218,8 +218,9 @@ typedef struct {
     size_t start, end;
     SotSegment sot;         /* HV_TILE_PART, HV_TILE_SEGMENT, HV_TILE_DATA: the
                              * current tile-part's SOT; zero otherwise */
-    uint32_t plt_padding;   /* HV_TILE_DATA: trailing zero PLT entries accepted;
-                              * unknown (zero) with HV_READ_JPIP_INDEX */
+    uint32_t plt_padding;   /* HV_TILE_DATA: zero PLT entries accepted, padding or
+                              * packets with packed headers; unknown (zero) with
+                              * HV_READ_JPIP_INDEX */
     /* A decoded SIZ, COD, QCD, PLT or COM segment, NULL otherwise, in the
      * form hv_writer's hv_write_* take (for PLT, the entries through
      * hv_plt_next; the accessors below give the COD and QCD bodies, the
@@ -242,7 +243,8 @@ typedef struct {
  * that validation. PACKETS leaves packet-header validation to its consumer. */
 typedef enum {
     HV_READ_VALIDATE,
-    HV_READ_PADDED,             /* validation, allowing trailing zero PLT entries */
+    HV_READ_PADDED,             /* validation, also allowing zero PLT entries after the
+                                 * last packet of a tile-part */
     HV_READ_JPIP,               /* serving checks, including PLT coverage */
     HV_READ_JPIP_INDEX,         /* serving structure; PLT checked when indexed */
     HV_READ_PACKETS,            /* packet processing, general image geometry */
@@ -265,7 +267,7 @@ typedef enum {
  *
  * Eager traversal uses this same decoder with its own standard-layer
  * tile-part checks. end_tile/end are for HV_PLT_PROFILE consumers only. */
-typedef enum { HV_PLT_STANDARD, HV_PLT_PADDING, HV_PLT_PROFILE } hv_plt_mode;
+typedef enum { HV_PLT_STANDARD, HV_PLT_PROFILE } hv_plt_mode;
 
 typedef struct {
     size_t pos, end;

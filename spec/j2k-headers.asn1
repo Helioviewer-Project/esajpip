@@ -353,7 +353,8 @@ END
 --         xtosiz <= xosiz  and  ytosiz <= yosiz
 --         xtosiz + xtsiz > xosiz  and  ytosiz + ytsiz > yosiz
 --   Siz/Cod: sgcod.mct != 0 requires csiz >= 3 and components 0..2 with the
---         same depth and sub-sampling (A.6.1, G.2; ReadSIZMarker/ReadCODMarker)
+--         same depth and sub-sampling (A.6.1, G.2; ReadSIZMarker/ReadCODMarker),
+--         a tile's COD, or the main header's where a tile has none
 --   Cod:  spcod.precincts is empty unless scod.customPrecincts; when set it
 --         has exactly spcod.levels + 1 entries
 --         PPx and PPy are non-zero in entries above resolution 0 (A.6.1)
@@ -373,7 +374,7 @@ END
 --         Where a tile-part has PLT segments, the sum of their Iplt values
 --         equals that tile-part's data length (A.7.3: every packet is listed;
 --         ImageIndex::GetOffsetPacket rejects both excess and shortfall),
---         less six bytes for each SOP marker segment in the data, where the
+--         less the bytes of the SOP marker segments in the data, where the
 --         sum leaves them out (plt.coverage).
 --         An Iplt has any number of leading zero groups at layer 1 (Table
 --         A.36 sets no limit), at most ten bytes at layer 2 (Iplt).
@@ -384,10 +385,11 @@ END
 --         Layer 2 tolerates trailing zero-valued entries found in deployed
 --         files (JPIP_PROFILE.md): a nonzero entry after a zero one in the
 --         codestream is plt.padding-position, and zero entries where the
---         nonzero ones do not list every packet plt.zero-length. The reader
---         has the same rule for one tile-part at a time
---         (HV_READ_PADDED, for explicit padded-input validation), under the same
---         name. The sum rule (plt.coverage) still rejects any non-zero excess
+--         nonzero ones do not list every packet plt.zero-length. The reader's
+--         HV_READ_PADDED, for explicit padded-input validation, is layer 1
+--         that also takes zero entries after the last packet of a
+--         tile-part: with the packet headers in the data a nonzero entry
+--         after them is plt.padding-position too. The sum rule (plt.coverage) still rejects any non-zero excess
 --         entry at both layers.
 --
 -- Standard only, across the segments of a codestream (hv_segments in
@@ -418,11 +420,16 @@ END
 --         the tile, whatever tile-parts of other tiles are between them
 --         (B.12.3; poc.coverage): each resolution with precincts of each
 --         component is in a change whose LYEpoc is at least the tile's
---         layers. A header of so many tiles and components with so little
---         data that this would take more than 2^24 steps beyond its bytes
---         is poc.coverage-limit: validation is incomplete, not a verdict.
---   Progression order (B.12.1.3, B.12.1.4): RPCL and PCRL, in a POC
---         (poc.progression-sampling) or in the COD of a tile no POC covers
+--         layers. A tile's POC comes before the packets it describes: the
+--         packets known to be in the tile-parts before it, from their
+--         PLTs, SOP and EPH markers, or one in each with data, are no more
+--         than the POCs before it cover (poc.before-packets). A header of
+--         so many tiles and components with so little data that this would
+--         take more than 2^24 steps beyond its bytes is poc.coverage-limit:
+--         validation is incomplete, not a verdict.
+--   Progression order (B.12.1.3, B.12.1.4): RPCL and PCRL, in a tile's POC
+--         or the main header's where a tile has none
+--         (poc.progression-sampling), or in the COD of a tile no POC covers
 --         (cod.progression-sampling), only with every XRsiz and YRsiz a
 --         power of two.
 --   TLM (A.7.1): unique Ztlm, gaps allowed (tlm.index), one entry per
@@ -430,13 +437,20 @@ END
 --         order) and Ptlm its length (tlm.tile-parts).
 --   PLM (A.7.2): unique Zplm, gaps allowed (plm.index), Nplm and the
 --         Iplm entries of each tile-part in codestream order (plm.length,
---         plm.tile-parts), their sum the tile-part's data (plm.coverage), no
---         zero entry but with packed headers (plm.zero-length).
+--         plm.tile-parts), their sum the tile-part's data as for a PLT
+--         (plm.coverage), no zero entry but with packed headers
+--         (plm.zero-length), in each tile no more entries than packets
+--         (plm.packet-count; B.11: its last ones may be dropped), and those
+--         of a tile-part with PLTs the same as theirs, but for the bytes of
+--         the SOP marker segments where one of the two counts them
+--         (plm.plt).
 --   PPM, PPT (A.7.4, A.7.5): unique Zppm and Zppt, gaps allowed
 --         (ppm.index, ppt.index), Nppm the packet headers of each tile-part
 --         in order (ppm.length, ppm.tile-parts), a tile-part with Nppm 0
 --         holding no data (ppm.packet-headers), and no PPT with a PPM
---         (ppm.ppt).
+--         (ppm.ppt) or after a tile-part of the tile with data and no PPT
+--         up to then, whose packet headers are in the data
+--         (ppt.packet-headers).
 --   Tiles (B.11, Table A.5): at most 65,535 (siz.tile-count); at least
 --         one tile-part per tile (codestream.tile-count).
 --   CRG (A.9.1): at most one (crg.once), one offset per component.
@@ -451,14 +465,19 @@ END
 --   SOP and EPH (A.8.1, A.8.2): SOP in the data only where COD signals it
 --         (codestream.sop-unsignalled), with Lsop 4 (sop.length) and Nsop
 --         the index of its packet in the tile, mod 65,536 (sop.sequence).
---         Packets may have no SOP. The PLT entries, and the EPH markers,
---         count the packets before it, but with packed headers, which leave
---         no trace of a packet without a body; where nothing counts them,
---         the index is only known to be in the tile and above those of the
---         packets known: the last SOP's, those of the PLTs, and one at the
---         start of each tile-part whose data does not begin with an SOP.
---         With a PLT, an SOP is in front of one of its packets, whose
+--         Packets may have no SOP. The PLT or PLM entries, and the EPH
+--         markers, count the packets before it, but with packed headers,
+--         which leave no trace of a packet without a body; where nothing
+--         counts them, the index is only known to be in the tile and above
+--         those of the packets known: the last SOP's, those of the PLTs or
+--         PLM, and one at the start of each tile-part whose data does not
+--         begin with an SOP.
+--         With a PLT or PLM, an SOP is in front of one of its packets, whose
 --         length may count the SOP or not (sop.position).
+--         The tile may be cut in its last SOP (B.11): the bytes there, one
+--         to five, are the first of it, and no data of the tile follow in
+--         a later tile-part (sop.length; for one byte
+--         codestream.marker-in-data).
 --         EPH only
 --         where signalled (codestream.eph-unsignalled), and not in the data
 --         where the packet headers are packed (codestream.eph-in-data).
@@ -466,7 +485,7 @@ END
 --         an EPH in the packets before each SOP but the first of the data
 --         and, but for the last tile-part with data of a tile, whose last
 --         packet may be cut (B.11), the data from its last SOP on, or all
---         of it. Each packet of a PLT has an EPH within its length, but for
+--         of it. Each packet of a PLT or PLM has an EPH within its length, but for
 --         the last of that last tile-part (codestream.eph-missing), and no
 --         packet has two (codestream.eph-repeated).
 --         No other code from FF90 to FFFF is in the data (B.10.1, B.10.7,

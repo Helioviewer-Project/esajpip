@@ -119,7 +119,7 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
                  * length of every packet in it (hv_segments_data).
                  * A.6.1 / A.6.4: COD and QCD appear in a tile-part header at
                  * most once, and only in the first tile-part of the tile. */
-                hv_tile_plt listed = { 0, 0, 0, 0 };
+                hv_tile_plt listed = { 0, 0, 0, 0, 0 };
 #ifndef CF_TILE_PLT_ONLY
                 int tp_cod = 0, tp_qcd = 0;
 #endif
@@ -202,7 +202,10 @@ static const char *CF_CAT3(cf_codestream, CF_S, )(const CF_T(Codestream) *cs, cf
                 if (++cod_before > 1) return "codestream.one-cod-before-sot";
                 main_cod = &seg->cod.body;
                 if ((r = CF_CAT3(cf_cod, CF_S, )(main_cod, layer)) != NULL) return r;
-                if ((r = CF_CAT3(cf_siz, CF_S, )(&cs->siz.body, layer, main_cod)) != NULL)
+                /* Layer 1 checks its MCT for the tiles that have no COD of
+                 * their own (hv_segments_data). */
+                if (profile &&
+                    (r = CF_CAT3(cf_siz, CF_S, )(&cs->siz.body, layer, main_cod)) != NULL)
                     return r;
             }
             if (code == HV_QCD && ++qcd_before > 1) return "codestream.one-qcd-before-sot";

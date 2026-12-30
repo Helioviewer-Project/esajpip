@@ -260,15 +260,23 @@ static const char *cf_superbox_header(const Superbox *sb, uint32_t parent, int j
     return cf_header(children, sb->children.nCount, parent, CF_JPX, jp2, state);
 }
 
-/* A codestream's main COD's multiple component transform (-1 without a
- * COD). */
-static int cf_mct(const Codestream *cs) {
-    int i;
-    for (i = 0; i < cs->segments.nCount; ++i)
-        if (cs->segments.arr[i].exist.tilePart) break;
-        else if (cs->segments.arr[i].code == HV_COD)
-            return (int) cs->segments.arr[i].cod.body.sgcod.mct;
-    return -1;
+int cf_mct(const Codestream *cs) {
+    int i, j, mct = -1, parts = 0;
+    for (i = 0; i < cs->segments.nCount; ++i) {
+        const MainSegment *seg = &cs->segments.arr[i];
+        int tile = 1;
+        if (!seg->exist.tilePart) {
+            if (parts == 0 && mct < 0 && seg->code == HV_COD) mct = (int) seg->cod.body.sgcod.mct;
+            continue;
+        }
+        parts++;
+        if (mct != 1) break;
+        for (j = 0; j < seg->tilePart.rest.headers.nCount; ++j)
+            if (seg->tilePart.rest.headers.arr[j].exist.cod)
+                tile = (int) seg->tilePart.rest.headers.arr[j].cod.body.sgcod.mct;
+        if (seg->tilePart.tpsot == 0 && tile == 1) return 1;
+    }
+    return mct == 1 && parts > 0 ? 0 : mct;
 }
 
 /* The box tree (hv_rule_box_tree), with room for the corpus's mdat boxes. */
@@ -336,7 +344,7 @@ typedef struct {
     const hv_header *defaults;      /* the jp2h's, or NULL */
     hv_opacity opacity;             /* and that of its cdef */
     hv_channels streams[CF_STREAMS];
-    uint64_t signs[CF_STREAMS];
+    uint64_t signs[CF_STREAMS][HV_CHANNEL_WORDS(16)];
     size_t count;
     uint64_t work;
 } cf_layers;
@@ -347,9 +355,9 @@ static const char *cf_channels(cf_layers *l, const hv_header *own, size_t len) {
     if (l->count == CF_STREAMS) abort();                 /* a corpus bound */
     *c = hv_rule_channels(own, l->defaults);
     if (c->mixed) {
-        if (HV_CHANNEL_WORDS(c->count) > 1) abort();
-        l->signs[l->count] = 0;
-        c->is_signed = &l->signs[l->count];
+        if (HV_CHANNEL_WORDS(c->count) > HV_CHANNEL_WORDS(16)) abort();
+        memset(l->signs[l->count], 0, sizeof l->signs[l->count]);
+        c->is_signed = l->signs[l->count];
     }
     l->count++;
     return c->mixed ? hv_rule_channel_signs(own, l->defaults, c, &l->work, (uint64_t) len) : NULL;

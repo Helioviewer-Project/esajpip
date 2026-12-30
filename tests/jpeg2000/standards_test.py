@@ -136,6 +136,274 @@ plm_low = b'\xff\x57\x00\x04\x01\x01'
 plm_high = b'\xff\x57\x00\x04\xff\x01'
 read('plm-permuted-gap.j2k', cs[:sot] + plm_high + plm_low + cs[sot:])
 
+
+# Raw codestreams, a row of tiles `width` samples of the components wide: one
+# packet for each layer and component, without precincts or levels. Each
+# reads the same by default and with -p.
+def segment(code, body):
+    return struct.pack('>HH', code, len(body) + 2) + body
+
+
+def siz(tiles=1, components=1, sampling=1, width=1):
+    width *= sampling
+    return b'\xff\x4f' + segment(0xff51, struct.pack(
+        '>HIIIIIIIIH', 0, tiles * width, 1, 0, 0, width, 1, 0, 0, components) +
+        bytes((7, sampling, 1)) * components)
+
+
+def cod(layers=1, scod=0, progression=0, mct=0):
+    return segment(0xff52, struct.pack('>BBHB5B', scod, progression, layers, mct, 0, 0, 0, 0, 1))
+
+
+def plt(*lengths, z=0):
+    return segment(0xff58, bytes((z, *lengths)))
+
+
+def tile_part(header=b'', data=b'', tile=0, index=0, count=0):
+    return (b'\xff\x90' + struct.pack('>HHIBB', 10, tile, 14 + len(header) + len(data), index, count) +
+            header + b'\xff\x93' + data)
+
+
+def standard(name, main, parts, reason=None):
+    data = main + segment(0xff5c, b'\x40\x40') + b''.join(parts) + b'\xff\xd9'
+    for mode in ((), ('-p',)):
+        read(name + '.j2k', data, reason, mode)
+
+
+# B.11: the tile may be cut anywhere, in its last SOP too, with nothing of
+# the tile after it.
+sop = b'\xff\x91\x00\x04\x00\x01'
+whole = b'\xff\x91\x00\x04\x00\x00\x00'
+two_sops = siz() + cod(layers=2, scod=2)
+for cut in range(1, 7):
+    data = whole + sop[:cut]
+    standard(f'sop-cut-{cut}', two_sops, [tile_part(data=data)])
+    standard(f'sop-cut-{cut}-plt', two_sops, [tile_part(plt(7, cut), data)])
+    if cut < 6:
+        standard(f'sop-cut-{cut}-outside', two_sops, [tile_part(plt(1), data)])
+        standard(f'sop-cut-{cut}-outside-extra', siz() + cod(scod=2), [tile_part(plt(1), data)],
+                 'plt.coverage' if cut == 1 else 'sop.sequence')
+        standard(f'sop-cut-{cut}-then-data', siz() + cod(layers=3, scod=2),
+                 [tile_part(data=data), tile_part(data=b'\0', index=1)],
+                 'codestream.marker-in-data' if cut == 1 else 'sop.length')
+    standard(f'sop-cut-{cut}-then-empty', siz() + cod(layers=3, scod=2),
+             [tile_part(data=data), tile_part(index=1)])
+standard('sop-cut-other-tile', siz(tiles=2) + cod(layers=2, scod=2),
+         [tile_part(data=whole + sop[:3]), tile_part(data=whole + sop[:4], tile=1)])
+standard('sop-cut-unsignalled', siz() + cod(layers=2), [tile_part(data=b'\0' + sop[:2])],
+         'codestream.sop-unsignalled')
+standard('sop-cut-length', two_sops, [tile_part(data=whole + b'\xff\x91\x01')], 'sop.length')
+standard('sop-cut-no-eph', siz() + cod(layers=2, scod=6), [tile_part(data=whole + sop[:3])],
+         'codestream.eph-missing')
+standard('sop-cut-eph', siz() + cod(layers=2, scod=6), [tile_part(data=whole + b'\xff\x92' + sop[:3])])
+standard('sop-cut-eph-outside', siz() + cod(layers=2, scod=6),
+         [tile_part(plt(3), data=whole + b'\xff\x92' + sop[:3])])
+standard('sop-cut-plt-position', two_sops, [tile_part(plt(8, 1), data=whole + sop[:2])],
+         'sop.position')
+
+# A.7.3, A.1.3: the PLT entries are in the order of the Zplt, wherever the
+# segments are, and with packed headers a packet without a body has length 0.
+# -p accepts all of it, and also zeros after the last packet of a tile-part.
+ppt = segment(0xff61, b'\0\0\xc0\x10')
+for name, layers, header, data, reason, padded in (
+        ('order', 2, plt(1, z=1) + plt(1), b'\0\0', None, None),
+        ('order-duplicate', 2, plt(1, z=1) + plt(1, z=1), b'\0\0', 'plt.zplt-index', 'plt.zplt-index'),
+        ('packed-first', 2, ppt + plt(0, 1), b'\1', None, None),
+        ('packed-after-plt', 2, plt(0, 1) + ppt, b'\1', None, None),
+        ('packed-last', 2, ppt + plt(1, 0), b'\1', None, None),
+        ('packed-count', 2, ppt + plt(0, 0, 1), b'\1', 'plt.packet-count', 'plt.packet-count'),
+        ('packed-padding', 2, ppt + plt(0, 1, 0), b'\1', 'plt.packet-count', None),
+        ('packed-order', 2, ppt + plt(1, 0, z=1) + plt(0), b'\1', 'plt.packet-count', None),
+        ('padding', 2, plt(1, 1, 0), b'\0\0', 'plt.zero-length', None),
+        ('padding-order', 2, plt(0, z=1) + plt(1), b'\0', 'plt.zero-length', None),
+        ('padding-first', 2, plt(1, z=1) + plt(0), b'\0', 'plt.zero-length', 'plt.padding-position'),
+        ('padding-middle', 2, plt(1, 0, 1), b'\0\0', 'plt.zero-length', 'plt.padding-position')):
+    data = siz() + cod(layers) + segment(0xff5c, b'\x40\x40') + tile_part(header, data) + b'\xff\xd9'
+    read(f'plt-{name}.j2k', data, reason)
+    read(f'plt-{name}.j2k', data, padded, ('-p',))
+
+# A.6.1, A.6.6: a tile's COD and POC override the main header's, whose
+# values count only for the tiles without them.
+def poc(layers=1, order=0, components=1):
+    return segment(0xff5f, struct.pack('>BBHBBB', 0, 0, layers, 33, components, order))
+
+
+on, off = cod(mct=1), cod()
+uneven = siz(components=3)[:-2] + b'\x02\x01'
+for name, header, main, parts, reason in (
+        ('one', siz(), on, (off,), None),
+        ('one-taken', siz(), on, (b'',), 'siz.mct-components'),
+        ('one-tile', siz(), off, (on,), 'siz.mct-components'),
+        ('two', siz(tiles=2), on, (off, off), None),
+        ('two-first', siz(tiles=2), on, (off, b''), 'siz.mct-components'),
+        ('two-second', siz(tiles=2), on, (b'', off), 'siz.mct-components'),
+        ('geometry', uneven, on, (off,), None),
+        ('geometry-taken', uneven, on, (b'',), 'siz.mct-geometry')):
+    components = header[4 + 2 + 34 + 1]
+    standard(f'mct-{name}', header + main,
+             [tile_part(p, b'\0' * components, tile=i) for i, p in enumerate(parts)], reason)
+for order in (0, 2, 3):
+    bad = 'poc.progression-sampling' if order else None
+    for name, main, parts, reason in (
+            ('tile', poc(order=order), (poc(),), None),
+            ('taken', poc(order=order), (b'',), bad),
+            ('of-tile', poc(), (poc(order=order),), bad),
+            ('first', poc(order=order), (poc(), b''), bad),
+            ('second', poc(order=order), (b'', poc()), bad),
+            ('both', poc(order=order), (poc(), poc()), None)):
+        standard(f'poc-sampling-{order}-{name}', siz(tiles=len(parts), sampling=3) + cod() + main,
+                 [tile_part(p, b'\0', tile=i) for i, p in enumerate(parts)], reason)
+# A.6.6: a tile's POC comes before the packets of its progression. What is
+# known of the packets before it: the PLT's, the EPH markers, Nsop, or one in
+# each tile-part with data.
+def eph(n):
+    return b'\0\xff\x92' * n
+
+
+late = 'poc.before-packets'
+for name, coding, parts, reason in (
+        ('plt', {}, ((plt(1, 1), b'\0\0', 1), (b'', b'', 3)), late),
+        ('plt-covered', {}, ((plt(1), b'\0', 1), (plt(1, 1), b'\0\0', 3)), None),
+        ('data', {}, ((b'', b'\0', 1), (b'', b'\0', None), (b'', b'\0', 3)), late),
+        ('data-covered', {}, ((b'', b'\0', 2), (b'', b'\0', None), (b'', b'\0', 3)), None),
+        ('empty', {}, ((b'', b'', 1), (b'', b'', None), (b'', b'\0', 3)), None),
+        ('third', {}, ((b'', b'\0', 1), (b'', b'\0', 2), (b'', b'\0', None), (b'', b'\0', 3)), late),
+        ('eph', {'scod': 4}, ((b'', eph(2), 1), (b'', eph(1), 3)), late),
+        ('eph-body', {'scod': 4}, ((b'', eph(1) + b'\0', 1), (b'', b'', 3)), None),
+        ('eph-cut', {'scod': 6}, ((b'', whole + b'\xff\x92' + sop + b'\0', 1), (b'', b'', 3)), late),
+        ('eph-covered', {'scod': 4}, ((b'', eph(2), 2), (b'', eph(1), 3)), None),
+        ('sop', {'scod': 2}, ((b'', b'\0' + sop + b'\0', 1), (b'', b'', 3)), late),
+        ('sop-covered', {'scod': 2}, ((b'', b'\0' + sop + b'\0', 2), (b'', b'\0', 3)), None),
+        ('packed', {}, ((ppt + plt(0, 1), b'\1', 1), (b'', b'', 3)), late)):
+    made = [tile_part(header + (b'' if last is None else poc(last)), data, index=i)
+            for i, (header, data, last) in enumerate(parts)]
+    standard(f'poc-late-{name}', siz() + cod(layers=3, **coding), made, reason)
+    # The same with a tile that comes between the parts of the first.
+    other = tile_part(poc(3), eph(3) if coding else b'\0', tile=1)
+    if coding != {'scod': 2}:
+        standard(f'poc-late-{name}-tiles', siz(tiles=2) + cod(layers=3, **coding),
+                 made[:1] + [other] + made[1:], reason)
+# Changes over components, a main POC that the tile's replace, a COD of the
+# tile with two precincts, and a COC of the tile with three.
+two = siz(components=2)
+standard('poc-late-component', two + cod(), [tile_part(poc() + plt(1, 1), b'\0\0'),
+         tile_part(poc(components=2), index=1)], late)
+standard('poc-late-component-covered', two + cod(), [tile_part(poc() + plt(1), b'\0'),
+         tile_part(poc(components=2), b'\0', index=1)])
+standard('poc-late-main', siz() + cod(layers=2) + poc(2), [tile_part(poc() + plt(1, 1), b'\0\0'),
+         tile_part(poc(2), index=1)], late)
+standard('poc-main', siz() + cod(layers=2) + poc(2), [tile_part(plt(1), b'\0'),
+         tile_part(plt(1), b'\0', index=1)])
+halves = segment(0xff52, b'\1\0\0\2\0\0\0\0\0\1\xf1')
+thirds = segment(0xff53, b'\1\1\0\0\0\0\1\xf1')
+for name, tile, header, count in (('precincts', siz(width=4), halves, 2),
+                                  ('coc', siz(width=6, components=2), thirds, 4)):
+    components = 1 if name == 'precincts' else 2
+    for extra, reason in ((0, None), (1, late)):
+        n = count + extra
+        standard(f'poc-late-{name}-{n}', tile + cod(layers=2),
+                 [tile_part(header + poc(components=components) + plt(*[1] * n), b'\0' * n),
+                  tile_part(poc(2, components=components), index=1)], reason)
+# A.7.5: a tile's packet headers are in PPT or in the data, not in both. A
+# PPT may be in an earlier tile-part than the bodies of its packets.
+for name, parts, reason in (
+        ('late', ((b'', b'\0'), (ppt, b'')), 'ppt.packet-headers'),
+        ('late-empty', ((b'', b'\0'), (b'', b''), (ppt, b'')), 'ppt.packet-headers'),
+        ('second', ((b'', b''), (ppt, b'\1')), None),
+        ('first', ((ppt, b''), (b'', b'\1')), None),
+        ('both', ((ppt, b'\1'), (ppt, b'\1')), None)):
+    made = [tile_part(header, data, index=i) for i, (header, data) in enumerate(parts)]
+    standard(f'ppt-{name}', siz() + cod(layers=2), made, reason)
+    standard(f'ppt-{name}-tiles', siz(tiles=2) + cod(layers=2),
+             made[:1] + [tile_part(data=b'\0', tile=1)] + made[1:], reason)
+# A.7.2: the PLM lists the packets of every tile-part, no more than the tile
+# has (B.11: fewer when the last are dropped) and the same as a PLT, but that
+# either may leave the SOP markers out.
+def plm(*runs, z=0):
+    return segment(0xff57, bytes((z,)) + b''.join(bytes((len(r), *r)) for r in runs))
+
+
+rest = segment(0xff57, b'\1\1')     # goes on with the run of Zplm 0
+for name, coding, header, parts, reason in (
+        ('two', {}, plm((1, 1)), ((b'', b'\0\0'),), None),
+        ('one', {}, plm((1,)), ((b'', b'\0'),), None),
+        ('three', {}, plm((1, 1, 1)), ((b'', b'\0' * 3),), 'plm.packet-count'),
+        ('parts', {}, plm((1,), (1,)), ((b'', b'\0'),) * 2, None),
+        ('parts-empty', {}, plm((1,), (), (1,)), ((b'', b'\0'), (b'', b''), (b'', b'\0')), None),
+        ('parts-three', {}, plm((1,), (1, 1)), ((b'', b'\0'), (b'', b'\0\0')), 'plm.packet-count'),
+        ('series', {}, rest + segment(0xff57, b'\0\2\1'), ((b'', b'\0\0'),), None),
+        ('series-three', {}, rest + segment(0xff57, b'\0\3\1\1'), ((b'', b'\0' * 3),),
+         'plm.packet-count'),
+        ('series-plt', {}, rest + segment(0xff57, b'\0\2\2'), ((plt(2, 1), b'\0' * 3),), None),
+        ('series-order', {}, rest + segment(0xff57, b'\0\2\2'), ((plt(1, 2), b'\0' * 3),), 'plm.plt'),
+        ('plt', {}, plm((1, 2)), ((plt(2, z=1) + plt(1), b'\0' * 3),), None),
+        ('plt-order', {}, plm((1, 2)), ((plt(1, z=1) + plt(2), b'\0' * 3),), 'plm.plt'),
+        ('plt-fewer', {}, plm((3,)), ((plt(1, 2), b'\0' * 3),), 'plm.plt'),
+        ('plt-more', {}, plm((1, 2)), ((plt(3), b'\0' * 3),), 'plm.plt'),
+        ('plt-one-part', {}, plm((1,), (2,)), ((b'', b'\0'), (plt(2), b'\0\0')), None),
+        ('plt-second', {}, plm((1,), (1, 1)), ((plt(1), b'\0'), (plt(2), b'\0\0')),
+         'plm.packet-count'),
+        ('packed', {}, plm((0, 1)), ((ppt, b'\1'),), None),
+        ('packed-three', {}, plm((0, 0, 1)), ((ppt, b'\1'),), 'plm.packet-count'),
+        ('packed-plt', {}, plm((0, 1)), ((ppt + plt(0, 1), b'\1'),), None),
+        ('packed-plt-order', {}, plm((0, 1)), ((ppt + plt(1, 0), b'\1'),), 'plm.plt'),
+        ('packed-plt-fewer', {}, plm((0, 1)), ((ppt + plt(1), b'\1'),), 'plm.plt'),
+        ('sop', {'scod': 2}, plm((7, 7)), ((b'', whole + sop + b'\0'),), None),
+        ('sop-outside', {'scod': 2}, plm((1, 1)), ((b'', whole + sop + b'\0'),), None),
+        ('sop-position', {'scod': 2}, plm((8, 6)), ((b'', whole + sop + b'\0'),), 'sop.position'),
+        ('sop-outside-position', {'scod': 2}, plm((2, 1)), ((b'', whole + sop + b'\0\0'),),
+         'sop.position'),
+        ('sop-first', {'scod': 2}, plm((1, 1)), ((plt(7, 1), whole + b'\0'),), None),
+        ('sop-first-plt', {'scod': 2}, plm((7, 1)), ((plt(1, 1), whole + b'\0'),), None),
+        ('sop-first-moved', {'scod': 2}, plm((1, 2)), ((plt(8, 1), whole + b'\0\0'),), 'plm.plt'),
+        ('sop-first-moved-plt', {'scod': 2}, plm((8, 1)), ((plt(1, 2), whole + b'\0\0'),), 'plm.plt'),
+        ('sop-first-one', {'scod': 2}, plm((8,)), ((plt(1, 1), whole + b'\0'),), 'plm.plt'),
+        ('eph', {'scod': 4}, plm((3, 3)), ((b'', eph(2)),), None),
+        ('eph-position', {'scod': 4}, plm((2, 4)), ((b'', eph(2)),), 'codestream.eph-missing'),
+        ('eph-repeated', {'scod': 4}, plm((6,)), ((b'', eph(2)),), 'codestream.eph-repeated')):
+    main = cod(layers=2, **coding)
+    made = [tile_part(h, data, index=i) for i, (h, data) in enumerate(parts)]
+    standard(f'plm-{name}', siz() + main + header, made, reason)
+for cut in range(1, 6):
+    data = whole + sop[:cut]
+    for name, lengths, header, reason in (
+            ('', (7, cut), b'', None), ('-plt', (7, cut), plt(1), None),
+            ('-outside-plt', (1,), plt(7, cut), None), ('-both', (7, cut), plt(7, cut), None),
+            ('-moved', (6, cut + 1), plt(1), 'plm.plt'), ('-one', (7 + cut,), plt(1), 'plm.plt')):
+        standard(f'plm-sop-cut-{cut}{name}', two_sops + plm(lengths),
+                 [tile_part(header, data)],
+                 reason)
+# A whole SOP has a packet, and that a length.
+data = whole + sop
+for name, lengths, header, reason in (('', (7, 6), b'', None), ('-outside', (1,), b'', 'plm.coverage'),
+                                      ('-plt', (7, 6), plt(1), 'plt.coverage'),
+                                      ('-outside-plt', (1,), plt(7, 6), 'plm.plt')):
+    standard(f'plm-sop-whole{name}', two_sops + plm(lengths), [tile_part(header, data)], reason)
+# Two tiles whose tile-parts alternate: each counts its own packets.
+for name, runs, reason in (('', ((1,), (1, 1), (1,)), None),
+                           ('-three', ((1, 1), (1,), (1,)), 'plm.packet-count')):
+    standard(f'plm-tiles{name}', siz(tiles=2) + cod(layers=2) + plm(*runs),
+             [tile_part(data=b'\0' * len(r), tile=i % 2, index=i // 2) for i, r in enumerate(runs)],
+             reason)
+# -p: zeros of the PLT after its last packet are no packets.
+for name, header, data, lengths, reason in (
+        ('padding', plt(1, 1, 0), b'\0\0', (1, 1), None),
+        ('padding-order', plt(2, 1, 0), b'\0' * 3, (1, 2), 'plm.plt'),
+        ('padding-fewer', plt(1, 0), b'\0', (1, 1), 'plm.coverage'),
+        ('packed-padding', ppt + plt(0, 1, 0), b'\1', (0, 1), None),
+        ('packed-padding-both', ppt + plt(1, 0, 0), b'\1', (1, 0), None)):
+    data = siz() + cod(layers=2) + plm(lengths) + segment(0xff5c, b'\x40\x40') + tile_part(header, data)
+    read(f'plm-{name}.j2k', data + b'\xff\xd9', reason, ('-p',))
+# The header checks read a JP2 file's MCT the same way.
+mct_cs = bytearray(cs)
+mct_cs[cs.index(b'\xff\x52') + 8] = 1
+turned_off = part[:12] + cs[cs.index(b'\xff\x52'):cs.index(b'\xff\x5c')] + part[12:]
+turned_off = turned_off[:6] + struct.pack('>I', len(turned_off)) + turned_off[10:]
+for flags in ((), ('-H',)):
+    read('mct-jp2.jp2', change_box(base, b'jp2c', bytes(mct_cs[:sot]) + turned_off + b'\xff\xd9'),
+         flags=flags)
+    read('mct-jp2-taken.jp2', change_box(base, b'jp2c', bytes(mct_cs)), 'siz.mct-components', flags)
+
 # I.5.3.6: complete channel and color coverage, not merely N entries.
 rgb = bytearray((repo / 'tests/transcode/fixtures/input/synthetic_rgb_129x129_CPRL_SOP_EPH.jp2').read_bytes())
 rgb[rgb.index(b'\xff\x52') + 8] = 0  # no MCT requiring RGB channel order
