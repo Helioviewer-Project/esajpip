@@ -1,0 +1,85 @@
+namespace esajpip
+
+/// Compresses `input` in pieces of `step` bytes and returns the member.
+priv fn compress(input: [u8], step: u64) -> std.bytes.Bytes {
+    let z = GzipStream.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let stop = std.num.min(at + step, input.len())
+        z.advance()
+        z.data.push_bytes(input[at..stop])
+        z.write(stop == input.len(), mut out)
+        if stop == input.len() {
+            assert z.latest.is_empty() && z.earlier.is_empty() && z.data.cap() == 0
+            return out
+        }
+        at = stop
+    }
+}
+
+priv fn check_round_trip(input: [u8], step: u64) -> u64 fails { std.compress.gzip.Error } {
+    let packed = compress(input, step)
+    let decoder = std.compress.gzip.Decoder.new()
+    let restored: Vec<u8> = []
+    let _ = decoder.push_bounded(packed.view_of(), 1 << 30, mut restored)?
+    let _ = decoder.finish(mut restored)?
+    assert restored.view_of().eq(input)
+    assert decoder.members() == 1
+    packed.len()
+}
+
+/// Bytes with `spread` different values in no order.
+priv fn noise(count: u64, spread: u64) -> Vec<u8> {
+    let state: u64 = 0x2545_F491_4F6C_DD1D
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        out.push(((state >> 20) % spread).to_u8())
+    }
+    out
+}
+
+test "gzip restores inputs of any kind and split" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..4000 { text.push_str("<keyword name=\"CRVAL$i\">${i * i}</keyword>\n") }
+    for step in [1000u64, 4096, 131_072] {
+        let packed = check_round_trip(text.view_of(), step)?
+        assert packed * 4 < text.len()
+        let _ = check_round_trip(noise(200_000, 256), step)?
+        let _ = check_round_trip(noise(100_000, 3), step)?
+        let _ = check_round_trip(Vec.filled(100_000, 7u8), step)?
+    }
+    let _ = check_round_trip(b"", 1)?
+    let _ = check_round_trip(b"a", 1)?
+    let _ = check_round_trip(b"aaaaaaaaaaaa", 5)?
+}
+
+test "gzip stores what it cannot compress" {
+    let packed = check_round_trip(noise(131_072, 256), 131_072)?
+    assert packed <= 131_072 + 40
+}
+
+test "gzip keeps long codes within their limit" {
+    // Counts in Fibonacci proportions give a Huffman code over 15 bits.
+    let input: Vec<u8> = []
+    let a: u64 = 1
+    let b: u64 = 1
+    for value in 0..24 {
+        for _ in 0..a { input.push((value * 7).to_u8()) }
+        let next = a + b
+        a = b
+        b = next
+    }
+    let _ = check_round_trip(input, 131_072)?
+}
+
+test "length_code matches the RFC 1951 table for every length" {
+    for length in 3u16..=258 {
+        let code: u64 = 28
+        while std.compress.deflate.LENGTH_BASE[code] > length { code -= 1 }
+        assert length_code(length) == code
+    }
+}

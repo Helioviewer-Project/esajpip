@@ -1,0 +1,402 @@
+/// One HTTP connection: it reads a request at a time and sends its response,
+/// which it generates as fast as the socket takes it.
+namespace esajpip
+
+/// Chunks generated before other connections have a turn.
+priv const BURST_CHUNKS: u64 = 16
+
+@derive(Copy)
+pub struct Settings {
+    pub timeout_ns: u64
+    pub chunk: u64
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Reading a request head.
+    Reading
+    /// A request is with the control thread.
+    Waiting
+    /// The request has waited too long, and only a complete response ends it.
+    TimedOut
+    /// Sending a generated response.
+    Responding
+    /// Sending a complete response, then closing.
+    Replying
+}
+
+/// What a connection does after its turn.
+@derive(Copy, Eq)
+pub enum Turn {
+    /// It waits for its socket, its deadline or the control thread.
+    Rest
+    /// It has more to do.
+    Again
+    /// It closes, after what it sent has gone out.
+    Finish
+    /// It closes at once.
+    Abort
+}
+
+/// A response in progress.
+priv linear struct Response {
+    loan: Loan
+    started: bool
+    /// Whether the last chunk is generated.
+    ended: bool
+    gzip: GzipStream
+    /// Compressed bytes for later chunks.
+    packed: std.bytes.Bytes
+    raw_ended: bool
+}
+
+/// Why a response cannot start or go on.
+priv struct Failure {
+    /// The error response, if there still can be one.
+    reply: std.bytes.Bytes
+    /// What the log says of it, if anything.
+    fault: Option<std.bytes.Bytes>
+}
+
+pub linear struct Connection {
+    priv socket: std.os.Fd
+    /// Its place in the tables of the control thread.
+    priv id: u64
+    priv phase: Phase
+    priv reader: HeadReader
+    /// Whether the client has sent the request line of a JPIP request.
+    priv identified: bool
+    priv readable: bool
+    priv writable: bool
+    /// Whether an event has told of an end or a fault of the connection.
+    priv ended: bool
+    priv deadline: Option<u64>
+    priv response: Option<Response>
+    /// The chunk being sent, in two parts, and the bytes of it sent.
+    priv head: std.bytes.Bytes
+    priv body: std.bytes.Bytes
+    priv sent: u64
+    /// Whether the connection awaits its turn.
+    pub queued: bool
+}
+
+pub fn Connection.new(id: u64, move socket: std.os.Fd, deadline: u64) -> Connection {
+    Connection {
+        socket: move socket,
+        id,
+        phase: .Reading,
+        reader: HeadReader.new(),
+        identified: false,
+        readable: true,
+        writable: true,
+        ended: false,
+        deadline: .Some(deadline),
+        response: .None,
+        head: std.bytes.Bytes.new(),
+        body: std.bytes.Bytes.new(),
+        sent: 0,
+        queued: false,
+    }
+}
+
+pub fn Connection.deadline(c: Connection) -> Option<u64> { c.deadline }
+
+pub fn Connection.descriptor(c: Connection) -> std.os.BorrowedFd from { c } { c.socket.borrow() }
+
+/// Notes what the socket is ready for. Its events come once for each change.
+pub fn Connection.ready(mut c: Connection, event: std.sys.PollEvent) {
+    if event.hangup || event.error { c.ended = true }
+    if event.readable || event.hangup || event.error { c.readable = true }
+    if event.writable || event.hangup || event.error { c.writable = true }
+}
+
+/// Whether the client has reset the connection. One that has only ended its
+/// sending still expects an answer, and has the same events on some systems.
+priv fn Connection.is_reset(c: Connection) -> bool needs { std.sys.Net } {
+    // This reads the error state of a connected socket, and nothing from it.
+    (try std.sys.Net.connect_finish(c.socket)) is .Err(_)
+}
+
+priv fn Connection.wait_until(mut c: Connection, timeout_ns: u64) needs { std.sys.Clock } {
+    c.deadline = .Some(std.sys.Clock.now() + timeout_ns)
+}
+
+priv fn Connection.is_overdue(c: Connection) -> bool needs { std.sys.Clock } {
+    if c.deadline is .Some(deadline) { std.sys.Clock.now() >= deadline } else { false }
+}
+
+/// The deadline has passed.
+pub fn Connection.expire(mut c: Connection, control: EventPort) -> Turn {
+    c.deadline = .None
+    if !(c.phase is .Waiting) { return .Abort }
+    c.phase = .TimedOut
+    control.send(.Blocked(c.id))
+    .Rest
+}
+
+/// Sends `text`, or `late` if it is there and the request has waited too long.
+pub fn Connection.answer(
+    mut c: Connection,
+    move text: std.bytes.Bytes,
+    move late: Option<std.bytes.Bytes>,
+    settings: Settings,
+) needs { std.sys.Clock } {
+    if !(c.phase is .Waiting | .TimedOut) { return }
+    // The timer may not have had its turn.
+    let overdue = c.phase is .TimedOut || c.is_overdue()
+    c.reply(if overdue { late ?? text } else { text }, settings)
+}
+
+/// Sends `text` instead of a response.
+priv fn Connection.reply(mut c: Connection, move text: std.bytes.Bytes, settings: Settings) needs { std.sys.Clock } {
+    c.phase = .Replying
+    c.head = move text
+    c.body = std.bytes.Bytes.new()
+    c.sent = 0
+    c.wait_until(settings.timeout_ns)
+}
+
+/// Starts the response of `loan`, unless its request has waited too long.
+pub fn Connection.respond(mut c: Connection, move loan: Loan, control: EventPort) needs { std.sys.Clock } {
+    // The timer may not have had its turn.
+    if c.phase is .Waiting && c.is_overdue() { let _ = c.expire(control) }
+    if !(c.phase is .Waiting) { return loan.decline(control) }
+    let response = Response {
+        loan: move loan,
+        started: false,
+        ended: false,
+        gzip: GzipStream.new(),
+        packed: std.bytes.Bytes.new(),
+        raw_ended: false,
+    }
+    if move std.mem.replace(mut c.response, .Some(move response)) is .Some(previous) {
+        previous.fail(control)
+    }
+    c.phase = .Responding
+    c.head.clear()
+    c.body.clear()
+    c.sent = 0
+    // Only sending has a deadline.
+    c.deadline = .None
+}
+
+/// Closes the socket. The control thread learns of it first.
+pub fn Connection.close(move c: Connection, control: EventPort, graceful: bool) needs { std.sys.Net } {
+    let Connection { socket, id, response, .. } = move c
+    if move response is .Some(r) { r.fail(control) }
+    control.send(.Closed(id))
+    if graceful { std.sys.Net.shutdown_write(socket) ?? () }
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Frees the state of a response that ends its channel or cannot be completed.
+priv fn Response.fail(move r: Response, control: EventPort) {
+    let Response { loan, .. } = move r
+    loan.fail(control)
+}
+
+/// Gives back the state of a response that has not begun.
+priv fn Response.decline(move r: Response, control: EventPort) {
+    let Response { loan, .. } = move r
+    loan.decline(control)
+}
+
+/// Does what the socket allows.
+pub fn Connection.run(mut c: Connection, control: EventPort, settings: Settings) -> Turn needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net,
+} {
+    for _ in 0..BURST_CHUNKS {
+        // Under load, a socket can be ready long before its turn.
+        if c.is_overdue() { return c.expire(control) }
+        let turn = match c.phase {
+            .Waiting | .TimedOut => return if c.ended && c.is_reset() { .Abort } else { .Rest },
+            .Reading => c.read(control, settings),
+            .Responding => c.stream(control, settings),
+            .Replying => match c.flush() {
+                .Again => return .Finish,
+                turn => return turn,
+            },
+        }
+        if turn != .Again { return turn }
+    }
+    .Again
+}
+
+/// Reads until a request head is complete.
+priv fn Connection.read(mut c: Connection, control: EventPort, settings: Settings) -> Turn needs {
+    std.sys.Clock, std.sys.Net,
+} {
+    let status = c.reader.advance()
+    if !c.identified && c.reader.is_recognized() {
+        c.identified = true
+        c.wait_until(settings.timeout_ns)
+    }
+    // Traffic that is not JPIP has no answer.
+    if status is .Partial {
+        return if c.identified || c.reader.is_plausible() { c.receive() } else { .Abort }
+    }
+    if !c.identified || (status is .Malformed && !jpip.routes(c.reader.target())) { return .Abort }
+    c.phase = .Waiting
+    c.wait_until(settings.timeout_ns)
+    control.send(if status is .Complete {
+        .Request { connection: c.id, head: c.reader.take() }
+    } else {
+        .Unreadable { connection: c.id, status, target: c.reader.target().to_vec() }
+    })
+    .Again
+}
+
+/// Receives more of a partial head, within its limits.
+priv fn Connection.receive(mut c: Connection) -> Turn needs { std.sys.Net } {
+    if !c.readable { return .Rest }
+    let room = c.reader.room()
+    let count = std.sys.Net.recv_upto(c.socket, mut c.reader.input, room) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock {
+                c.readable = false
+                return .Rest
+            }
+            return .Abort
+        }
+    }
+    // A short read takes all there is, and what comes later has its own event.
+    // The end of the connection may have come with it, though.
+    if count < room && !c.ended { c.readable = false }
+    if count == 0 { .Abort } else { .Again }
+}
+
+/// Sends the rest of the chunk. `Again` means that it is sent.
+priv fn Connection.flush(mut c: Connection) -> Turn needs { std.sys.Net } {
+    let total = c.head.len() + c.body.len()
+    while c.sent < total {
+        if !c.writable { return .Rest }
+        let head = std.num.min(c.sent, c.head.len())
+        let body = c.sent - head
+        let count = std.sys.Net.send_vectored2(
+            c.socket,
+            c.head.view_range(head, c.head.len()),
+            c.body.view_range(body, c.body.len()),
+        ) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    c.writable = false
+                    return .Rest
+                }
+                return .Abort
+            }
+        }
+        c.sent += count
+    }
+    .Again
+}
+
+/// Sends the chunk at hand and generates the next.
+priv fn Connection.stream(mut c: Connection, control: EventPort, settings: Settings) -> Turn needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net,
+} {
+    let turn = c.flush()
+    if turn != .Again { return turn }
+    let .Some(response) = move c.response.take() else { return .Abort }
+    if response.ended { return c.complete(move response, control, settings) }
+    // The channel outlives a client that left before its response.
+    if !response.started && c.is_reset() {
+        response.decline(control)
+        return .Abort
+    }
+    if response.loan.ends {
+        let text = std.mem.take(mut response.loan.head)
+        response.fail(control)
+        c.reply(move text, settings)
+        return .Again
+    }
+    c.sent = 0
+    if move response.generate(mut c.head, mut c.body, settings.chunk) is .Some(failure) {
+        let Failure { reply, fault } = move failure
+        if fault is .Some(text) { control.send(.Faulted { channel: response.loan.channel, text }) }
+        let started = response.started
+        response.fail(control)
+        if started { return .Abort }
+        c.reply(move reply, settings)
+        return .Again
+    }
+    if move std.mem.replace(mut c.response, .Some(move response)) is .Some(previous) {
+        previous.fail(control)
+    }
+    // Only an unread response keeps the socket from progress.
+    c.wait_until(settings.timeout_ns)
+    .Again
+}
+
+/// Returns the loan, frees the buffers and goes on to the next request.
+priv fn Connection.complete(
+    mut c: Connection,
+    move response: Response,
+    control: EventPort,
+    settings: Settings,
+) -> Turn needs { std.sys.Clock } {
+    let Response { loan, .. } = move response
+    let Loan { channel, session, close, .. } = move loan
+    control.send(.Returned { channel, session: move session })
+    c.head = std.bytes.Bytes.new()
+    c.body = std.bytes.Bytes.new()
+    c.sent = 0
+    if close { return .Finish }
+    c.phase = .Reading
+    c.wait_until(settings.timeout_ns)
+    .Again
+}
+
+/// Puts the next HTTP chunk in `head` and `body`, unless the response fails.
+priv fn Response.generate(
+    mut r: Response,
+    mut head: std.bytes.Bytes,
+    mut body: std.bytes.Bytes,
+    room: u64,
+) -> Option<Failure> needs { std.sys.Fs } {
+    head.clear()
+    body.clear()
+    if !r.started {
+        r.loan.session.begin(r.loan.view) catch {
+            jpip.Refused { reason } => return .Some(Failure {
+                reply: error_reply(.BadRequest, r.loan.optional, reason),
+                fault: .None,
+            }),
+        }
+    }
+    r.fill(mut body, room) catch {
+        fault => {
+            let text = fault.text()
+            return .Some(Failure {
+                reply: error_reply(.InternalError, r.loan.optional, text.view_of()),
+                fault: .Some(text),
+            })
+        }
+    }
+    if !r.started {
+        head.push_bytes(r.loan.head.view_of())
+        r.started = true
+    }
+    if !body.is_empty() {
+        head.push_str("${std.text.fmt_hex_u64(body.len(), 0)}\r\n")
+        body.push_str("\r\n")
+    }
+    if r.ended { body.push_str("0\r\n\r\n") }
+    .None
+}
+
+/// Fills `body` with at most `room` bytes of the response.
+priv fn Response.fill(mut r: Response, mut body: std.bytes.Bytes, room: u64) needs { std.sys.Fs } fails { jpip.ResponseFault } {
+    if !r.loan.gzip {
+        r.ended = r.loan.session.next_chunk(mut body, room)?
+        return
+    }
+    while !r.raw_ended && r.packed.len() < room {
+        r.gzip.advance()
+        r.raw_ended = r.loan.session.next_chunk(mut r.gzip.data, room)?
+        r.gzip.write(r.raw_ended, mut r.packed)
+    }
+    let count = std.num.min(r.packed.len(), room)
+    body.push_bytes(r.packed.view_range(0, count))
+    r.packed.consume(count)
+    r.ended = r.raw_ended && r.packed.is_empty()
+}

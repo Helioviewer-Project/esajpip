@@ -1,0 +1,687 @@
+/// Tests of the whole server: a scenario runs clients in its own thread, then
+/// stops the server with a signal.
+namespace esajpip
+
+priv const RECEIVE_WAIT_SECONDS: i64 = 10
+
+/// What a scenario found wrong.
+priv struct Checks { failed: Vec<str> }
+
+priv fn Checks.expect(mut c: Checks, holds: bool, what: str) { if !holds { c.failed.push(what.clone()) } }
+
+pub struct TestReply {
+    priv head: str
+    priv body: std.bytes.Bytes
+    /// Whether the body has its end.
+    priv complete: bool
+}
+
+pub linear struct TestClient {
+    priv socket: std.os.Fd
+    priv input: std.bytes.Bytes
+    /// Whether the server closed the connection.
+    priv ended: bool
+}
+
+pub fn TestClient.connect(port: u16) -> TestClient needs { std.sys.Net } fails { std.sys.IoError } {
+    let wait = std.os.Timespec { sec: RECEIVE_WAIT_SECONDS, nsec: 0 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(wait))?
+    TestClient { socket: move socket, input: std.bytes.Bytes.new(), ended: false }
+}
+
+pub fn TestClient.close(move c: TestClient) needs { std.sys.Net } {
+    let TestClient { socket, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn TestClient.send(mut c: TestClient, text: str) needs { std.sys.Net } {
+    // The server may have closed the connection already.
+    std.sys.Net.send(c.socket, text) ?? ()
+}
+
+/// Receives until `count` bytes are there, or the connection ends.
+priv fn TestClient.receive(mut c: TestClient, count: u64) -> bool needs { std.sys.Net } {
+    while c.input.len() < count && !c.ended {
+        if (std.sys.Net.recv(c.socket, mut c.input) ?? 0) == 0 { c.ended = true }
+    }
+    c.input.len() >= count
+}
+
+/// The line up to `end`, or what there is.
+priv fn TestClient.receive_until(mut c: TestClient, end: str) -> str needs { std.sys.Net } {
+    let at: u64 = 0
+    while c.receive(at + end.len()) {
+        if c.input.view_range(at, at + end.len()).eq(end) {
+            let text = std.text.from_utf8_lossy(c.input.view_range(0, at))
+            c.input.consume(at + end.len())
+            return text
+        }
+        at += 1
+    }
+    ""
+}
+
+pub fn TestClient.response(mut c: TestClient) -> TestReply needs { std.sys.Net } {
+    let r = TestReply { head: c.receive_until("\r\n\r\n"), body: std.bytes.Bytes.new(), complete: false }
+    if r.head.is_empty() { return r }
+    if !r.head.contains("Transfer-Encoding: chunked") {
+        let length: u64 = 0
+        for line in r.head.lines() {
+            if line.starts_with("Content-Length: ") { length = std.text.parse_u64(line.split(" ")[1]) ?? 0 }
+        }
+        r.complete = c.receive(length)
+        if r.complete { r.take(mut c, length) }
+        return r
+    }
+    loop {
+        let size: u64 = 0
+        let line = c.receive_until("\r\n")
+        if line.is_empty() { return r }
+        let digits: [u8] = line
+        for d in digits { size = size * 16 + (if d <= '9' { d - '0' } else { d - 'a' + 10 }).to_u64() }
+        if !c.receive(size + 2) { return r }
+        r.take(mut c, size)
+        c.input.consume(2)
+        if size == 0 {
+            r.complete = true
+            return r
+        }
+    }
+}
+
+priv fn TestReply.take(mut r: TestReply, mut c: TestClient, count: u64) {
+    r.body.push_bytes(c.input.view_range(0, count))
+    c.input.consume(count)
+}
+
+priv fn TestClient.get(mut c: TestClient, target: str, fields: str) -> TestReply needs { std.sys.Net } {
+    c.send("GET $target HTTP/1.1\r\nHost: x\r\n$fields\r\n")
+    c.response()
+}
+
+/// Whether the server ends the connection without more data.
+priv fn TestClient.is_closed(mut c: TestClient) -> bool needs { std.sys.Net } { !c.receive(1) }
+
+pub fn TestReply.is(r: TestReply, status: str, message: str) -> bool {
+    r.complete && r.head.starts_with("HTTP/1.1 $status\r\n") && r.body.view_of().eq(message)
+}
+
+/// Whether this is a whole JPP-stream response with its last message.
+pub fn TestReply.is_stream(r: TestReply) -> bool {
+    let body = r.body.view_of()
+    r.complete && r.head.starts_with("HTTP/1.1 200 OK\r\n") && r.head.contains("Content-Type: image/jpp-stream")
+        && body.len() >= 3 && body[body.len() - 3] == 0 && body[body.len() - 1] == 0
+}
+
+/// The channel that a response creates.
+priv fn TestReply.channel(r: TestReply) -> str {
+    for line in r.head.lines() {
+        if line.starts_with("JPIP-cnew: cid=") {
+            let id = line["JPIP-cnew: cid=".len()..]
+            return std.text.from_utf8_lossy(id[..32])
+        }
+    }
+    ""
+}
+
+priv fn push_be(mut out: std.bytes.Bytes, value: u64, count: u64) {
+    for i in 0..count { out.push_byte((value >> (8 * (count - 1 - i))).to_u8()) }
+}
+
+/// A JP2 of one sample whose only packet has `length` bytes.
+priv fn image(length: u64) -> Vec<u8> {
+    let stream = std.bytes.Bytes.new()
+    let fields: [(u64, u64); 40] = [
+        (0xFF4F, 2), (0xFF51, 2), (41, 2), (0, 2), (1, 4), (1, 4), (0, 4), (0, 4), (1, 4), (1, 4), (0, 4), (0, 4),
+        (1, 2), (7, 1), (1, 1), (1, 1),
+        (0xFF52, 2), (12, 2), (0, 1), (0, 1), (1, 2), (0, 1), (0, 1), (4, 1), (4, 1), (0, 1), (1, 1),
+        (0xFF5C, 2), (4, 2), (0, 1), (8, 1),
+        (0xFF90, 2), (10, 2), (0, 2), (12 + 9 + 2 + length, 4), (0, 1), (1, 1),
+        (0xFF58, 2), (7, 2), (0, 1),
+    ]
+    for f in fields { push_be(mut stream, f.0, f.1) }
+    for shift in [21u64, 14, 7] { stream.push_byte((0x80 | ((length >> shift) & 0x7F)).to_u8()) }
+    stream.push_byte((length & 0x7F).to_u8())
+    push_be(mut stream, 0xFF93, 2)
+    for i in 0..length { stream.push_byte((i % 251).to_u8()) }
+    push_be(mut stream, 0xFFD9, 2)
+    let file = std.bytes.Bytes.new()
+    push_be(mut file, 12, 4)
+    file.push_str("jP  ")
+    push_be(mut file, 0x0D0A_870A, 4)
+    push_be(mut file, 20, 4)
+    file.push_str("ftypjp2 ")
+    push_be(mut file, 0, 4)
+    file.push_str("jp2 ")
+    push_be(mut file, stream.len() + 8, 4)
+    file.push_str("jp2c")
+    file.push_bytes(stream.view_of())
+    file.view_of().to_vec()
+}
+
+/// More than the sockets between a server and a client hold.
+priv const LARGE_PACKET: u64 = 100_000_000
+
+@derive(Copy)
+priv enum Scenario {
+    Lifecycle
+    Errors
+    Unidentified
+    Busy
+    Waiters
+    Abandoned
+    Queued
+    Limits
+    Timeouts
+    Compression
+    LongLines
+    Repeated
+    /// Without a log of the requests.
+    Faults
+    Stopping
+}
+
+/// Runs the clients of a scenario on a server that has 1 second timeouts, room
+/// for 8 connections and 3 channels, and its images in `images`.
+priv fn Scenario.run(s: Scenario, port: u16, images: str, mut checks: Checks) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process,
+} fails { std.sys.IoError } {
+    match s {
+        .Lifecycle => check_lifecycle(port, mut checks)?,
+        .Errors => check_errors(port, mut checks)?,
+        .Unidentified => check_unidentified(port, mut checks)?,
+        .LongLines => check_long_lines(port, mut checks)?,
+        .Repeated => check_repeated(port, mut checks)?,
+        .Busy => check_busy(port, mut checks)?,
+        .Waiters => check_waiters(port, mut checks)?,
+        .Abandoned => check_abandoned(port, mut checks)?,
+        .Queued => check_queued(port, mut checks)?,
+        .Limits => check_limits(port, mut checks)?,
+        .Timeouts => check_timeouts(port, mut checks)?,
+        .Compression => check_compression(port, mut checks)?,
+        .Faults => check_faults(port, images, mut checks)?,
+        .Stopping => check_stopping(port, mut checks)?,
+    }
+}
+
+/// Runs a scenario, and returns what failed.
+priv fn Scenario.failures(s: Scenario, name: str) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let temporary = std.r#test.TempDir.with_prefix("esajpip-$name")?
+    defer temporary.close() ?? ()
+    let directory = temporary.path()
+    let failed = s.serve(directory)?
+    if !(s is .Faults) { return failed }
+    let log = std.sys.Fs.read_text("$directory/log/${std.sys.Fs.list("$directory/log")?[0].name}") ?? ""
+    "$failed${faults_in_log(log)}"
+}
+
+priv fn Scenario.serve(s: Scenario, directory: str) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Threads, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$directory/images")?
+    std.sys.Fs.write("$directory/images/image.jp2", image(1000))?
+    std.sys.Fs.write("$directory/images/a b.jp2", image(10))?
+    std.sys.Fs.write("$directory/images/large.jp2", image(LARGE_PACKET))?
+    std.sys.Fs.write("$directory/images/bad.jp2", image(10)[..90].to_vec())?
+    std.sys.Fs.write("$directory/images/image.png", image(10))?
+    let config = Config {
+        address: "127.0.0.1",
+        port: 0,
+        images: "$directory/images/",
+        chunk: 4096,
+        initial_timeout: 1,
+        timeout: 1,
+        connections: 8,
+        channels: 3,
+        log_directory: "",
+        log_to_file: true,
+        log_requests: !(s is .Faults),
+    }
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    std.sys.Fs.make_dir_all("$directory/log")?
+    let (log, writer) = Log.open(.Some("$directory/log/server"))?
+    defer writer.join()
+    let control = Control.open(move config, std.sys.SocketAddr.localhost(0), signals, move log)?
+    // Without open threads, every image stays queued.
+    if s is .Queued { control.idle_openers.clear() }
+    let port = if control.listener is .Some(fd) { std.sys.Net.local_port(fd) ?? 0 } else { 0 }
+    let options = std.sys.Thread.Options { name: .Some("scenario") }
+    let clients = match move std.sys.Thread.spawn((s, port, "$directory/images"), options, { move job =>
+        let checks = Checks { failed: [] }
+        let ran = try job.0.run(job.1, job.2, mut checks)
+        checks.expect(ran is .Ok(_), "the scenario had no I/O error")
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), SIGTERM) ?? ()
+        std.text.join(checks.failed, "; ")
+    }) {
+        .Ok(thread) => move thread,
+        .Err(e) => {
+            control.close()
+            fail e.error
+        }
+    }
+    let result = try control.run(signals)
+    let failed = clients.join()
+    control.close()
+    result?
+    failed
+}
+
+priv const SIGTERM: i32 = 15
+
+priv fn check_lifecycle(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let first = a.get("/image.jp2?cnew=http&fsiz=1,1&len=500", "")
+    let id = first.channel()
+    checks.expect(first.is_stream() && id.len() == 32, "cnew has a response")
+    checks.expect(first.head.contains("\r\nJPIP-cnew: cid=$id,path=jpip,transport=http\r\nJPIP-tid: 0\r\n"), "cnew headers")
+    checks.expect(first.head.contains("Access-Control-Expose-Headers: JPIP-cnew,JPIP-tid\r\n"), "exposed headers")
+    checks.expect(first.head.contains("Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n"), "common headers")
+    let rest = a.get("/jpip?cid=$id&fsiz=1,1&tid=0&handled", "")
+    checks.expect(rest.is_stream() && rest.head.contains("JPIP-tid: 0\r\nJPIP-handled: "), "the same connection")
+    let b = TestClient.connect(port)?
+    defer b.close()
+    let last = b.get("/jpip?cid=$id&fsiz=1,1", "Connection: close\r\n")
+    checks.expect(last.is_stream() && last.head.contains("Connection: close"), "another connection")
+    checks.expect(last.body.len() == 3, "the channel knows what it sent")
+    checks.expect(b.is_closed(), "Connection: close closes the connection")
+    let closed = a.get("/jpip?cclose=$id&tid=0", "")
+    checks.expect(closed.is("200 OK", "") && closed.head.contains("JPIP-tid: 0\r\n"), "cclose has a response")
+    checks.expect(a.is_closed(), "cclose closes the connection")
+    let c = TestClient.connect(port)?
+    defer c.close()
+    let gone = c.get("/jpip?cid=$id&fsiz=1,1", "")
+    checks.expect(gone.head.starts_with("HTTP/1.1 503 "), "cclose ends the channel")
+}
+
+/// Sends one request on a new connection, which the server closes afterwards.
+priv fn refused(port: u16, target: str, fields: str, mut checks: Checks) -> TestReply needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = TestClient.connect(port)?
+    defer c.close()
+    let r = c.get(target, fields)
+    checks.expect(r.head.contains("\r\nConnection: close"), "$target announces the end")
+    checks.expect(c.is_closed(), "$target closes the connection")
+    r
+}
+
+/// A request line for a new channel, of `LINE_LIMIT` bytes.
+priv fn longest_line() -> str {
+    let start = "GET /image.jp2?cnew=http&pad="
+    let end = " HTTP/1.1\r\n"
+    "$start${"a".repeat(LINE_LIMIT - start.len() - end.len())}$end"
+}
+
+/// A header section of `length` bytes.
+priv fn headers_of(length: u64) -> str {
+    let start = "Host: x\r\nA: "
+    let end = "\r\n\r\n"
+    "$start${"a".repeat(length - start.len() - end.len())}$end"
+}
+
+priv fn check_errors(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    for (target, status, message) in [
+        ("/none.jp2?cnew=http", "404 Not Found", "The requested image was not found"),
+        ("/image.png?cnew=http", "404 Not Found", "The requested image type is not supported"),
+        ("/bad.jp2?cnew=http", "404 Not Found", "The requested image is not a valid supported JPEG 2000 source"),
+        ("/images/../image.jp2?cnew=http", "404 Not Found", "The requested image path is invalid"),
+        ("/%2e%2e/image.jp2?cnew=http", "404 Not Found", "The requested image path is invalid"),
+        ("/jpip?target=&cnew=http", "404 Not Found", "The requested image path is invalid"),
+        ("/a%00b.jp2?cnew=http", "400 Bad Request", "Invalid escaped target path"),
+        ("/image.jp2?cnew=http&fsiz=x", "400 Bad Request", "Invalid JPIP fsiz parameter"),
+        ("/image.jp2?cnew=http&fsiz=0,1", "400 Bad Request", "Invalid JPIP window dimensions"),
+        ("/image.jp2?cnew=http&model=P1", "400 Bad Request", "JPIP cache model does not match the selected image"),
+        ("/image.jp2?cnew=http-tcp", "501 Not Implemented", "The requested JPIP channel transport is not supported"),
+        ("/jpip?cid=0", "503 Service Unavailable", "JPIP channel does not exist"),
+        ("/jpip?cclose=0", "503 Service Unavailable", "JPIP channel does not exist"),
+    ] { checks.expect(refused(port, target, "", mut checks)?.is(status, message), target) }
+    let handled = refused(port, "/jpip?cid=0&tid=0&handled", "", mut checks)?
+    checks.expect(handled.head.contains("JPIP-tid: 0\r\nJPIP-handled: tid,cid,cnew=http,stream,len,handled\r\n"), "error headers")
+    let body = refused(port, "/image.jp2?cnew=http", "Content-Length: 1\r\n", mut checks)?
+    checks.expect(body.is("400 Bad Request", "HTTP request bodies are not supported"), "a request body")
+    let long = refused(port, "/image.jp2?cnew=http", "A: ${"a".repeat(HEADERS_LIMIT)}\r\n", mut checks)?
+    checks.expect(long.is("431 Request Header Fields Too Large", "HTTP request head is too large"), "a long head")
+    let line = longest_line()
+    let full = TestClient.connect(port)?
+    defer full.close()
+    full.send("$line${headers_of(HEADERS_LIMIT)}")
+    checks.expect(full.response().is_stream(), "the longest head")
+    // It has all that the limit allows, and no blank line.
+    let endless = TestClient.connect(port)?
+    defer endless.close()
+    endless.send("$line${headers_of(HEADERS_LIMIT + 1)[..HEADERS_LIMIT]}")
+    let answer = endless.response()
+    checks.expect(answer.is("431 Request Header Fields Too Large", "HTTP request head is too large"), "a head without an end")
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let spaced = a.get("/a%20b.jp2?cnew=http", "")
+    checks.expect(spaced.is_stream(), "an escaped path")
+    // A malformed request ends the channel it names.
+    let _ = refused(port, "/jpip?cid=${spaced.channel()}&len=x", "", mut checks)?
+    let ended = a.get("/jpip?cid=${spaced.channel()}", "")
+    checks.expect(ended.head.starts_with("HTTP/1.1 503 "), "a malformed request ends its channel")
+}
+
+priv fn check_unidentified(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bad = [
+        "GET /status HTTP/1.1\r\nHost: x\r\n\r\n", "POST /image.jp2?cnew=http HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /image.jp2?cnew=http HTTP/1.0\r\nHost: x\r\n\r\n", "\u{16}\u{3}\u{1}", "PRI * HTTP/2.0\r\n\r\n",
+        "GET /image.jp2?cnew=http&${"a".repeat(LINE_LIMIT)} HTTP/1.0\r\nHost: x\r\n\r\n",
+        "GET *?cnew=http&target=image.jp2 HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /jpip?cclose=* HTTP/1.1\r\nHost: x\r\n\r\n", "\n", "\r\r", "\r\n".repeat(LINE_LIMIT),
+    ]
+    for text in bad {
+        let c = TestClient.connect(port)?
+        defer c.close()
+        c.send(text)
+        checks.expect(c.is_closed(), "no answer to $text")
+    }
+    for line in ["POST /jpip?cid=0 HTTP/1.1", "GET /jpip?cid=0 HTTP/1.0"] {
+        let c = TestClient.connect(port)?
+        defer c.close()
+        checks.expect(c.get("/image.jp2?cnew=http", "").is_stream(), "an identified connection")
+        c.send("$line\r\nHost: x\r\n\r\n")
+        checks.expect(c.response().is("400 Bad Request", "Invalid HTTP request head"), "an answer to $line")
+    }
+}
+
+/// Long request lines, whole and split at the limit.
+priv fn check_long_lines(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let id = a.get("/image.jp2?cnew=http", "").channel()
+    let start = "GET /jpip?cid=$id&"
+    let room = LINE_LIMIT - start.len() - VERSION.len()
+    for (length, version) in [(LINE_LIMIT, "1.0"), (LINE_LIMIT, "1.1"), (room, "1.0"), (room, "1.1")] {
+        for split in [false, true] {
+            let text = "$start${"a".repeat(length)} HTTP/$version\r\nHost: x\r\n\r\n"
+            let c = TestClient.connect(port)?
+            defer c.close()
+            if split {
+                c.send(text[..LINE_LIMIT])
+                std.sys.Clock.sleep(std.time.millis(30))
+                c.send(text[LINE_LIMIT..])
+            } else { c.send(text) }
+            if length == room && version == "1.1" {
+                let what = "HTTP/1.1 within the limit"
+                checks.expect(c.response().is("431 Request Header Fields Too Large", "HTTP request head is too large"), what)
+            } else {
+                checks.expect(c.is_closed(), "no answer to $length bytes and HTTP/$version, split: $split")
+                checks.expect(a.get("/jpip?cid=$id", "").is_stream(), "a line that is not recognized ends no channel")
+            }
+        }
+    }
+    checks.expect(a.get("/jpip?cid=$id", "").head.starts_with("HTTP/1.1 503 "), "a recognized line ends its channel")
+    check_identified_long_heads(port, mut checks)?
+}
+
+/// Long heads on connections that are identified. Only a whole target ends the
+/// channel it names.
+priv fn check_identified_long_heads(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let id = a.get("/image.jp2?cnew=http", "").channel()
+    let filler = "a".repeat(LINE_LIMIT - "GET /jpip?pad=&cid=$id".len())
+    let field = "A: ${"a".repeat(HEADERS_LIMIT)}\r\n"
+    for (target, fields, ends, what) in [
+        ("/jpip?pad=$filler&cid=${id}z", "", false, "a cid that the limit cuts"),
+        ("/jpip?pad=$filler&cclose=$id", "", false, "a cclose that the limit cuts"),
+        ("/jpip?pad=${"a".repeat(LINE_LIMIT)}&cid=$id", "", false, "a cid after the limit"),
+        ("/jpip?cid=$id&pad=${"a".repeat(LINE_LIMIT)}&cid=0", "", false, "a cid before the limit and another after it"),
+        ("/status", field.clone(), false, "long headers without a channel"),
+        ("/jpip?cid=$id", field, true, "long headers"),
+    ] {
+        let c = TestClient.connect(port)?
+        defer c.close()
+        checks.expect(c.get("/jpip?cid=$id", "").is_stream(), "an identified connection before $what")
+        let long = c.get(target, fields)
+        checks.expect(long.is("431 Request Header Fields Too Large", "HTTP request head is too large"), "an answer to $what")
+        checks.expect(c.is_closed(), "$what: the connection closes")
+        let after = a.get("/jpip?cid=$id", "")
+        checks.expect(if ends { after.head.starts_with("HTTP/1.1 503 ") } else { after.is_stream() }, "the channel after $what")
+    }
+}
+
+/// Only the last value of a routing field counts.
+priv fn check_repeated(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let created = a.get("/image.jp2?cnew=&cnew=http", "")
+    let id = created.channel()
+    checks.expect(created.is_stream() && id.len() == 32, "the last cnew")
+    let b = TestClient.connect(port)?
+    defer b.close()
+    b.send("GET /jpip?cclose=$id&cclose=* HTTP/1.1\r\nHost: x\r\n\r\n")
+    checks.expect(b.is_closed(), "a last cclose of every channel is not recognized")
+    checks.expect(a.get("/jpip?cid=0&cid=$id", "").is_stream(), "the last cid")
+    checks.expect(refused(port, "/jpip?cclose=*&cclose=$id", "", mut checks)?.is("200 OK", ""), "the last cclose")
+    let gone = refused(port, "/jpip?cid=$id", "", mut checks)?
+    checks.expect(gone.is("503 Service Unavailable", "JPIP channel does not exist"), "the channel is closed")
+}
+
+/// Starts a response too large for the sockets, and returns its channel.
+priv fn TestClient.start_large(mut c: TestClient) -> str needs { std.sys.Net } {
+    c.send("GET /large.jp2?cnew=http&fsiz=1,1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    let r = TestReply { head: c.receive_until("\r\n\r\n"), body: std.bytes.Bytes.new(), complete: false }
+    r.channel()
+}
+
+priv fn check_busy(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let id = a.start_large()
+    let b = TestClient.connect(port)?
+    defer b.close()
+    b.send("GET /jpip?cid=$id&fsiz=1,1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    std.sys.Clock.sleep(std.time.millis(100))
+    let busy = refused(port, "/jpip?cid=$id&fsiz=1,1", "", mut checks)?
+    checks.expect(busy.is("503 Service Unavailable", "JPIP channel is busy"), "a third request")
+    checks.expect(a.receive(LARGE_PACKET), "the active response goes on")
+    checks.expect(b.response().is_stream(), "the waiting request has its turn")
+}
+
+priv fn check_waiters(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let id = a.start_large()
+    let request = "GET /jpip?cid=$id&fsiz=1,1 HTTP/1.1\r\nHost: x\r\n\r\n"
+    {
+        let reset = TestClient.connect(port)?
+        // Closing with the first response unread resets the connection.
+        defer reset.close()
+        reset.send("GET /image.jp2?cnew=http HTTP/1.1\r\nHost: x\r\n\r\n$request")
+        std.sys.Clock.sleep(std.time.millis(100))
+        let busy = refused(port, "/jpip?cid=$id&fsiz=1,1", "", mut checks)?
+        checks.expect(busy.is("503 Service Unavailable", "JPIP channel is busy"), "a request waits")
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    let ended = TestClient.connect(port)?
+    defer ended.close()
+    ended.send(request)
+    std.sys.Net.shutdown_write(ended.socket)?
+    std.sys.Clock.sleep(std.time.millis(100))
+    checks.expect(a.receive(LARGE_PACKET), "the active response goes on")
+    checks.expect(ended.response().is_stream(), "a request whose client only ended its sending has its turn")
+    checks.expect(ended.is_closed(), "the end of a half-closed connection")
+    let later = TestClient.connect(port)?
+    defer later.close()
+    checks.expect(later.get("/jpip?cid=$id&fsiz=1,1", "").is_stream(), "a reset waiter leaves its channel alone")
+}
+
+/// Requests with faults that the log must have, without the requests.
+priv fn check_faults(port: u16, images: str, mut checks: Checks) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let _ = refused(port, "/jpip?cid=c0ffee&len=x", "", mut checks)?
+    let a = TestClient.connect(port)?
+    defer a.close()
+    let id = a.get("/image.jp2?cnew=http", "").channel()
+    std.sys.Fs.remove("$images/image.jp2")?
+    checks.expect(a.get("/jpip?cid=$id&fsiz=1,1", "").head.starts_with("HTTP/1.1 500 "), "a source is gone")
+}
+
+priv fn faults_in_log(log: str) -> str {
+    let checks = Checks { failed: [] }
+    checks.expect(log.contains(": Bad request: Invalid JPIP len parameter\n"), "a bad request in the log")
+    checks.expect(!log.contains("c0ffee") && !log.contains("Request: "), "no request in the log")
+    checks.expect(
+        log.contains(": ERROR: A response of the channel 1 failed: Cannot open source '"),
+        "a response fault in the log",
+    )
+    std.text.join(checks.failed, "; ")
+}
+
+priv fn check_abandoned(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let b = TestClient.connect(port)?
+    defer b.close()
+    let a = TestClient.connect(port)?
+    let id = a.start_large()
+    b.send("GET /jpip?cid=$id&fsiz=1,1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    std.sys.Clock.sleep(std.time.millis(100))
+    a.close()
+    checks.expect(b.response().is("503 Service Unavailable", "JPIP channel has ended"), "an incomplete response ends its channel")
+}
+
+priv fn check_queued(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let late = refused(port, "/image.jp2?cnew=http", "", mut checks)?
+    checks.expect(late.is("503 Service Unavailable", "JPIP channel creation timed out"), "an image that is not opened")
+    // An open that is cancelled at its deadline no longer counts against the limit.
+    for _ in 0..3u64 {
+        let c = TestClient.connect(port)?
+        c.send("GET /image.jp2?cnew=http HTTP/1.1\r\nHost: x\r\n\r\n")
+        c.close()
+    }
+    std.sys.Clock.sleep(std.time.millis(1300))
+    let again = refused(port, "/image.jp2?cnew=http", "", mut checks)?
+    checks.expect(again.is("503 Service Unavailable", "JPIP channel creation timed out"), "a cancelled open frees its channel")
+}
+
+priv fn check_limits(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let clients: Vec<TestClient> = Vec.new_linear()
+    defer clients.drain_with { move c => c.close() }
+    for i in 0..3u64 {
+        let c = TestClient.connect(port)?
+        checks.expect(c.get("/image.jp2?cnew=http", "").is_stream(), "channel $i")
+        clients.push_linear(move c)
+    }
+    let full = refused(port, "/image.jp2?cnew=http", "", mut checks)?
+    checks.expect(full.is("503 Service Unavailable", "JPIP channel limit has been reached"), "a fourth channel")
+    for _ in 0..5u64 { clients.push_linear(TestClient.connect(port)?) }
+    let extra = TestClient.connect(port)?
+    defer extra.close()
+    checks.expect(extra.is_closed(), "a ninth connection")
+}
+
+priv fn check_timeouts(port: u16, mut checks: Checks) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let slow = TestClient.connect(port)?
+    defer slow.close()
+    for byte in ["G", "E", "T"] {
+        slow.send(byte)
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    checks.expect(slow.is_closed(), "an unidentified connection")
+    let waited = std.sys.Clock.now() - started
+    checks.expect(waited > 900_000_000 && waited < 1_500_000_000, "the initial timeout is absolute")
+    let idle = TestClient.connect(port)?
+    defer idle.close()
+    let id = idle.get("/image.jp2?cnew=http", "").channel()
+    checks.expect(idle.is_closed(), "an idle connection")
+    std.sys.Clock.sleep(std.time.millis(200))
+    let late = refused(port, "/jpip?cid=$id", "", mut checks)?
+    checks.expect(late.is("503 Service Unavailable", "JPIP channel does not exist"), "an idle channel")
+    // A client that does not read keeps a response only so long.
+    let stuck = TestClient.connect(port)?
+    defer stuck.close()
+    let unread = stuck.start_large()
+    std.sys.Clock.sleep(std.time.millis(1500))
+    let after = refused(port, "/jpip?cid=$unread", "", mut checks)?
+    checks.expect(after.is("503 Service Unavailable", "JPIP channel does not exist"), "a stuck response")
+}
+
+priv fn check_compression(port: u16, mut checks: Checks) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = TestClient.connect(port)?
+    defer c.close()
+    let fields = "Accept-Encoding: gzip\r\n"
+    let packed = c.get("/image.jp2?cnew=http&fsiz=1,1&metareq=[*]!!", fields)
+    checks.expect(packed.head.lines().contains("Content-Encoding: gzip"), "gzip with metareq")
+    let plain = c.get("/image.jp2?cnew=http&fsiz=1,1", fields)
+    checks.expect(plain.is_stream() && !plain.head.contains("Content-Encoding"), "no gzip without metareq")
+    let decoder = std.compress.gzip.Decoder.new()
+    let restored: Vec<u8> = []
+    let fed = try decoder.push_bounded(packed.body.view_of(), 1 << 20, mut restored)
+    checks.expect(fed is .Ok(_) && restored.view_of().eq(plain.body.view_of()), "the same body")
+}
+
+/// Leaves work of every kind for the server to end.
+priv fn check_stopping(port: u16, mut checks: Checks) needs { std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let idle = TestClient.connect(port)?
+    defer idle.close()
+    checks.expect(idle.get("/image.jp2?cnew=http", "").is_stream(), "a channel at rest")
+    let active = TestClient.connect(port)?
+    defer active.close()
+    let id = active.start_large()
+    let waiting = TestClient.connect(port)?
+    defer waiting.close()
+    waiting.send("GET /jpip?cid=$id HTTP/1.1\r\nHost: x\r\n\r\n")
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), SIGTERM) ?? ()
+    checks.expect(idle.is_closed() && waiting.is_closed(), "every connection closes")
+}
+
+test "a channel serves requests from any connection until it is closed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Lifecycle.failures("lifecycle")? == "" }
+}
+
+test "each refusal has its status and reason" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Errors.failures("errors")? == "" }
+}
+
+test "traffic that is not JPIP has no answer before identification" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Unidentified.failures("unidentified")? == "" }
+}
+
+test "a long request line has the same answer whole and split" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.LongLines.failures("long")? == "" }
+}
+
+test "the last value of a routing field finds the channel" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Repeated.failures("repeated")? == "" }
+}
+
+test "a channel has one active and one waiting request" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Busy.failures("busy")? == "" }
+}
+
+test "a waiting request ends with its connection, but not with the sending of its client" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Waiters.failures("waiters")? == "" }
+}
+
+test "faults are logged without the requests" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Faults.failures("faults")? == "" }
+}
+
+test "an abandoned response ends its channel" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Abandoned.failures("abandoned")? == "" }
+}
+
+test "a queued image open is timed out and cancelled" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Queued.failures("queued")? == "" }
+}
+
+test "connections and channels are limited" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Limits.failures("limits")? == "" }
+}
+
+test "deadlines end connections and channels" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Timeouts.failures("timeouts")? == "" }
+}
+
+test "metadata is compressed on request" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Compression.failures("compression")? == "" }
+}
+
+test "a signal stops a busy server" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { assert Scenario.Stopping.failures("stopping")? == "" }
+}

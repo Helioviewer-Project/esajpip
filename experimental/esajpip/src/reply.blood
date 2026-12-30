@@ -1,0 +1,87 @@
+/// The text of HTTP response heads and of the responses without a body stream.
+namespace esajpip
+
+@derive(Copy, Eq)
+pub enum Status {
+    BadRequest
+    NotFound
+    HeadTooLarge
+    InternalError
+    NotImplemented
+    Unavailable
+}
+
+/// The status code and reason phrase.
+priv fn Status.text(s: Status) -> str {
+    match s {
+        .BadRequest => "400 Bad Request",
+        .NotFound => "404 Not Found",
+        .HeadTooLarge => "431 Request Header Fields Too Large",
+        .InternalError => "500 Internal Server Error",
+        .NotImplemented => "501 Not Implemented",
+        .Unavailable => "503 Service Unavailable",
+    }
+}
+
+/// The JPIP and exposed headers that depend on the request, for a response that
+/// does not create a channel (T.808 D.3).
+pub fn optional_headers(route: jpip.Route) -> str {
+    headers_for(route.tid, route.handled, false)
+}
+
+priv fn headers_for(tid: bool, handled: bool, creates: bool) -> str {
+    let headers = ""
+    let exposed = ""
+    if creates { exposed = "JPIP-cnew,JPIP-tid" }
+    else if tid {
+        headers = "JPIP-tid: 0\r\n"
+        exposed = "JPIP-tid"
+    }
+    if handled {
+        headers = "${headers}JPIP-handled: tid,cid,cnew=http,stream,len,handled\r\n"
+        exposed = if exposed.is_empty() { "JPIP-handled" } else { "$exposed,JPIP-handled" }
+    }
+    if exposed.is_empty() { headers } else { "${headers}Access-Control-Expose-Headers: $exposed\r\n" }
+}
+
+priv const COMMON_HEADERS: str = "Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n"
+
+/// An error response, which closes its connection.
+pub fn error_reply(status: Status, optional: str, message: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status.text()}\r\n$optional$COMMON_HEADERS")
+    out.push_str("Content-Type: text/plain\r\nContent-Length: ${message.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(message)
+    out
+}
+
+/// The response to a `cclose`.
+pub fn closed_reply(route: jpip.Route) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\n${optional_headers(route)}$COMMON_HEADERS")
+    out.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    out
+}
+
+@derive(Copy)
+pub struct StreamOptions {
+    pub gzip: bool
+    /// Whether the response closes its connection.
+    pub close: bool
+}
+
+/// The head of a JPP-stream response. `created` is the channel it creates.
+pub fn stream_head(route: jpip.Route, created: Option<str>, options: StreamOptions) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\n")
+    if created is .Some(id) {
+        out.push_str("JPIP-cnew: cid=$id,path=jpip,transport=http\r\nJPIP-tid: 0\r\n")
+    }
+    out.push_str(headers_for(route.tid, route.handled, created.is_some()))
+    out.push_str(COMMON_HEADERS)
+    out.push_str("Transfer-Encoding: chunked\r\nContent-Type: image/jpp-stream\r\n")
+    if options.gzip { out.push_str("Content-Encoding: gzip\r\n") }
+    if options.close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out
+}

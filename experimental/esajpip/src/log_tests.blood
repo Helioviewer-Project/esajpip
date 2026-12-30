@@ -1,0 +1,44 @@
+namespace esajpip
+
+test "quoted text stays on one line" {
+    let out = std.bytes.Bytes.new()
+    push_escaped(mut out, "a\"\\\r\n\t\u{1}é")
+    assert out.view_of().eq("a\\\"\\\\\\r\\n\\t\\001\\303\\251")
+}
+
+test "a log file has every message, and long ones cut" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temporary = std.r#test.TempDir.with_prefix("esajpip-log")?
+        defer temporary.close() ?? ()
+        let directory = temporary.path()
+        let (log, writer) = Log.open(.Some("$directory/esajpip"))?
+        let second = log.share()
+        log.note("first")
+        second.note("x".repeat(3000))
+        log.release()
+        second.release()
+        writer.join()
+        let files = std.sys.Fs.list(directory)?
+        assert files.len() == 1 && files[0].name.starts_with("esajpip.") && files[0].name.ends_with(".log")
+        let lines = std.sys.Fs.read_text("$directory/${files[0].name}")?.lines()
+        assert lines.len() == 2 && lines[0].ends_with(": first")
+        assert lines[1].ends_with("${"x".repeat(MESSAGE_LIMIT)}...")
+    }
+}
+
+test "a log needs its directory" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temporary = std.r#test.TempDir.with_prefix("esajpip-log")?
+        defer temporary.close() ?? ()
+        let opened = match move (try Log.open(.Some("${temporary.path()}/none/esajpip"))) {
+            .Err(_) => false,
+            .Ok(pair) => {
+                let (log, writer) = move pair
+                log.release()
+                writer.join()
+                true
+            }
+        }
+        assert !opened
+    }
+}

@@ -1,0 +1,170 @@
+/// An I/O thread. It serves each of its connections from accept to close.
+namespace esajpip
+
+pub linear struct Worker {
+    priv poller: std.sys.Poller
+    priv commands: std.sync.Channel<Command>
+    priv control: EventPort
+    priv settings: Settings
+    /// By the control thread's place for them, with one connection or none each.
+    /// Most places belong to other workers, so an empty one takes little memory.
+    priv connections: Vec<Vec<Connection>>
+    /// The deadline of each connection.
+    priv timers: std.sys.TimerHeap
+    /// Connections with work to do.
+    priv queue: std.VecDeque<u64>
+}
+
+/// A worker and the port that sends it commands.
+pub fn Worker.open(control: EventPort, settings: Settings) -> (Worker, CommandPort) needs {
+    std.sys.Poll,
+} fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let commands = std.sync.Channel.unbounded<Command>()
+    let port = CommandPort.new(commands.sink(), move waker)
+    let worker = Worker {
+        poller: move poller,
+        commands: move commands,
+        control: control.share(),
+        settings,
+        connections: Vec.new_linear(),
+        timers: std.sys.TimerHeap.new(),
+        queue: std.VecDeque.new(),
+    }
+    (move worker, move port)
+}
+
+/// Serves until `Stop`.
+pub fn Worker.run(move w: Worker) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    while w.take_commands() {
+        w.serve_queue()
+        w.look(mut events)
+    }
+    w.close()
+}
+
+/// Gives each connection in the queue one turn.
+pub fn Worker.serve_queue(mut w: Worker) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    for _ in 0..w.queue.len() { if w.queue.pop_front() is .Some(id) { w.serve(id) } }
+}
+
+/// Waits for events, unless connections await their turn, and takes them. The
+/// deadlines come first: a socket that is ready too late does not stop one.
+pub fn Worker.look(mut w: Worker, mut events: Vec<std.sys.PollEvent>) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll,
+} {
+    let timeout: Option<u64> = if w.queue.is_empty() { .None } else { .Some(0) }
+    // Only a lack of memory fails a wait, so try again.
+    std.sys.Poll.wait_timers(mut w.poller, mut w.timers, mut events, timeout) ?? 0
+    for event in events { if event.token.timer_slot() is .Some(slot) { w.take_timer(slot) } }
+    for event in events { if event.token.timer_slot().is_none() { w.take_event(event) } }
+}
+
+pub fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    let Worker { poller, commands, control, connections, .. } = move w
+    commands.close_drain { move command => command.discard() }
+    connections.drain_with { move place =>
+        place.drain_with { move c => c.close(control, false) }
+    }
+    control.release()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Carries out the commands received, and returns `false` after `Stop`.
+pub fn Worker.take_commands(mut w: Worker) -> bool needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll,
+} {
+    loop {
+        let .Ok(command) = move w.commands.try_recv() else { return true }
+        match move command {
+            .Stop => return false,
+            .Accept { connection, socket, deadline } => w.accept(connection, move socket, deadline),
+            .Discard { channel, session } => {
+                session.close()
+                w.control.send(.Freed(channel))
+            }
+            .Reply { connection, text, late } => {
+                if w.has(connection) {
+                    w.connections[connection][0].answer(move text, move late, w.settings)
+                    w.rest(connection, .Again)
+                }
+            }
+            .Respond { connection, loan } => {
+                if !w.has(connection) {
+                    // The client left before its response.
+                    loan.decline(w.control)
+                } else {
+                    w.connections[connection][0].respond(move loan, w.control)
+                    w.rest(connection, .Again)
+                }
+            }
+            .Abort { connection } => {
+                if w.has(connection) { w.rest(connection, .Abort) }
+            }
+        }
+    }
+}
+
+pub fn Worker.accept(mut w: Worker, id: u64, move socket: std.os.Fd, deadline: u64) needs {
+    std.sys.Net, std.sys.Poll,
+} {
+    let c = Connection.new(id, move socket, deadline)
+    for _ in w.connections.len_linear()..id + 1 { w.connections.push_linear(Vec.new_linear()) }
+    if w.has(id) { w.rest(id, .Abort) }
+    w.connections[id].reserve(1)
+    let interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    let registered = try std.sys.Poll.register_fd(
+        mut w.poller,
+        c.descriptor(),
+        std.sys.Token { raw: id },
+        interest,
+    )
+    w.connections[id].push_linear(move c)
+    w.rest(id, if registered is .Ok(_) { .Again } else { .Abort })
+}
+
+priv fn Worker.has(w: Worker, id: u64) -> bool {
+    id < w.connections.len_linear() && w.connections[id].len_linear() != 0
+}
+
+/// Schedules or closes the connection at `id`, as `turn` says.
+priv fn Worker.rest(mut w: Worker, id: u64, turn: Turn) needs { std.sys.Net, std.sys.Poll } {
+    if turn is .Finish | .Abort {
+        w.timers.set(id, .None)
+        std.sys.Poll.deregister_fd(mut w.poller, w.connections[id][0].descriptor()) ?? ()
+        let graceful = turn is .Finish
+        std.mem.replace(mut w.connections[id], Vec.new_linear()).drain_with { move c =>
+            c.close(w.control, graceful)
+        }
+        return
+    }
+    w.timers.set(id, w.connections[id][0].deadline())
+    if turn is .Again && !w.connections[id][0].queued {
+        w.connections[id][0].queued = true
+        w.queue.push_back(id)
+    }
+}
+
+priv fn Worker.take_event(mut w: Worker, event: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let id = event.token.raw
+    if event.token == std.sys.WAKE_TOKEN || !w.has(id) { return }
+    w.connections[id][0].ready(event)
+    w.rest(id, .Again)
+}
+
+priv fn Worker.take_timer(mut w: Worker, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !w.timers.take_fired(id) || !w.has(id) { return }
+    let turn = w.connections[id][0].expire(w.control)
+    w.rest(id, turn)
+}
+
+/// Gives a connection its turn.
+priv fn Worker.serve(mut w: Worker, id: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !w.has(id) { return }
+    w.connections[id][0].queued = false
+    let turn = w.connections[id][0].run(w.control, w.settings)
+    w.rest(id, turn)
+}

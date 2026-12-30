@@ -1,0 +1,10 @@
+/// `esajpip`: a JPIP server for the JP2 and JPX files of the served profile.
+Package {
+    name: "esajpip"
+    entry: "esajpip.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "jpip", source: .Path { path: "../jpip" }, caps: [.Fs] }
+    ]
+}

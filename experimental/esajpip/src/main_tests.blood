@@ -1,0 +1,10 @@
+namespace esajpip
+
+test "the server takes no arguments" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.push_arg("--help")
+            assert (try serve()) is .Err(StartFault { text: "Invalid command" })
+        }
+    }
+}

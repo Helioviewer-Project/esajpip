@@ -1,0 +1,161 @@
+/// The settings of `server.ini`.
+namespace esajpip
+
+pub struct Config {
+    /// Empty for every IPv4 interface.
+    pub address: str
+    pub port: u16
+    /// Ends in a slash, as does `log_directory` unless it is empty.
+    pub images: str
+    pub chunk: u64
+    /// In seconds.
+    pub initial_timeout: u64
+    pub timeout: u64
+    pub connections: u64
+    pub channels: u64
+    pub log_directory: str
+    pub log_to_file: bool
+    pub log_requests: bool
+}
+
+pub struct ConfigFault { pub text: str }
+
+priv const SECTIONS: [str; 5] = ["listen", "jpip", "connections", "channels", "logging"]
+priv const CHUNK_MIN: i64 = 128
+priv const CHUNK_MAX: i64 = 262_144
+
+priv struct Setting {
+    section: str
+    key: str
+    value: str
+}
+
+/// The sections and settings of an INI file.
+priv struct Ini {
+    sections: Vec<str>
+    settings: Vec<Setting>
+}
+
+priv fn Ini.parse(text: str) -> Ini fails { ConfigFault } {
+    let ini = Ini { sections: [], settings: [] }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            let name = section_name(line) ?? fail ConfigFault { text: "invalid section line “$line”" }
+            ini.sections.push(name)
+            continue
+        }
+        let count = ini.sections.len()
+        if count == 0 { fail ConfigFault { text: "setting “$line” is outside a section" } }
+        let pair = line.split_once("=") catch {
+            NotFound {} => fail ConfigFault { text: "“$line” is not a section, a setting or a comment" },
+        }
+        ini.settings.push(Setting {
+            section: ini.sections[count - 1].clone(),
+            key: pair.before.trim(),
+            value: pair.after.trim(),
+        })
+    }
+    ini
+}
+
+/// The name in a section line, which has one pair of brackets.
+priv fn section_name(line: str) -> Option<str> {
+    if line.len() < 3 || !line.ends_with("]") { return .None }
+    let name = line[1..line.len() - 1]
+    if name.contains("[") || name.contains("]") { .None } else { .Some(name.clone()) }
+}
+
+/// The value of a setting. The last of several counts.
+priv fn Ini.text(ini: Ini, section: str, key: str) -> str fails { ConfigFault } {
+    for i in 0..ini.settings.len() {
+        let s = ini.settings[ini.settings.len() - 1 - i]
+        if s.section == section && s.key == key { return s.value.clone() }
+    }
+    fail ConfigFault { text: "missing $section.$key" }
+}
+
+priv fn Ini.integer(ini: Ini, section: str, key: str) -> i64 fails { ConfigFault } {
+    let value = ini.text(section, key)?
+    std.text.parse_i64(value) catch {
+        _ => fail ConfigFault { text: "$section.$key is not an integer: “$value”" },
+    }
+}
+
+priv fn Ini.positive(ini: Ini, section: str, key: str) -> u64 fails { ConfigFault } {
+    let value = ini.integer(section, key)?
+    if value <= 0 || value > std.i32.MAX.to_i64() {
+        fail ConfigFault { text: "$section.$key must be positive" }
+    }
+    value.to_u64()
+}
+
+priv fn Ini.boolean(ini: Ini, section: str, key: str) -> bool fails { ConfigFault } {
+    match ini.text(section, key)? {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        value => fail ConfigFault { text: "$section.$key is not a boolean: “$value”" },
+    }
+}
+
+priv fn as_directory(path: str) -> str {
+    if path.is_empty() || path.ends_with("/") { path.clone() } else { "$path/" }
+}
+
+pub fn Config.parse(text: str) -> Config fails { ConfigFault } {
+    let ini = Ini.parse(text)?
+    for section in SECTIONS {
+        if !ini.sections.contains(section) { fail ConfigFault { text: "missing [$section] section" } }
+    }
+    let port = ini.integer("listen", "port")?
+    let images = ini.text("jpip", "image_directory")?
+    let chunk = ini.integer("jpip", "chunk_size")?
+    if port < 1 || port > 65535 { fail ConfigFault { text: "listen.port must be between 1 and 65535" } }
+    if images.is_empty() { fail ConfigFault { text: "jpip.image_directory must not be empty" } }
+    if chunk < CHUNK_MIN || chunk > CHUNK_MAX {
+        fail ConfigFault { text: "jpip.chunk_size must be between $CHUNK_MIN and $CHUNK_MAX" }
+    }
+    let connections = ini.positive("connections", "limit")?
+    let channels = ini.positive("channels", "limit")?
+    let initial_timeout = ini.positive("connections", "initial_timeout")?
+    let timeout = ini.positive("connections", "timeout")?
+    let log_directory = ini.text("logging", "directory")?
+    let log_to_file = ini.boolean("logging", "file_enabled")?
+    if log_to_file && log_directory.is_empty() {
+        fail ConfigFault { text: "logging.directory must not be empty when file logging is enabled" }
+    }
+    Config {
+        address: ini.text("listen", "address")?,
+        port: port.to_u16(),
+        images: as_directory(images),
+        chunk: chunk.to_u64(),
+        initial_timeout,
+        timeout,
+        connections,
+        channels,
+        log_directory: as_directory(log_directory),
+        log_to_file,
+        log_requests: ini.boolean("logging", "requests")?,
+    }
+}
+
+/// The settings as the server shows them when it starts.
+pub fn Config.summary(c: Config) -> str {
+    let address = if c.address.is_empty() { "*" } else { c.address.clone() }
+    let logging = if c.log_to_file { c.log_directory.clone() } else { "standard output" }
+    let requests = if c.log_requests { "yes" } else { "no" }
+    """
+    Configuration:
+    \tListen: $address:${c.port}
+    \tImages: ${c.images}
+    \tChunk size: ${c.chunk}
+    \tConnections: ${c.connections}
+    \tChannels: ${c.channels}
+    \tInitial timeout: ${c.initial_timeout}
+    \tConnection timeout: ${c.timeout}
+    \tLogging: $logging
+    \tRequest logging: $requests
+
+    """
+}

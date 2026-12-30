@@ -1,0 +1,31 @@
+/// The threads that open images, each one image at a time. Opening is blocking
+/// file work.
+namespace esajpip
+
+pub const OPENERS: u64 = 8
+
+pub linear struct Opener {
+    /// Its place in the control thread's table.
+    pub index: u64
+    pub jobs: std.sync.Channel<OpenJob>
+    pub control: EventPort
+}
+
+/// Opens images until the sender of the jobs is gone.
+pub fn Opener.run(move o: Opener) needs { std.sys.Fs } {
+    while (try o.jobs.recv()).ok() is .Some(job) {
+        let channel = job.channel
+        let opener = o.index
+        match move (try jpip.Session.open(job.path)) {
+            .Ok(session) => o.control.send(.Opened { channel, opener, session: move session }),
+            .Err(fault) => o.control.send(.Unopened { channel, opener, fault }),
+        }
+    }
+    o.close()
+}
+
+pub fn Opener.close(move o: Opener) {
+    let Opener { jobs, control, .. } = move o
+    jobs.release()
+    control.release()
+}

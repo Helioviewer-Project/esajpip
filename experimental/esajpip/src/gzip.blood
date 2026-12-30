@@ -1,0 +1,458 @@
+/// A gzip member (RFC 1952) written a chunk at a time, so that a response of
+/// any length is compressed as it is generated. `std` compresses whole inputs.
+namespace esajpip
+
+priv const WINDOW: u64 = 32_768
+priv const MAX_DISTANCE: u64 = 32_767
+priv const HASH_BITS: u32 = 15
+priv const MIN_MATCH: u64 = 4
+priv const MAX_MATCH: u64 = 258
+/// Earlier positions tried for each match.
+priv const CHAIN: u64 = 32
+
+priv const END_OF_BLOCK: u64 = 256
+priv const LITERAL_CODES: u64 = 286
+priv const DISTANCE_CODES: u64 = 30
+priv const CODE_LIMIT: u64 = 15
+priv const LENGTH_CODE_LIMIT: u64 = 7
+priv const STORED_LIMIT: u64 = 65_535
+
+pub struct GzipStream {
+    /// Up to a window of earlier input, then the input to compress from `start` on.
+    pub data: std.bytes.Bytes
+    priv start: u64
+    /// The offset of `data` in the input.
+    priv base: u64
+    /// One past the last input offset with a hash.
+    priv latest: Vec<u32>
+    /// How far before an offset the previous one with the same hash is, or 0.
+    priv earlier: Vec<u16>
+    /// Output bits that do not fill a byte yet.
+    priv bits: u64
+    priv bit_count: u64
+    priv crc: u32
+    priv started: bool
+}
+
+pub fn GzipStream.new() -> GzipStream {
+    GzipStream {
+        data: std.bytes.Bytes.new(),
+        start: 0,
+        base: 0,
+        latest: [],
+        earlier: [],
+        bits: 0,
+        bit_count: 0,
+        crc: 0,
+        started: false,
+    }
+}
+
+/// A literal byte, or a match of `length` bytes at `distance`.
+@derive(Copy)
+priv struct Symbol {
+    /// The literal where `distance` is 0.
+    length: u16
+    distance: u16
+}
+
+/// Drops the input that no match can reach. The caller then appends more to `data`.
+pub fn GzipStream.advance(mut z: GzipStream) {
+    if z.data.len() > WINDOW {
+        let dropped = z.data.len() - WINDOW
+        z.data.consume(dropped)
+        z.base += dropped
+    }
+    z.start = z.data.len()
+}
+
+/// Compresses the input appended since `advance` as one block and appends it to
+/// `out`. The `last` one ends the member and frees the state of the stream.
+pub fn GzipStream.write(mut z: GzipStream, last: bool, mut out: std.bytes.Bytes) {
+    if !z.started {
+        z.latest = Vec.filled(1 << HASH_BITS.to_u64(), 0)
+        z.earlier = Vec.filled(WINDOW, 0)
+        // Deflate, no name or time, unknown system.
+        out.push_bytes(b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\xFF")
+        z.started = true
+    }
+    let start = z.start
+    z.crc = std.hash.crc32_from(z.crc, z.data.view_range(start, z.data.len()))
+    let symbols = z.find_matches(start)
+    z.write_block(symbols, start, last, mut out)
+    if !last { return }
+    z.align(mut out)
+    out.push_u32_le(z.crc)
+    out.push_u32_le(((z.base + z.data.len()) & 0xFFFF_FFFF).to_u32())
+    z.data = std.bytes.Bytes.new()
+    z.latest = []
+    z.earlier = []
+}
+
+/// Records the places from `from` up to `to` of `data` as the latest ones of
+/// their hashes. Returns how far before the last of them the previous one of its
+/// hash is, or 0 if no match reaches that.
+priv fn GzipStream.insert(mut z: GzipStream, from: u64, to: u64) -> u64 {
+    let data = z.data.view_of()
+    let distance: u64 = 0
+    for at in from..to {
+        let hash = (std.bytes.load_u32_le(data, at).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)).to_u64()
+        let offset = z.base + at
+        let next = (offset + 1).to_u32()
+        let since = next.wrapping_sub(z.latest[hash])
+        // An unused entry is 0, and too far back except near the start.
+        distance = if since.to_u64() > MAX_DISTANCE || since == next { 0 } else { since.to_u64() }
+        z.earlier[offset & (WINDOW - 1)] = distance.to_u16()
+        z.latest[hash] = next
+    }
+    distance
+}
+
+/// The input from `start` of `data` as literals and matches.
+priv fn GzipStream.find_matches(mut z: GzipStream, start: u64) -> Vec<Symbol> {
+    let end = z.data.len()
+    let symbols: Vec<Symbol> = Vec.with_capacity((end - start) / 4 + 16)
+    let at = start
+    while at < end {
+        let length: u64 = 0
+        let distance: u64 = 0
+        if end - at >= MIN_MATCH {
+            let first = z.insert(at, at + 1)
+            z.longest_match(first, at, end, mut length, mut distance)
+        }
+        if length < MIN_MATCH {
+            symbols.push(Symbol { length: z.data.byte(at).to_u16(), distance: 0 })
+            at += 1
+            continue
+        }
+        symbols.push(Symbol { length: length.to_u16(), distance: distance.to_u16() })
+        let stop = std.num.min(at + length, end - MIN_MATCH + 1)
+        if stop > at + 1 { let _ = z.insert(at + 1, stop) }
+        at += length
+    }
+    symbols
+}
+
+priv fn GzipStream.longest_match(
+    z: GzipStream,
+    first: u64,
+    at: u64,
+    end: u64,
+    mut length: u64,
+    mut distance: u64,
+) {
+    let data = z.data.view_of()
+    let limit = std.num.min(MAX_MATCH, end - at)
+    let offset = z.base + at
+    let step = first
+    let back: u64 = 0
+    for _ in 0..CHAIN {
+        back += step
+        if step == 0 || back > MAX_DISTANCE { return }
+        let from = at - back
+        if data[from + length] == data[at + length] {
+            let common = std.bytes.common_prefix_len(data[from..from + limit], data[at..at + limit])
+            if common > length {
+                length = common
+                distance = back
+                if length == limit { return }
+            }
+        }
+        step = z.earlier[(offset - back) & (WINDOW - 1)].to_u64()
+    }
+}
+
+/// Appends the low `count` bits of `value`.
+@inline
+priv fn GzipStream.put(mut z: GzipStream, value: u64, count: u64, mut out: std.bytes.Bytes) {
+    z.bits |= value << z.bit_count
+    z.bit_count += count
+    if z.bit_count >= 32 {
+        out.push_u32_le((z.bits & 0xFFFF_FFFF).to_u32())
+        z.bits >>= 32
+        z.bit_count -= 32
+    }
+}
+
+/// Fills the last byte with zero bits.
+priv fn GzipStream.align(mut z: GzipStream, mut out: std.bytes.Bytes) {
+    while z.bit_count > 0 {
+        out.push_byte((z.bits & 0xFF).to_u8())
+        z.bits >>= 8
+        z.bit_count -= std.num.min(z.bit_count, 8)
+    }
+    z.bits = 0
+}
+
+/// Writes the input from `start` of `data` as the smallest of a stored, a fixed
+/// and a dynamic block (RFC 1951 3.2.3).
+priv fn GzipStream.write_block(
+    mut z: GzipStream,
+    symbols: [Symbol],
+    start: u64,
+    last: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let literal_counts: Vec<u32> = Vec.filled(LITERAL_CODES, 0)
+    let distance_counts: Vec<u32> = Vec.filled(DISTANCE_CODES, 0)
+    let extra: u64 = 0
+    literal_counts[END_OF_BLOCK] = 1
+    for s in symbols {
+        if s.distance == 0 {
+            literal_counts[s.length.to_u64()] += 1
+            continue
+        }
+        let l = length_code(s.length)
+        let d = distance_code(s.distance)
+        literal_counts[END_OF_BLOCK + 1 + l] += 1
+        distance_counts[d] += 1
+        extra += (std.compress.deflate.LENGTH_EXTRA[l] + std.compress.deflate.DIST_EXTRA[d]).to_u64()
+    }
+    let final_bit: u64 = if last { 1 } else { 0 }
+    let literals = PrefixCode.for_counts(literal_counts, CODE_LIMIT)
+    let distances = PrefixCode.for_counts(distance_counts, CODE_LIMIT)
+    let lengths = CodeLengths.new(literals.lengths, distances.lengths)
+    let dynamic = lengths.cost() + literals.cost(literal_counts) + distances.cost(distance_counts) + extra
+    let fixed_literals = PrefixCode.fixed_literals()
+    let fixed_distances = PrefixCode.from_lengths(Vec.filled(DISTANCE_CODES, 5))
+    let fixed = fixed_literals.cost(literal_counts) + fixed_distances.cost(distance_counts) + extra
+    let size = z.data.len() - start
+    let stored = (size + (size / STORED_LIMIT + 1) * 5) * 8
+    if stored < dynamic && stored < fixed {
+        z.write_stored(start, last, mut out)
+    } else if fixed <= dynamic {
+        z.put(final_bit | (1 << 1), 3, mut out)
+        z.write_symbols(symbols, fixed_literals, fixed_distances, mut out)
+    } else {
+        z.put(final_bit | (2 << 1), 3, mut out)
+        z.write_lengths(lengths, mut out)
+        z.write_symbols(symbols, literals, distances, mut out)
+    }
+}
+
+priv fn GzipStream.write_stored(mut z: GzipStream, start: u64, last: bool, mut out: std.bytes.Bytes) {
+    let at = start
+    loop {
+        let stop = std.num.min(at + STORED_LIMIT, z.data.len())
+        let ends = stop == z.data.len()
+        z.put(if last && ends { 1 } else { 0 }, 3, mut out)
+        z.align(mut out)
+        let size = (stop - at).to_u16()
+        out.push_u16_le(size)
+        out.push_u16_le(size ^ 0xFFFF)
+        out.push_bytes(z.data.view_range(at, stop))
+        if ends { return }
+        at = stop
+    }
+}
+
+priv fn GzipStream.write_symbols(
+    mut z: GzipStream,
+    symbols: [Symbol],
+    literals: PrefixCode,
+    distances: PrefixCode,
+    mut out: std.bytes.Bytes,
+) {
+    for s in symbols {
+        if s.distance == 0 {
+            z.put_code(literals, s.length.to_u64(), mut out)
+            continue
+        }
+        let l = length_code(s.length)
+        z.put_code(literals, END_OF_BLOCK + 1 + l, mut out)
+        let length_base = std.compress.deflate.LENGTH_BASE[l]
+        z.put((s.length - length_base).to_u64(), std.compress.deflate.LENGTH_EXTRA[l].to_u64(), mut out)
+        let d = distance_code(s.distance)
+        z.put_code(distances, d, mut out)
+        let distance_base = std.compress.deflate.DIST_BASE[d]
+        z.put((s.distance - distance_base).to_u64(), std.compress.deflate.DIST_EXTRA[d].to_u64(), mut out)
+    }
+    z.put_code(literals, END_OF_BLOCK, mut out)
+}
+
+@inline
+priv fn GzipStream.put_code(mut z: GzipStream, code: PrefixCode, symbol: u64, mut out: std.bytes.Bytes) {
+    z.put(code.bits[symbol].to_u64(), code.lengths[symbol].to_u64(), mut out)
+}
+
+/// The place in the length tables of a match length (RFC 1951 3.2.5).
+priv fn length_code(length: u16) -> u64 {
+    if length == MAX_MATCH.to_u16() { return 28 }
+    let n = length - 3
+    if n < 8 { return n.to_u64() }
+    let log = 15 - n.leading_zeros().to_u64()
+    4 * (log - 1) + ((n.to_u64() >> (log - 2)) & 3)
+}
+
+/// The distance code of a match distance (RFC 1951 3.2.5).
+priv fn distance_code(distance: u16) -> u64 {
+    if distance <= 4 { return distance.to_u64() - 1 }
+    let log = 15 - (distance - 1).leading_zeros().to_u64()
+    2 * log + (((distance - 1).to_u64() >> (log - 1)) & 1)
+}
+
+/// A canonical prefix code (RFC 1951 3.2.2).
+priv struct PrefixCode {
+    lengths: Vec<u8>
+    /// The code of each symbol, first bit lowest.
+    bits: Vec<u32>
+}
+
+priv fn PrefixCode.from_lengths(move lengths: Vec<u8>) -> PrefixCode {
+    let next: Vec<u32> = Vec.filled(CODE_LIMIT + 2, 0)
+    for l in lengths { if l != 0 { next[l.to_u64() + 1] += 1 } }
+    for l in 1..next.len() { next[l] = (next[l] + next[l - 1]) << 1 }
+    let bits: Vec<u32> = Vec.with_capacity(lengths.len())
+    for l in lengths {
+        if l == 0 {
+            bits.push(0)
+            continue
+        }
+        bits.push(std.compress.deflate.reverse_bits(next[l.to_u64()], l.to_u64()))
+        next[l.to_u64()] += 1
+    }
+    PrefixCode { lengths: move lengths, bits: move bits }
+}
+
+/// RFC 1951 3.2.6.
+priv fn PrefixCode.fixed_literals() -> PrefixCode {
+    let lengths: Vec<u8> = Vec.filled(288, 8)
+    for i in 144..256 { lengths[i] = 9 }
+    for i in 256..280 { lengths[i] = 7 }
+    PrefixCode.from_lengths(move lengths)
+}
+
+/// The Huffman code of symbols that occur `counts` times, at most `limit` bits
+/// long. It has at least two symbols, as some decoders require.
+priv fn PrefixCode.for_counts(counts: [u32], limit: u64) -> PrefixCode {
+    let weights = counts.to_vec()
+    let used: u64 = 0
+    for w in weights { if w != 0 { used += 1 } }
+    for i in 0..2 {
+        if used < 2 && weights[i] == 0 {
+            weights[i] = 1
+            used += 1
+        }
+    }
+    loop {
+        let (lengths, longest) = huffman_lengths(weights)
+        if longest <= limit { return PrefixCode.from_lengths(move lengths) }
+        // Evening out the counts shortens the longest codes.
+        for i in 0..weights.len() { weights[i] = (weights[i] + 1) / 2 }
+    }
+}
+
+/// The Huffman code lengths of at least two used symbols, and the longest.
+priv fn huffman_lengths(weights: [u32]) -> (Vec<u8>, u64) {
+    let leaves = [(weights[i].to_u64() << 16) | i for i in 0..weights.len() if weights[i] != 0]
+    leaves.sort_u64()
+    let count = leaves.len()
+    // The leaves by weight, then the inner nodes, which are made by weight too.
+    let nodes: Vec<u64> = Vec.with_capacity(2 * count)
+    for leaf in leaves { nodes.push(leaf >> 16) }
+    let parents: Vec<u64> = Vec.filled(2 * count - 1, 0)
+    let leaf: u64 = 0
+    let inner = count
+    while nodes.len() < 2 * count - 1 {
+        let weight: u64 = 0
+        for _ in 0..2 {
+            let takes_leaf = leaf < count && (inner >= nodes.len() || nodes[leaf] <= nodes[inner])
+            let child = if takes_leaf { leaf } else { inner }
+            if takes_leaf { leaf += 1 } else { inner += 1 }
+            weight += nodes[child]
+            parents[child] = nodes.len()
+        }
+        nodes.push(weight)
+    }
+    let depths: Vec<u64> = Vec.filled(nodes.len(), 0)
+    for i in 1..nodes.len() {
+        let node = nodes.len() - 1 - i
+        depths[node] = depths[parents[node]] + 1
+    }
+    let lengths: Vec<u8> = Vec.filled(weights.len(), 0)
+    // A capped length only shows that the code is too long.
+    for i in 0..count { lengths[leaves[i] & 0xFFFF] = std.num.min(depths[i], CODE_LIMIT).to_u8() }
+    (lengths, depths[0])
+}
+
+/// The bits that `counts` symbols take.
+priv fn PrefixCode.cost(c: PrefixCode, counts: [u32]) -> u64 {
+    let total: u64 = 0
+    for i in 0..counts.len() { total += counts[i].to_u64() * c.lengths[i].to_u64() }
+    total
+}
+
+/// The code lengths of a dynamic block, run-length encoded (RFC 1951 3.2.7).
+priv struct CodeLengths {
+    literals: u64
+    distances: u64
+    /// Symbols of the code length alphabet with their extra bits.
+    runs: Vec<(u8, u8)>
+    code: PrefixCode
+    /// Code length codes sent.
+    codes: u64
+}
+
+priv fn CodeLengths.new(literals: [u8], distances: [u8]) -> CodeLengths {
+    let literal_count = literals.len()
+    while literal_count > END_OF_BLOCK + 1 && literals[literal_count - 1] == 0 { literal_count -= 1 }
+    let distance_count = distances.len()
+    while distance_count > 1 && distances[distance_count - 1] == 0 { distance_count -= 1 }
+    let all: Vec<u8> = literals[..literal_count].to_vec()
+    all.append_copy(distances[..distance_count].to_vec())
+    let runs: Vec<(u8, u8)> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let value = all[at]
+        let run: u64 = 1
+        while at + run < all.len() && all[at + run] == value { run += 1 }
+        at += run
+        if value != 0 {
+            runs.push((value, 0))
+            run -= 1
+        }
+        while run >= 3 {
+            let most: u64 = if value != 0 { 6 } else if run > 10 { 138 } else { 10 }
+            let part = std.num.min(run, most)
+            if value != 0 { runs.push((16, (part - 3).to_u8())) }
+            else if part > 10 { runs.push((18, (part - 11).to_u8())) }
+            else { runs.push((17, (part - 3).to_u8())) }
+            run -= part
+        }
+        for _ in 0..run { runs.push((value, 0)) }
+    }
+    let counts: Vec<u32> = Vec.filled(std.compress.deflate.CL_ORDER.len(), 0)
+    for (symbol, _) in runs { counts[symbol.to_u64()] += 1 }
+    let code = PrefixCode.for_counts(counts, LENGTH_CODE_LIMIT)
+    let codes = std.compress.deflate.CL_ORDER.len()
+    while codes > 4 && code.lengths[std.compress.deflate.CL_ORDER[codes - 1].to_u64()] == 0 { codes -= 1 }
+    CodeLengths { literals: literal_count, distances: distance_count, runs, code, codes }
+}
+
+priv fn run_extra(symbol: u8) -> u64 {
+    match symbol {
+        16 => 2,
+        17 => 3,
+        18 => 7,
+        _ => 0,
+    }
+}
+
+priv fn CodeLengths.cost(c: CodeLengths) -> u64 {
+    let total = 14 + 3 * c.codes
+    for (symbol, _) in c.runs { total += c.code.lengths[symbol.to_u64()].to_u64() + run_extra(symbol) }
+    total
+}
+
+priv fn GzipStream.write_lengths(mut z: GzipStream, c: CodeLengths, mut out: std.bytes.Bytes) {
+    z.put(c.literals - END_OF_BLOCK - 1, 5, mut out)
+    z.put(c.distances - 1, 5, mut out)
+    z.put(c.codes - 4, 4, mut out)
+    for i in 0..c.codes {
+        z.put(c.code.lengths[std.compress.deflate.CL_ORDER[i].to_u64()].to_u64(), 3, mut out)
+    }
+    for (symbol, extra) in c.runs {
+        z.put_code(c.code, symbol.to_u64(), mut out)
+        z.put(extra.to_u64(), run_extra(symbol), mut out)
+    }
+}

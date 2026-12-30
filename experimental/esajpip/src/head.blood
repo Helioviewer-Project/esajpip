@@ -1,0 +1,237 @@
+/// Request heads (RFC 9112), read a line at a time within fixed limits. Only
+/// HTTP/1.1 `GET` requests are recognized.
+namespace esajpip
+
+/// The request line with its line end and an empty line before it, and the header
+/// section with its blank line.
+priv const LINE_LIMIT: u64 = 2048
+priv const HEADERS_LIMIT: u64 = 4096
+priv const METHOD: str = "GET "
+priv const VERSION: str = " HTTP/1.1"
+
+pub struct Head {
+    pub target: Vec<u8> = []
+    pub gzip: bool = false
+    /// Whether the client asks to close the connection after the response.
+    pub close: bool = false
+    /// Whether the request has a body, which none may.
+    pub body: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum HeadStatus { Partial, Complete, Malformed, TooLarge }
+
+pub struct HeadReader {
+    /// Received bytes, from the start of the head being read.
+    priv input: std.bytes.Bytes
+    /// The start of the request line, after at most one empty line.
+    priv start: u64
+    /// The start of the line being read, and what of it has no line end.
+    priv line: u64
+    priv searched: u64
+    /// The start of the header section, 0 while reading the request line.
+    priv section: u64
+    priv head: Head
+    priv hosts: u64
+    priv lengths: u64
+    priv recognized: bool
+}
+
+pub fn HeadReader.new() -> HeadReader {
+    HeadReader {
+        input: std.bytes.Bytes.new(),
+        start: 0,
+        line: 0,
+        searched: 0,
+        section: 0,
+        head: Head {},
+        hosts: 0,
+        lengths: 0,
+        recognized: false,
+    }
+}
+
+/// Whether the request line is that of a JPIP request, even if it is too long,
+/// as long as its version is within the limit.
+pub fn HeadReader.is_recognized(r: HeadReader) -> bool { r.recognized }
+
+/// Whether the bytes read so far may begin a JPIP request.
+pub fn HeadReader.is_plausible(r: HeadReader) -> bool {
+    let text = r.input.view_range(r.start, r.input.len())
+    if r.start == 0 && text.eq("\r") { return true }
+    text.starts_with(METHOD) || (text.len() < METHOD.len() && text.eq(METHOD[..text.len()]))
+}
+
+/// The target, or nothing before it is read or if the limit cuts it.
+pub fn HeadReader.target(r: HeadReader) -> [u8] { r.head.target.view_of() }
+
+/// Takes a complete head. The bytes after it start the next one.
+pub fn HeadReader.take(mut r: HeadReader) -> Head {
+    let next = HeadReader.new()
+    next.input.push_bytes(r.input.view_range(r.line, r.input.len()))
+    std.mem.replace(mut r, move next).head
+}
+
+/// How many bytes `input` may take after a partial head, which is at least one.
+/// With them it holds no more than `LINE_LIMIT + HEADERS_LIMIT` bytes.
+pub fn HeadReader.room(r: HeadReader) -> u64 {
+    if r.section == 0 { LINE_LIMIT - r.input.len() } else { r.section + HEADERS_LIMIT - r.input.len() }
+}
+
+/// Reads on through the bytes added to `input`.
+pub fn HeadReader.advance(mut r: HeadReader) -> HeadStatus {
+    loop {
+        let end = r.input.view_of().find_byte(r.searched, r.input.len(), '\n')
+        let received = std.num.min(end + 1, r.input.len())
+        if r.section == 0 {
+            if received > LINE_LIMIT || (end == received && received == LINE_LIMIT) {
+                // What follows the limit has no say, as it may not be there yet.
+                let line = r.input.view_range(r.start, LINE_LIMIT)
+                r.head.target = whole_target_of(line).to_vec()
+                r.recognized = is_current(line, r.head.target.len()) && jpip.routes(r.head.target)
+                return .TooLarge
+            }
+        } else {
+            let length = received - r.section
+            // The blank line does not fit any more.
+            if length > HEADERS_LIMIT || (end == received && length == HEADERS_LIMIT) { return .TooLarge }
+        }
+        if end == received {
+            r.searched = end
+            return .Partial
+        }
+        let start = r.line
+        r.line = received
+        r.searched = received
+        if end == start || r.input.byte(end - 1) != '\r' { return .Malformed }
+        let line = r.input.view_range(start, end - 1)
+        if r.section == 0 {
+            // RFC 9112 2.2.
+            if line.is_empty() && start == 0 {
+                r.start = received
+                continue
+            }
+            r.section = received
+            let target = target_of(line)
+            r.head.target = target.to_vec()
+            if target.is_empty() || !line.starts_with(METHOD) || !line.ends_with(VERSION)
+                || line.len() != METHOD.len() + target.len() + VERSION.len() { return .Malformed }
+            r.recognized = jpip.routes(r.head.target)
+        } else if line.is_empty() {
+            return if r.hosts == 1 { .Complete } else { .Malformed }
+        } else if !read_header(line, mut r.head, mut r.hosts, mut r.lengths) { return .Malformed }
+    }
+}
+
+/// Whether an overlong request line, whose target has `length` bytes, is that of
+/// an HTTP/1.1 `GET`. It is not if the limit cuts its version.
+priv fn is_current(line: [u8], length: u64) -> bool {
+    let version: [u8] = "$VERSION\r\n"
+    if !line.starts_with(METHOD) { return false }
+    let rest = line[METHOD.len() + length..]
+    rest.len() >= VERSION.len() && version.starts_with(rest)
+}
+
+/// The target of a request line, up to the first byte that cannot be in one.
+/// It is empty if it has neither the origin nor the absolute form (RFC 9112 3.2).
+priv fn target_of(line: [u8]) -> [u8] {
+    let start = line.find_byte(0, line.len(), ' ') + 1
+    if start >= line.len() { return line[..0] }
+    let end = start
+    while end < line.len() && line[end] > ' ' && line[end] < 0x7F { end += 1 }
+    let scheme = start
+    while scheme < end && std.text.is_ascii_alpha(line[scheme]) { scheme += 1 }
+    let absolute = scheme > start && line[scheme..end].starts_with("://")
+    if line[start] == '/' || absolute { return line[start..end] }
+    line[..0]
+}
+
+/// The target of an overlong request line, or nothing if no space ends it within
+/// the limit: the last value of a field counts, and that may be cut or missing.
+priv fn whole_target_of(line: [u8]) -> [u8] {
+    let target = target_of(line)
+    let end = line.find_byte(0, line.len(), ' ') + 1 + target.len()
+    if end < line.len() && line[end] == ' ' { target } else { line[..0] }
+}
+
+/// Applies a header line, or returns `false` if it is malformed.
+priv fn read_header(line: [u8], mut head: Head, mut hosts: u64, mut lengths: u64) -> bool {
+    let colon = line.find_byte(0, line.len(), ':')
+    if colon == 0 || colon == line.len() { return false }
+    for c in line[..colon] { if !is_token_byte(c) { return false } }
+    for c in line[colon + 1..] { if (c < ' ' && c != '\t') || c == 0x7F { return false } }
+    let value = std.bytes.trim_ascii(line[colon + 1..])
+    if is_name(line[..colon], "host") {
+        hosts += 1
+        return !value.is_empty()
+    }
+    if is_name(line[..colon], "connection") {
+        if has_token(value, "close") { head.close = true }
+    } else if is_name(line[..colon], "accept-encoding") {
+        if accepts_gzip(value) { head.gzip = true }
+    } else if is_name(line[..colon], "transfer-encoding") {
+        head.body = true
+    } else if is_name(line[..colon], "content-length") {
+        lengths += 1
+        if lengths != 1 || value.is_empty() { return false }
+        let zero = true
+        for c in value {
+            if !std.text.is_ascii_digit(c) { return false }
+            if c != '0' { zero = false }
+        }
+        if zero { return value.len() == 1 }
+        head.body = true
+    }
+    true
+}
+
+/// Whether `c` may be in a token (RFC 9110 5.6.2).
+priv fn is_token_byte(c: u8) -> bool {
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => std.text.is_ascii_alnum(c),
+    }
+}
+
+priv fn is_name(text: [u8], name: str) -> bool {
+    text.len() == name.len() && std.bytes.eq_ignore_ascii_case(text, 0, text.len(), name)
+}
+
+/// The trimmed item at `at` of a list, moving `at` to the next one.
+priv fn next_item(text: [u8], mut at: u64, separator: u8) -> Option<[u8]> {
+    if at >= text.len() { return .None }
+    let end = text.find_byte(at, text.len(), separator)
+    let item = std.bytes.trim_ascii(text[at..end])
+    at = end + 1
+    .Some(item)
+}
+
+priv fn has_token(list: [u8], token: str) -> bool {
+    let at: u64 = 0
+    while next_item(list, mut at, ',') is .Some(item) { if is_name(item, token) { return true } }
+    false
+}
+
+/// Whether a list of codings has gzip with a weight other than 0 (RFC 9110 12.5.3).
+priv fn accepts_gzip(list: [u8]) -> bool {
+    let at: u64 = 0
+    while next_item(list, mut at, ',') is .Some(coding) {
+        let next: u64 = 0
+        let name = next_item(coding, mut next, ';') ?? continue
+        if is_name(name, "gzip") && !is_weightless(coding[std.num.min(next, coding.len())..]) { return true }
+    }
+    false
+}
+
+/// Whether `parameters` has a weight of 0.
+priv fn is_weightless(parameters: [u8]) -> bool {
+    let at: u64 = 0
+    while next_item(parameters, mut at, ';') is .Some(parameter) {
+        let equals = parameter.find_byte(0, parameter.len(), '=')
+        if equals == parameter.len() || !is_name(std.bytes.trim_ascii(parameter[..equals]), "q") { continue }
+        let zero = equals + 1 < parameter.len()
+        for c in std.bytes.trim_ascii(parameter[equals + 1..]) { if c != '0' && c != '.' { zero = false } }
+        if zero { return true }
+    }
+    false
+}

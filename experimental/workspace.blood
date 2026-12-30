@@ -1,5 +1,6 @@
 Workspace {
     members: [
+        "esajpip",
         "j2k_wire",
         "jpip",
     ]

@@ -1,0 +1,146 @@
+namespace esajpip
+
+/// A connected pair of sockets, and the queue of a control thread.
+priv linear struct Bench {
+    client: std.os.Fd
+    poller: std.sys.Poller
+    events: std.sync.Channel<Event>
+    control: EventPort
+}
+
+priv const BENCH: Settings = Settings { timeout_ns: SECOND_NS, chunk: 4096 }
+priv const REQUEST: str = "GET /a.jp2?cnew=http HTTP/1.1\r\nHost: x\r\n\r\n"
+
+/// A bench whose client has sent `request`, and the other socket.
+priv fn Bench.open(request: str) -> (Bench, std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, request)?
+    let socket = std.sys.Net.accept_nonblocking(listener)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    await_bytes(socket, request.len())?
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let events = std.sync.Channel.unbounded<Event>()
+    let control = EventPort.new(events.sink(), move waker)
+    (Bench { client: move client, poller: move poller, events: move events, control: move control }, move socket)
+}
+
+/// Waits until a socket has `count` bytes.
+priv fn await_bytes(socket: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while std.sys.Net.readable(socket)? < count {}
+}
+
+priv fn Bench.close(move b: Bench) needs { std.sys.Net, std.sys.Poll } {
+    let Bench { client, poller, events, control } = move b
+    std.sys.Net.close_quiet(move client)
+    control.release()
+    events.close_drain { move event => event.discard() }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// The kind of the next event.
+priv fn Bench.next(b: Bench) -> str {
+    match move b.events.try_recv() {
+        .Err(_) => "none",
+        .Ok(event) => match move event {
+            .Request => "request",
+            .Blocked => "blocked",
+            .Closed => "closed",
+            .Declined { channel, session } => {
+                session.close()
+                "declined $channel"
+            }
+            other => {
+                other.discard()
+                "other"
+            }
+        },
+    }
+}
+
+test "a deadline comes before a socket that is ready in the same batch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        let (bench, socket) = Bench.open(REQUEST)?
+        defer bench.close()
+        errdefer std.sys.Net.close_quiet(move socket)
+        let (worker, port) = Worker.open(bench.control, BENCH)?
+        defer worker.close()
+        defer port.release()
+        worker.accept(7, move socket, std.sys.Clock.now() + 20_000_000)
+        std.sys.Clock.Test.advance(std.time.millis(40))
+        let batch: Vec<std.sys.PollEvent> = []
+        worker.look(mut batch)
+        let ready = false
+        let due = false
+        for event in batch {
+            if event.token.timer_slot() == .Some(7) { due = true }
+            if event.token.raw == 7 && event.readable { ready = true }
+        }
+        assert ready && due
+        assert bench.next() == "closed" && worker.connections[7].is_empty_linear()
+    }
+}
+
+test "a request that is read after its deadline is not taken" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Test } {
+        for (left, turn, event) in [(0u64, Turn.Abort, "none"), (SECOND_NS, .Rest, "request")] {
+            let (bench, socket) = Bench.open(REQUEST)?
+            defer bench.close()
+            let c = Connection.new(0, move socket, std.sys.Clock.now() + left)
+            defer c.close(bench.control, false)
+            assert c.run(bench.control, BENCH) == turn
+            assert bench.next() == event
+        }
+    }
+}
+
+test "a connection holds no more of a head than its limits" {
+    provide { std.sys.Host } {
+        let line = longest_line()
+        for (text, kept, turn, event) in [
+            ("$line${headers_of(HEADERS_LIMIT)}", 0u64, Turn.Rest, "request"),
+            ("$line${headers_of(HEADERS_LIMIT + 1)}", LINE_LIMIT + HEADERS_LIMIT, .Rest, "other"),
+            ("$line${headers_of(3 * HEADERS_LIMIT)}", LINE_LIMIT + HEADERS_LIMIT, .Rest, "other"),
+            // The limit cuts the version.
+            (line.replace("pad=", "pad=${"a".repeat(HEADERS_LIMIT)}"), LINE_LIMIT, .Abort, "none"),
+        ] {
+            let (bench, socket) = Bench.open(text)?
+            defer bench.close()
+            let c = Connection.new(0, move socket, std.sys.Clock.now() + 10 * SECOND_NS)
+            defer c.close(bench.control, false)
+            // A complete head leaves the reader, and an overlong one stays.
+            assert c.run(bench.control, BENCH) == turn
+            assert c.reader.input.len() == kept
+            assert bench.next() == event
+        }
+    }
+}
+
+test "an unexpected response goes back to its channel" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("esajpip-loan")?
+        defer directory.close() ?? ()
+        let path = "${directory.path()}/image.jp2"
+        std.sys.Fs.write(path, image(10))?
+        let (bench, socket) = Bench.open(REQUEST)?
+        defer bench.close()
+        let c = Connection.new(0, move socket, std.sys.Clock.now() + SECOND_NS)
+        defer c.close(bench.control, false)
+        let loan = Loan {
+            channel: 5,
+            session: jpip.Session.open(std.path.OsPath.from_str(path))?,
+            view: jpip.View {},
+            ends: false,
+            head: std.bytes.Bytes.new(),
+            optional: "",
+            gzip: false,
+            close: false,
+        }
+        c.respond(move loan, bench.control)
+        assert c.phase is .Reading && c.response.is_none() && bench.next() == "declined 5"
+    }
+}

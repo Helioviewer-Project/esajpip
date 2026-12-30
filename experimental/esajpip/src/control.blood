@@ -1,0 +1,695 @@
+/// The control thread. It alone knows the connections and the channels: it
+/// admits them, gives each request to its channel and ends them. It neither
+/// reads nor writes a connected socket, and it opens no image.
+namespace esajpip
+
+priv const ACCEPT_RETRY_NS: u64 = 100_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+/// Connections accepted before other events have a turn.
+priv const ACCEPT_BURST: u64 = 64
+priv const LISTEN_BACKLOG: i32 = 1024
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
+priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }
+/// The timer slots: accepting again, then the idle time of each channel.
+priv const ACCEPT_TIMER: u64 = 0
+priv const CHANNEL_TIMERS: u64 = 1
+priv const REQUEST_TIMED_OUT: str = "JPIP channel request timed out"
+priv const CREATION_TIMED_OUT: str = "JPIP channel creation timed out"
+
+@derive(Copy)
+priv struct Client {
+    number: u64
+    worker: u64
+    /// The channel of its request.
+    channel: Option<u64>
+}
+
+/// A request on a channel, from its routing to the end of its response.
+priv struct Exchange {
+    /// `.None` once the connection has closed.
+    client: Option<u64>
+    request: jpip.Request
+    gzip: bool
+    close: bool
+}
+
+@derive(Copy, Eq)
+priv enum ChannelPhase { Opening, Open, Ending }
+
+priv struct ChannelEntry {
+    id: str
+    number: u64
+    phase: ChannelPhase
+    /// Whether a connection generates the response of `active`.
+    responding: bool
+    active: Option<Exchange>
+    waiting: Option<Exchange>
+}
+
+/// The other threads, and how to reach them.
+priv linear struct Crew {
+    workers: Vec<CommandPort>
+    openers: Vec<std.sync.Sink<OpenJob>>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+pub linear struct Control {
+    priv config: Config
+    priv log: Log
+    priv poller: std.sys.Poller
+    priv events: std.sync.Channel<Event>
+    priv timers: std.sys.TimerHeap
+    /// `.None` once the server stops.
+    priv listener: Option<std.os.Fd>
+    priv crew: Crew
+    /// The number of connections of each worker.
+    priv loads: Vec<u64>
+    priv idle_openers: Vec<u64>
+    /// Images that no thread opens yet.
+    priv unopened: std.VecDeque<OpenJob>
+    priv clients: Vec<Client>
+    priv free_clients: Vec<u64>
+    priv accepted: u64
+    priv channels: Vec<ChannelEntry>
+    /// The state of each channel while nothing uses it.
+    priv sessions: Vec<Option<jpip.Session>>
+    priv free_channels: Vec<u64>
+    priv created: u64
+    /// The places of the channels by their identifiers. Clients choose what is
+    /// looked up in it.
+    priv ids: std.SecureMap<str, u64>
+}
+
+/// Listens at `address` and starts the other threads.
+pub fn Control.open(
+    move config: Config,
+    address: std.sys.SocketAddr,
+    signals: std.sys.SignalWatcher,
+    move log: Log,
+) -> Control needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Threads,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    errdefer log.release()
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let options = std.sys.ListenOptions { reuse_addr: true, backlog: LISTEN_BACKLOG }
+    let listener = std.sys.Net.listen(address, options)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, readable)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS, readable)?
+    }
+    let events = std.sync.Channel.unbounded<Event>()
+    errdefer events.close_drain { move event => event.discard() }
+    let port = EventPort.new(events.sink(), poller.waker(std.sys.WAKE_TOKEN)?)
+    defer port.release()
+    let settings = Settings {
+        timeout_ns: config.timeout * SECOND_NS,
+        chunk: config.chunk,
+    }
+    let crew = Crew { workers: Vec.new_linear(), openers: Vec.new_linear(), threads: Vec.new_linear() }
+    errdefer crew.dismiss()
+    // Responses are processor work.
+    let workers = std.tasks.Tasks.width()
+    for i in 0..workers { crew.add_worker(i, port, settings)? }
+    for i in 0..OPENERS { crew.add_opener(i, port)? }
+    Control {
+        config,
+        log: move log,
+        poller: move poller,
+        events: move events,
+        timers: std.sys.TimerHeap.new(),
+        listener: .Some(move listener),
+        crew: move crew,
+        loads: Vec.filled(workers, 0),
+        idle_openers: Vec.from_fn(OPENERS) { i => i },
+        unopened: std.VecDeque.new(),
+        clients: [],
+        free_clients: [],
+        accepted: 0,
+        channels: [],
+        sessions: Vec.new_linear(),
+        free_channels: [],
+        created: 0,
+        ids,
+    }
+}
+
+priv fn Crew.add_worker(mut w: Crew, index: u64, control: EventPort, settings: Settings) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Threads,
+} fails { std.sys.IoError } {
+    let (worker, port) = Worker.open(control, settings)?
+    let options = std.sys.Thread.Options { name: .Some("io-$index") }
+    w.workers.push_linear(move port)
+    match move std.sys.Thread.spawn(move worker, options, { move worker => worker.run() }) {
+        .Ok(thread) => w.threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.close()
+            fail error
+        }
+    }
+}
+
+priv fn Crew.add_opener(mut w: Crew, index: u64, control: EventPort) needs {
+    std.sys.Fs, std.sys.Threads,
+} fails { std.sys.IoError } {
+    let jobs = std.sync.Channel.unbounded<OpenJob>()
+    let options = std.sys.Thread.Options { name: .Some("open-$index") }
+    w.openers.push_linear(jobs.sink())
+    let opener = Opener { index, jobs: move jobs, control: control.share() }
+    match move std.sys.Thread.spawn(move opener, options, { move opener => opener.run() }) {
+        .Ok(thread) => w.threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.close()
+            fail error
+        }
+    }
+}
+
+/// Stops the threads and waits for them.
+priv fn Crew.dismiss(move w: Crew) needs { std.sys.Net } {
+    let Crew { workers, openers, threads } = move w
+    workers.drain_with { move port =>
+        port.send(.Stop)
+        port.release()
+    }
+    openers.drain_with { move jobs => jobs.release() }
+    threads.drain_with { move thread => thread.join() }
+}
+
+/// Serves until a signal, then until every connection and channel is closed.
+pub fn Control.run(mut c: Control, signals: std.sys.SignalWatcher) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+} fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        c.take_events()
+        if c.listener.is_none() && c.clients.len() == c.free_clients.len() && c.ids.is_empty() { return }
+        std.sys.Poll.wait_timers(mut c.poller, mut c.timers, mut ready, .None)?
+        for event in ready {
+            if event.token == SIGNALS {
+                if std.sys.Signals.try_recv(signals)?.is_some() { c.stop() }
+            } else if event.token == LISTENER { c.accept() }
+            else if event.token.timer_slot() is .Some(slot) && c.timers.take_fired(slot) { c.take_timer(slot) }
+        }
+    }
+}
+
+/// Ends every connection and channel.
+priv fn Control.stop(mut c: Control) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    match move c.listener.take() {
+        .None => return,
+        .Some(listener) => {
+            std.sys.Poll.deregister_fd(mut c.poller, listener.borrow()) ?? ()
+            std.sys.Net.close_quiet(move listener)
+        }
+    }
+    c.timers.set(ACCEPT_TIMER, .None)
+    c.log.note("Server stopping")
+    for client in 0..c.clients.len() { if c.clients[client].number != 0 { c.abort(client) } }
+    let channels = c.ids.values()
+    for channel in channels { c.end(channel) }
+}
+
+/// Closes what `run` leaves, and waits for the other threads.
+pub fn Control.close(move c: Control) needs { std.sys.Net, std.sys.Poll } {
+    let Control { log, poller, events, listener, crew, sessions, .. } = move c
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    crew.dismiss()
+    events.close_drain { move event => event.discard() }
+    sessions.drain_with { move slot =>
+        if move slot is .Some(session) { session.close() }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    log.release()
+}
+
+/// Logs a message with `quoted` in it, escaped.
+priv fn Control.note_quoted(mut c: Control, before: str, quoted: [u8], after: str) needs { std.sys.Clock } {
+    let message = std.bytes.Bytes.new()
+    message.push_str(before)
+    push_escaped(mut message, quoted)
+    message.push_str(after)
+    c.log.write(move message)
+}
+
+/// Carries out the events received.
+pub fn Control.take_events(mut c: Control) needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    while c.next_event() is .Some(event) { c.take_event(move event) }
+}
+
+priv fn Control.next_event(c: Control) -> Option<Event> {
+    match move c.events.try_recv() {
+        .Ok(event) => .Some(move event),
+        .Err(_) => .None,
+    }
+}
+
+priv fn Control.take_timer(mut c: Control, slot: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if slot == ACCEPT_TIMER { c.listen_again() } else {
+        let channel = slot - CHANNEL_TIMERS
+        c.log.note("The channel ${c.channels[channel].number} timed out")
+        c.end(channel)
+    }
+}
+
+priv fn Control.listen_again(mut c: Control) needs { std.sys.Clock, std.sys.Poll } {
+    let .Some(listener) = c.listener else { return }
+    let readable = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut c.poller, listener.borrow(), LISTENER, readable)) is .Err(_) {
+        c.timers.set(ACCEPT_TIMER, .Some(std.sys.Clock.now() + ACCEPT_RETRY_NS))
+    }
+}
+
+priv fn Control.accept(mut c: Control) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    for _ in 0..ACCEPT_BURST {
+        let .Some(listener) = c.listener else { return }
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(socket) => c.admit(move socket),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    // Out of descriptors, most likely: do not spin on it.
+                    std.sys.Poll.deregister_fd(mut c.poller, listener.borrow()) ?? ()
+                    c.timers.set(ACCEPT_TIMER, .Some(std.sys.Clock.now() + ACCEPT_RETRY_NS))
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Gives a connection to the worker with the fewest.
+pub fn Control.admit(mut c: Control, move socket: std.os.Fd) needs { std.sys.Clock, std.sys.Net } {
+    c.accepted += 1
+    if c.clients.len() - c.free_clients.len() >= c.config.connections {
+        std.sys.Net.close_quiet(move socket)
+        return
+    }
+    let worker: u64 = 0
+    for i in 1..c.loads.len() { if c.loads[i] < c.loads[worker] { worker = i } }
+    c.loads[worker] += 1
+    let client = Client { number: c.accepted, worker, channel: .None }
+    let place = c.free_clients.pop() ?? c.clients.len()
+    if place == c.clients.len() { c.clients.push(client) } else { c.clients[place] = client }
+    c.log.note("Accepted connection [${c.accepted}]")
+    // The worker may take the command late.
+    let deadline = std.sys.Clock.now() + c.config.initial_timeout * SECOND_NS
+    c.crew.workers[worker].send(.Accept { connection: place, socket: move socket, deadline })
+}
+
+priv fn Control.command(c: Control, client: u64, move command: Command) needs { std.sys.Net } {
+    c.crew.workers[c.clients[client].worker].send(move command)
+}
+
+priv fn Control.abort(c: Control, client: u64) needs { std.sys.Net } {
+    c.command(client, .Abort { connection: client })
+}
+
+/// Answers a request with an error, which closes its connection.
+priv fn Control.refuse(c: Control, client: u64, route: jpip.Route, status: Status, message: [u8]) needs { std.sys.Net } {
+    let text = error_reply(status, optional_headers(route), message)
+    c.command(client, .Reply { connection: client, text, late: .None })
+}
+
+priv fn Control.take_event(mut c: Control, move event: Event) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Random,
+} {
+    match move event {
+        .Request { connection, head } => c.route(connection, head),
+        .Unreadable { connection, status, target } => {
+            let route = jpip.Request.parse(target).route
+            if status is .TooLarge {
+                c.refuse(connection, route, .HeadTooLarge, "HTTP request head is too large")
+            } else { c.refuse(connection, route, .BadRequest, "Invalid HTTP request head") }
+            c.end_named(route)
+        }
+        .Blocked { connection } => c.time_out(connection),
+        .Closed { connection } => c.forget(connection),
+        .Opened { channel, opener, session } => {
+            c.idle_openers.push(opener)
+            c.open_next()
+            c.keep(channel, move session)
+            c.opened(channel)
+        }
+        .Unopened { channel, opener, fault } => {
+            c.idle_openers.push(opener)
+            c.open_next()
+            c.not_opened(channel, fault)
+        }
+        .Returned { channel, session } => {
+            c.keep(channel, move session)
+            c.finish_response(channel)
+        }
+        .Declined { channel, session } => {
+            c.keep(channel, move session)
+            c.finish_declined(channel)
+        }
+        .Faulted { channel, text } => {
+            let before = "ERROR: A response of the channel ${c.channels[channel].number} failed: "
+            c.note_quoted(before, text.view_of(), "")
+        }
+        .Freed { channel } => {
+            c.begin_ending(channel)
+            c.detach_active(channel)
+            c.erase(channel)
+        }
+    }
+}
+
+/// Finds the channel of a request, or answers it.
+priv fn Control.route(mut c: Control, client: u64, head: Head) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Random,
+} {
+    let request = jpip.Request.parse(head.target)
+    let route = request.route
+    if request.fault is .Some(fault) {
+        let message = std.bytes.Bytes.new()
+        message.push_str("Bad request: ")
+        // The target may have the identifier of a channel, which gives access to it.
+        if c.config.log_requests {
+            push_escaped(mut message, head.target)
+            message.push_str(": ")
+        }
+        push_escaped(mut message, fault.view_of())
+        c.log.write(move message)
+        c.refuse(client, route, .BadRequest, fault.view_of())
+        if !route.cnew { c.end_named(route) }
+        return
+    }
+    if !route.cnew && !route.cid && !route.cclose { return c.abort(client) }
+    if head.body {
+        c.refuse(client, route, .BadRequest, "HTTP request bodies are not supported")
+        return c.end_named(route)
+    }
+    if c.config.log_requests { c.note_quoted("Request: ", head.target, "") }
+    if route.cnew { return c.create(client, move request, head) }
+    let .Some(channel) = c.named(route) else {
+        return c.refuse(client, route, .Unavailable, "JPIP channel does not exist")
+    }
+    if c.channels[channel].phase is .Ending {
+        return c.refuse(client, route, .Unavailable, "JPIP channel has ended")
+    }
+    let starts = c.channels[channel].active.is_none() && c.channels[channel].phase is .Open
+    if !starts && c.channels[channel].waiting.is_some() {
+        return c.refuse(client, route, .Unavailable, "JPIP channel is busy")
+    }
+    let exchange = Exchange { client: .Some(client), request, gzip: head.gzip, close: head.close }
+    c.clients[client].channel = .Some(channel)
+    if starts { c.start(channel, move exchange) } else { c.channels[channel].waiting = .Some(exchange) }
+}
+
+/// The channel that `cid` or `cclose` names.
+priv fn Control.named(c: Control, route: jpip.Route) -> Option<u64> {
+    if !route.cid && !route.cclose { return .None }
+    let id = (try std.text.from_utf8_slice(route.channel)).ok()?
+    c.ids.get_cloned_str(id)
+}
+
+priv fn Control.end_named(mut c: Control, route: jpip.Route) needs { std.sys.Net } {
+    if c.named(route) is .Some(channel) { c.end(channel) }
+}
+
+priv fn Control.create(mut c: Control, client: u64, move request: jpip.Request, head: Head) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Random,
+} {
+    if !request.route.http {
+        let message = "The requested JPIP channel transport is not supported"
+        return c.refuse(client, request.route, .NotImplemented, message)
+    }
+    if c.ids.len() >= c.config.channels {
+        return c.refuse(client, request.route, .Unavailable, "JPIP channel limit has been reached")
+    }
+    let random = std.sys.Random.bytes(16) catch {
+        e => {
+            c.log.note("ERROR: A secure JPIP channel ID can not be generated: $e")
+            return c.refuse(client, request.route, .InternalError, "Could not create JPIP channel")
+        }
+    }
+    let id = std.enc.hex_str(random)
+    if c.ids.contains_str(id) {
+        c.log.note("ERROR: The JPIP channel ID generated is in use")
+        return c.refuse(client, request.route, .InternalError, "Could not create JPIP channel")
+    }
+    let name = request.route.name().to_vec()
+    c.created += 1
+    let entry = ChannelEntry {
+        id: id.clone(),
+        number: c.created,
+        phase: .Opening,
+        responding: false,
+        active: .Some(Exchange { client: .Some(client), request, gzip: head.gzip, close: head.close }),
+        waiting: .None,
+    }
+    let channel = c.free_channels.pop() ?? c.channels.len()
+    if channel == c.channels.len() {
+        c.channels.push(entry)
+        c.sessions.push_linear(.None)
+    } else { c.channels[channel] = entry }
+    c.ids.insert(id, channel)
+    c.clients[client].channel = .Some(channel)
+    if image_path(c.config.images, name) is .Some(path) {
+        c.unopened.push_back(OpenJob { channel, path })
+        c.open_next()
+    } else {
+        c.note_quoted("ERROR: Invalid image file path: '", name, "'")
+        c.fail_unopened(channel, .NotFound, "The requested image path is invalid")
+    }
+}
+
+/// Gives images to idle open threads, the oldest first.
+priv fn Control.open_next(mut c: Control) {
+    while !c.idle_openers.is_empty() && c.unopened.pop_front() is .Some(job) {
+        let opener = c.idle_openers.pop() ?? return
+        // An open thread ends only after the control thread.
+        let _ = c.crew.openers[opener].try_send(job)
+    }
+}
+
+/// The file of `target` under `images`, if its path is valid.
+priv fn image_path(images: str, target: [u8]) -> Option<std.path.OsPath> {
+    if target.is_empty() || target.find_byte(0, target.len(), 0) < target.len() { return .None }
+    if has_parent_segment(target) { return .None }
+    let path = std.bytes.Bytes.new()
+    path.push_str(images)
+    path.push_bytes(if target[0] == '/' { target[1..] } else { target })
+    .Some(std.path.OsPath.from_owned_bytes(move path))
+}
+
+priv fn has_parent_segment(path: [u8]) -> bool {
+    let start: u64 = 0
+    while start <= path.len() {
+        let end = path.find_byte(start, path.len(), '/')
+        if path[start..end].eq("..") { return true }
+        start = end + 1
+    }
+    false
+}
+
+/// Takes the state of a channel back.
+priv fn Control.keep(mut c: Control, channel: u64, move session: jpip.Session) {
+    if move std.mem.replace(mut c.sessions[channel], .Some(move session)) is .Some(previous) {
+        previous.close()
+    }
+}
+
+/// The image of a channel is open.
+priv fn Control.opened(mut c: Control, channel: u64) needs { std.sys.Clock, std.sys.Net } {
+    if c.channels[channel].phase is .Ending { return c.discard(channel) }
+    c.channels[channel].phase = .Open
+    if c.channels[channel].active is .Some(active) {
+        let before = "The channel ${c.channels[channel].number} has been opened for the image '"
+        c.note_quoted(before, active.request.route.name(), "'")
+    }
+    c.respond(channel)
+}
+
+priv fn Control.not_opened(mut c: Control, channel: u64, fault: jpip.OpenFault) needs { std.sys.Clock, std.sys.Net } {
+    match fault {
+        .NotFound => c.fail_unopened(channel, .NotFound, "The requested image was not found"),
+        .Unsupported => c.fail_unopened(channel, .NotFound, "The requested image type is not supported"),
+        .Unreadable => c.fail_unopened(channel, .InternalError, "The requested image could not be read"),
+        .Invalid { path, reason, at } => {
+            c.note_quoted("ERROR: Cannot index '", path.view_of(), "': $reason at $at")
+            let message = "The requested image is not a valid supported JPEG 2000 source"
+            c.fail_unopened(channel, .NotFound, message)
+        }
+    }
+}
+
+/// Ends a channel without an image, unless it has ended before.
+priv fn Control.fail_unopened(mut c: Control, channel: u64, status: Status, message: str) needs { std.sys.Net } {
+    c.refuse_active(channel, status, message)
+    c.erase(channel)
+}
+
+/// Ends a channel that is opening, and answers its request. The timeout comes
+/// first, even if the control thread does not know of it yet.
+priv fn Control.refuse_active(mut c: Control, channel: u64, status: Status, message: str) needs { std.sys.Net } {
+    c.begin_ending(channel)
+    if c.channels[channel].active is .Some(active) && active.client is .Some(client) {
+        let optional = optional_headers(active.request.route)
+        c.command(client, .Reply {
+            connection: client,
+            text: error_reply(status, optional, message),
+            late: .Some(error_reply(.Unavailable, optional, CREATION_TIMED_OUT)),
+        })
+    }
+    c.detach_active(channel)
+}
+
+/// Starts a request on a channel that has none.
+priv fn Control.start(mut c: Control, channel: u64, move exchange: Exchange) needs { std.sys.Net } {
+    c.timers.set(CHANNEL_TIMERS + channel, .None)
+    c.channels[channel].active = .Some(exchange)
+    c.respond(channel)
+}
+
+/// Lends the state of a channel to the connection of its request. A `cclose` ends
+/// the channel only once its connection takes that.
+priv fn Control.respond(mut c: Control, channel: u64) needs { std.sys.Net } {
+    let .Some(active) = c.channels[channel].active else { return }
+    let .Some(client) = active.client else { return c.end(channel) }
+    let route = active.request.route
+    let gzip = route.metareq && active.gzip
+    let created: Option<str> = if route.cnew { .Some(c.channels[channel].id.clone()) } else { .None }
+    let options = StreamOptions { gzip, close: active.close }
+    let head = if route.cclose { closed_reply(route) } else { stream_head(route, created, options) }
+    if move c.sessions[channel].take() is .Some(session) {
+        c.channels[channel].responding = true
+        let loan = Loan {
+            channel,
+            session: move session,
+            view: active.request.view.clone(),
+            ends: route.cclose,
+            head,
+            optional: optional_headers(route),
+            gzip,
+            close: active.close,
+        }
+        c.command(client, .Respond { connection: client, loan: move loan })
+    }
+}
+
+/// The state of a channel is back after a response.
+priv fn Control.finish_response(mut c: Control, channel: u64) needs { std.sys.Clock, std.sys.Net } {
+    c.detach_active(channel)
+    if c.channels[channel].phase is .Ending { return c.discard(channel) }
+    if c.channels[channel].waiting.take() is .Some(exchange) {
+        c.start(channel, move exchange)
+    } else {
+        let due = std.sys.Clock.now() + c.config.timeout * SECOND_NS
+        c.timers.set(CHANNEL_TIMERS + channel, .Some(due))
+    }
+}
+
+/// The state of a channel is back unused. The active request gets its answer, if
+/// its client is there, and the channel goes on. Only a new channel ends, as no
+/// client has its identifier.
+priv fn Control.finish_declined(mut c: Control, channel: u64) needs { std.sys.Clock, std.sys.Net } {
+    if c.channels[channel].active is .Some(active) {
+        let route = active.request.route
+        if active.client is .Some(client) {
+            let message = if route.cnew { CREATION_TIMED_OUT } else { REQUEST_TIMED_OUT }
+            c.refuse(client, route, .Unavailable, message)
+        }
+        if route.cnew { c.begin_ending(channel) }
+    }
+    c.finish_response(channel)
+}
+
+/// Parts the active request of a channel from its connection.
+priv fn Control.detach_active(mut c: Control, channel: u64) {
+    c.channels[channel].responding = false
+    if c.channels[channel].active.take() is .Some(active)
+        && active.client is .Some(client) { c.clients[client].channel = .None }
+}
+
+/// Lets a channel take no more requests, and refuses the one that waits.
+priv fn Control.begin_ending(mut c: Control, channel: u64) needs { std.sys.Net } {
+    c.channels[channel].phase = .Ending
+    c.timers.set(CHANNEL_TIMERS + channel, .None)
+    if c.channels[channel].waiting.take() is .Some(waiting)
+        && waiting.client is .Some(client) {
+        c.clients[client].channel = .None
+        c.refuse(client, waiting.request.route, .Unavailable, "JPIP channel has ended")
+    }
+}
+
+/// Ends a channel, and aborts the connection of its active request.
+priv fn Control.end(mut c: Control, channel: u64) needs { std.sys.Net } {
+    if c.channels[channel].phase is .Ending { return }
+    c.begin_ending(channel)
+    if c.channels[channel].active is .Some(active) && active.client is .Some(client) { c.abort(client) }
+    // A response keeps its connection until the state is back.
+    if !c.channels[channel].responding { c.detach_active(channel) }
+    c.discard(channel)
+}
+
+/// Has a worker free the state of an ended channel, once nothing uses it.
+priv fn Control.discard(mut c: Control, channel: u64) needs { std.sys.Net } {
+    let cancelled = false
+    for _ in 0..c.unopened.len() {
+        if c.unopened.pop_front() is .Some(job) {
+            if job.channel == channel { cancelled = true } else { c.unopened.push_back(job) }
+        }
+    }
+    if cancelled { return c.erase(channel) }
+    if move c.sessions[channel].take() is .Some(session) {
+        let port = c.crew.workers[channel % c.crew.workers.len_linear()]
+        port.send(.Discard { channel, session: move session })
+    }
+}
+
+/// Forgets a channel whose state is freed.
+priv fn Control.erase(mut c: Control, channel: u64) {
+    c.ids.remove(c.channels[channel].id)
+    c.free_channels.push(channel)
+}
+
+/// A connection has waited in vain for the answer to its request.
+priv fn Control.time_out(mut c: Control, client: u64) needs { std.sys.Net } {
+    // Without a channel, an answer is on its way. If the state of the channel is,
+    // the connection declines it.
+    let .Some(channel) = c.clients[client].channel else { return }
+    if c.waits(channel, client) {
+        c.clients[client].channel = .None
+        if c.channels[channel].waiting.take() is .Some(waiting) {
+            c.refuse(client, waiting.request.route, .Unavailable, REQUEST_TIMED_OUT)
+        }
+    } else if c.channels[channel].phase is .Opening {
+        c.refuse_active(channel, .Unavailable, CREATION_TIMED_OUT)
+        c.discard(channel)
+    }
+}
+
+/// Whether the request that waits for `channel` is from `client`.
+priv fn Control.waits(c: Control, channel: u64, client: u64) -> bool {
+    c.channels[channel].waiting is .Some(waiting) && waiting.client == .Some(client)
+}
+
+/// A connection has closed.
+priv fn Control.forget(mut c: Control, client: u64) needs { std.sys.Net } {
+    if c.clients[client].channel is .Some(channel) {
+        if c.waits(channel, client) { c.channels[channel].waiting = .None } else {
+            c.detach_client(channel)
+            // The worker declines a response that the connection did not take.
+            if !c.channels[channel].responding { c.end(channel) }
+        }
+    }
+    c.loads[c.clients[client].worker] -= 1
+    c.clients[client].number = 0
+    c.free_clients.push(client)
+}
+
+/// Leaves the active request of a channel without its connection.
+priv fn Control.detach_client(mut c: Control, channel: u64) {
+    if c.channels[channel].active.take() is .Some(active) {
+        c.channels[channel].active = .Some(Exchange { client: .None, ..active })
+    }
+}

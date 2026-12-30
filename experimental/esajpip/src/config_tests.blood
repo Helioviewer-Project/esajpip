@@ -1,0 +1,57 @@
+namespace esajpip
+
+priv const EXAMPLE: str = """
+    # A comment
+    [listen]
+    port = 8900
+    address =
+    [jpip]
+    image_directory = /images
+    chunk_size = 131072
+    [connections]
+    limit = 128
+    initial_timeout = 3
+    timeout = 60
+    [channels]
+    limit = 256
+    [logging]
+    directory = /log/
+    file_enabled = true
+    requests = false
+    """
+
+/// The fault of the example with `line` changed to `with`.
+priv fn fault_with(line: str, with: str) -> str {
+    let text = EXAMPLE.replace(line, with)
+    assert text != EXAMPLE
+    let _ = Config.parse(text) catch { ConfigFault { text } => return text }
+    ""
+}
+
+test "the settings of server.ini" {
+    let c = Config.parse(EXAMPLE)?
+    assert c.address == "" && c.port == 8900 && c.images == "/images/" && c.chunk == 131072
+    assert c.connections == 128 && c.initial_timeout == 3 && c.timeout == 60 && c.channels == 256
+    assert c.log_directory == "/log/" && c.log_to_file && !c.log_requests
+}
+
+test "a section line has one pair of brackets" {
+    for line in ["[[listen]]", "[[listen]", "[listen]]", "[listen", "[]", "[", "[li[sten]"] {
+        assert fault_with("[listen]", line) == "invalid section line “$line”"
+    }
+}
+
+test "every setting is required and has a range" {
+    assert fault_with("[channels]", "[channel]") == "missing [channels] section"
+    assert fault_with("requests = false", "") == "missing logging.requests"
+    assert fault_with("port = 8900", "port = 65536") == "listen.port must be between 1 and 65535"
+    assert fault_with("port = 8900", "port = x") == "listen.port is not an integer: “x”"
+    assert fault_with("chunk_size = 131072", "chunk_size = 127") == "jpip.chunk_size must be between 128 and 262144"
+    assert fault_with("chunk_size = 131072", "chunk_size = 262145") == "jpip.chunk_size must be between 128 and 262144"
+    assert fault_with("initial_timeout = 3", "initial_timeout = 0") == "connections.initial_timeout must be positive"
+    assert fault_with("limit = 256", "limit = -1") == "channels.limit must be positive"
+    assert fault_with("/images", "") == "jpip.image_directory must not be empty"
+    assert fault_with("file_enabled = true", "file_enabled = on") == "logging.file_enabled is not a boolean: “on”"
+    assert fault_with("directory = /log/", "directory =")
+        == "logging.directory must not be empty when file logging is enabled"
+}

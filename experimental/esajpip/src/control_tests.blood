@@ -1,0 +1,423 @@
+/// The messages between the control thread and an I/O thread, in a chosen order:
+/// one thread takes the turns of both. The sockets are real.
+namespace esajpip
+
+/// Chunks so small that the response of a `cnew` takes many turns.
+priv const TURNS: Settings = Settings { timeout_ns: SECOND_NS, chunk: 64 }
+
+priv linear struct Pair {
+    control: Control
+    /// Sends to `control`.
+    sender: EventPort
+    worker: Worker
+    listener: std.os.Fd
+}
+
+priv fn Pair.open(images: str) -> Pair needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.write("$images/image.jp2", image(10_000))?
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let events = std.sync.Channel.unbounded<Event>()
+    errdefer events.close_drain { move event => event.discard() }
+    let sender = EventPort.new(events.sink(), poller.waker(std.sys.WAKE_TOKEN)?)
+    errdefer sender.release()
+    let (worker, port) = Worker.open(sender, TURNS)?
+    let crew = Crew { workers: Vec.new_linear(), openers: Vec.new_linear(), threads: Vec.new_linear() }
+    crew.workers.push_linear(move port)
+    let records = std.sync.Channel.unbounded<LogRecord>()
+    let log = Log { records: records.sink(), lost: 0 }
+    records.release()
+    let config = Config {
+        address: "",
+        port: 0,
+        images: "$images/",
+        chunk: TURNS.chunk,
+        initial_timeout: 1,
+        timeout: 1,
+        connections: 8,
+        channels: 3,
+        log_directory: "",
+        log_to_file: false,
+        log_requests: false,
+    }
+    let control = Control {
+        config,
+        log: move log,
+        poller: move poller,
+        events: move events,
+        timers: std.sys.TimerHeap.new(),
+        listener: .None,
+        crew: move crew,
+        loads: [0],
+        idle_openers: [],
+        unopened: std.VecDeque.new(),
+        clients: [],
+        free_clients: [],
+        accepted: 0,
+        channels: [],
+        sessions: Vec.new_linear(),
+        free_channels: [],
+        created: 0,
+        ids,
+    }
+    Pair { control: move control, sender: move sender, worker: move worker, listener: move listener }
+}
+
+priv fn Pair.close(move p: Pair) needs { std.sys.Net, std.sys.Poll } {
+    let Pair { control, sender, worker, listener } = move p
+    sender.release()
+    worker.close()
+    control.close()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// A client that has sent a request, whose connection the worker does not know yet.
+priv fn Pair.connect(mut p: Pair, target: str) -> TestClient needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let client = TestClient.connect(std.sys.Net.local_port(p.listener)?)?
+    errdefer client.close()
+    let request = "GET $target HTTP/1.1\r\nHost: x\r\n\r\n"
+    client.send(request)
+    let socket = std.sys.Net.accept_nonblocking(p.listener)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    await_bytes(socket, request.len())?
+    p.control.admit(move socket)
+    client
+}
+
+/// The worker takes its commands and gives connections a turn.
+priv fn Pair.work(mut p: Pair) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let _ = p.worker.take_commands()
+    p.worker.serve_queue()
+}
+
+/// Both threads work until nothing is left.
+priv fn Pair.settle(mut p: Pair) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let quiet: u64 = 0
+    // An answer takes a few messages back and forth.
+    while quiet < 5 {
+        p.control.take_events()
+        p.work()
+        quiet = if p.worker.queue.is_empty() { quiet + 1 } else { 0 }
+    }
+}
+
+/// A client whose `cnew` waits for its image.
+priv fn Pair.create(mut p: Pair) -> TestClient needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+} fails { std.sys.IoError } {
+    let client = p.connect("/image.jp2?cnew=http&fsiz=1,1")?
+    p.work()
+    p.control.take_events()
+    client
+}
+
+/// A client whose `cnew` has its image open. The worker does not have the
+/// response yet.
+priv fn Pair.start(mut p: Pair) -> TestClient needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+} fails { std.sys.IoError, jpip.OpenFault } {
+    let client = p.create()?
+    errdefer client.close()
+    if p.control.unopened.pop_front() is .Some(job) {
+        let session = jpip.Session.open(job.path)?
+        p.sender.send(.Opened { channel: job.channel, opener: 0, session: move session })
+    }
+    p.control.take_events()
+    p.control.idle_openers.clear()
+    client
+}
+
+/// Requests the only channel, which `field` names.
+priv fn Pair.request(mut p: Pair, field: str) -> TestClient needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    p.connect("/jpip?$field=${p.control.channels[0].id}&fsiz=1,1")?
+}
+
+/// Two clients of a channel. The response of the first has ended, which the
+/// control thread does not know yet, and the request of the second waits. It has
+/// the channel in `field`.
+priv fn Pair.start_waiter(mut p: Pair, field: str) -> (TestClient, TestClient) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+} fails { std.sys.IoError, jpip.OpenFault } {
+    let first = p.start()?
+    errdefer first.close()
+    p.work()
+    let second = p.request(field)?
+    p.work()
+    p.control.take_events()
+    while !p.worker.queue.is_empty() { p.work() }
+    (move first, move second)
+}
+
+/// Closes a client in a way that resets its connection, by leaving a byte unread.
+priv fn Pair.reset(p: Pair, connection: u64, move client: TestClient) needs {
+    std.sys.Net, std.sys.Poll,
+} fails { std.sys.IoError } {
+    {
+        defer client.close()
+        for c in p.worker.connections[connection].view_linear() { std.sys.Net.send(c.socket, "x")? }
+        await_bytes(client.socket, 1)?
+    }
+    p.await_end(connection)?
+}
+
+/// Waits until a connection has the end of what its client sends. The worker
+/// does not notice.
+priv fn Pair.await_end(p: Pair, connection: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    for c in p.worker.connections[connection].view_linear() {
+        let readable = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, c.descriptor(), std.sys.Token { raw: 0 }, readable)?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+    }
+}
+
+/// Whether the channel is at rest and serves another client.
+priv fn Pair.is_healthy(mut p: Pair) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random,
+} fails { std.sys.IoError } {
+    if !(p.control.channels[0].phase is .Open) || p.control.channels[0].active.is_some() { return false }
+    let client = p.request("cid")?
+    defer client.close()
+    p.settle()
+    client.response().is_stream()
+}
+
+test "a client that resets its connection as its turn comes leaves its channel alone" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-reset")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            for (field, closes_first) in [("cid", false), ("cid", true), ("cclose", false), ("cclose", true)] {
+                let pair = Pair.open(images.path())?
+                defer pair.close()
+                let (first, second) = pair.start_waiter(field)?
+                defer first.close()
+                assert pair.control.channels[0].waiting.is_some()
+                pair.reset(1, move second)?
+                if closes_first {
+                    // The connection closes while the response is on its way.
+                    let events: Vec<std.sys.PollEvent> = []
+                    pair.worker.look(mut events)
+                    pair.control.take_events()
+                    pair.worker.serve_queue()
+                    assert pair.worker.connections[1].is_empty_linear()
+                }
+                pair.settle()
+                assert pair.worker.connections[1].is_empty_linear() && pair.is_healthy()?
+            }
+        }
+    }
+}
+
+test "a client that only ends its sending has its turn" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-half")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            let pair = Pair.open(images.path())?
+            defer pair.close()
+            let (first, second) = pair.start_waiter("cid")?
+            defer first.close()
+            defer second.close()
+            std.sys.Net.shutdown_write(second.socket)?
+            pair.await_end(1)?
+            pair.settle()
+            assert second.response().is_stream() && pair.is_healthy()?
+        }
+    }
+}
+
+test "a request that has waited too long has no response, and its channel goes on" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-late")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            for (field, blocked) in [("cid", false), ("cid", true), ("cclose", false), ("cclose", true)] {
+                let pair = Pair.open(images.path())?
+                defer pair.close()
+                let (first, second) = pair.start_waiter(field)?
+                defer first.close()
+                defer second.close()
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                if blocked {
+                    // The timer fires while the response is on its way.
+                    let events: Vec<std.sys.PollEvent> = []
+                    pair.worker.look(mut events)
+                }
+                pair.settle()
+                assert second.response().is("503 Service Unavailable", "JPIP channel request timed out")
+                assert pair.is_healthy()?
+            }
+        }
+    }
+}
+
+test "a cclose that waits for its turn ends the channel, and refuses the next request" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-cclose")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            let pair = Pair.open(images.path())?
+            defer pair.close()
+            let (first, second) = pair.start_waiter("cclose")?
+            defer first.close()
+            defer second.close()
+            // The cclose has its turn, and the worker does not know yet.
+            pair.control.take_events()
+            assert pair.control.channels[0].responding && pair.control.channels[0].waiting.is_none()
+            let third = pair.request("cid")?
+            defer third.close()
+            // The request comes before the end of the channel.
+            let _ = pair.worker.take_commands()
+            if pair.worker.queue.pop_back() is .Some(newest) { pair.worker.queue.push_front(newest) }
+            pair.settle()
+            assert second.response().is("200 OK", "")
+            assert third.response().is("503 Service Unavailable", "JPIP channel has ended")
+            assert pair.control.ids.is_empty() && pair.control.sessions[0].is_none()
+            assert pair.worker.connections[1].is_empty_linear() && pair.worker.connections[2].is_empty_linear()
+        }
+    }
+}
+
+test "a response that waits for its turn has no deadline" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-turn")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            let pair = Pair.open(images.path())?
+            defer pair.close()
+            let client = pair.start()?
+            defer client.close()
+            assert pair.worker.take_commands()
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            let events: Vec<std.sys.PollEvent> = []
+            pair.worker.look(mut events)
+            pair.worker.serve_queue()
+            // Sending has one.
+            for c in pair.worker.connections[0].view_linear() {
+                assert c.phase is .Responding && c.deadline() == .Some(std.sys.Clock.now() + TURNS.timeout_ns)
+            }
+            pair.settle()
+            assert client.response().is_stream() && pair.is_healthy()?
+        }
+    }
+}
+
+test "a new channel ends if its client does not take the first response" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-new")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            for late in [false, true] {
+                let pair = Pair.open(images.path())?
+                defer pair.close()
+                let client = pair.start()?
+                if late {
+                    defer client.close()
+                    std.sys.Clock.Test.advance(std.time.seconds(2))
+                    pair.settle()
+                    assert client.response().is("503 Service Unavailable", "JPIP channel creation timed out")
+                } else {
+                    pair.reset(0, move client)?
+                    pair.settle()
+                }
+                assert pair.worker.connections[0].is_empty_linear() && pair.control.ids.is_empty()
+            }
+        }
+    }
+}
+
+test "an image that fails to open too late has the answer of the timeout" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-unopened")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            for (late, blocked) in [(false, false), (true, false), (true, true)] {
+                let pair = Pair.open(images.path())?
+                defer pair.close()
+                let client = pair.create()?
+                defer client.close()
+                if pair.control.unopened.pop_front() is .Some(job) {
+                    pair.sender.send(.Unopened { channel: job.channel, opener: 0, fault: .NotFound })
+                }
+                if late { std.sys.Clock.Test.advance(std.time.seconds(2)) }
+                if blocked {
+                    // The timer fires while the fault is on its way.
+                    let events: Vec<std.sys.PollEvent> = []
+                    pair.worker.look(mut events)
+                    for c in pair.worker.connections[0].view_linear() { assert c.phase is .TimedOut }
+                }
+                pair.settle()
+                let response = client.response()
+                if late {
+                    assert response.is("503 Service Unavailable", "JPIP channel creation timed out")
+                } else { assert response.is("404 Not Found", "The requested image was not found") }
+                assert pair.worker.connections[0].is_empty_linear()
+                assert pair.control.ids.is_empty() && pair.control.free_channels.len() == 1
+                assert pair.control.free_clients.len() == 1 && pair.control.loads[0] == 0
+            }
+        }
+    }
+}
+
+test "a cnew that is refused before it has a channel has the same answer when it is late" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-refused")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            // The version ends with the last byte of the limit.
+            let long = "/image.jp2?cnew=http&"
+            let filler = "a".repeat(LINE_LIMIT - "GET $long HTTP/1.1".len())
+            for (target, channels, status, message) in [
+                ("$long$filler", 3u64, "431 Request Header Fields Too Large", "HTTP request head is too large"),
+                ("/image.jp2?cnew=http&fsiz=x", 3, "400 Bad Request", "Invalid JPIP fsiz parameter"),
+                ("/image.jp2?cnew=http-tcp", 3, "501 Not Implemented", "The requested JPIP channel transport is not supported"),
+                ("/image.jp2?cnew=http", 0, "503 Service Unavailable", "JPIP channel limit has been reached"),
+            ] {
+                for blocked in [false, true] {
+                    let pair = Pair.open(images.path())?
+                    defer pair.close()
+                    pair.control.config.channels = channels
+                    let client = pair.connect(target)?
+                    defer client.close()
+                    pair.work()
+                    std.sys.Clock.Test.advance(std.time.seconds(2))
+                    if blocked {
+                        // The timer fires while the request is on its way.
+                        let events: Vec<std.sys.PollEvent> = []
+                        pair.worker.look(mut events)
+                    }
+                    for c in pair.worker.connections[0].view_linear() { assert (c.phase is .TimedOut) == blocked }
+                    pair.settle()
+                    assert client.response().is(status, message)
+                    assert pair.worker.connections[0].is_empty_linear() && pair.control.created == 0
+                }
+            }
+        }
+    }
+}
+
+test "the time to identify a connection starts when the control thread takes it" {
+    provide { std.sys.Host } {
+        let images = std.r#test.TempDir.with_prefix("esajpip-backlog")?
+        defer images.close() ?? ()
+        provide { std.sys.Clock.Test } {
+            for (wait, created) in [(900i64, 1u64), (1100, 0)] {
+                let pair = Pair.open(images.path())?
+                defer pair.close()
+                let client = pair.connect("/image.jp2?cnew=http")?
+                defer client.close()
+                // The worker has other things to do.
+                std.sys.Clock.Test.advance(std.time.millis(wait))
+                pair.settle()
+                assert pair.control.created == created && pair.control.ids.len() == created
+                assert pair.worker.connections[0].is_empty_linear() != (created == 1)
+            }
+        }
+    }
+}

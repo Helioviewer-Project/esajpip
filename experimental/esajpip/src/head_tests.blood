@@ -1,0 +1,185 @@
+namespace esajpip
+
+priv const TARGET: str = "/a.jp2?cnew=http"
+
+/// Reads `text` in pieces of `step` bytes, up to the end of a head.
+priv fn read_head(mut r: HeadReader, text: str, step: u64) -> HeadStatus {
+    let bytes: [u8] = text
+    let status: HeadStatus = .Partial
+    let at: u64 = 0
+    while status is .Partial && at < bytes.len() {
+        let end = std.num.min(at + step, bytes.len())
+        r.input.push_bytes(bytes[at..end])
+        at = end
+        status = r.advance()
+    }
+    status
+}
+
+priv fn status_of(text: str) -> HeadStatus {
+    let r = HeadReader.new()
+    read_head(mut r, text, 4096)
+}
+
+test "a head is read wherever its bytes are split" {
+    let text = "GET $TARGET HTTP/1.1\r\nHost: x\r\nConnection: a, CLOSE\r\nAccept-Encoding: gzip\r\n\r\n"
+    for step in 1u64..=text.len() {
+        let r = HeadReader.new()
+        assert read_head(mut r, text, step) is .Complete
+        assert r.is_recognized()
+        let head = r.take()
+        assert head.target.view_of().eq(TARGET) && head.close && head.gzip && !head.body
+    }
+}
+
+test "the bytes after a head begin the next one" {
+    let r = HeadReader.new()
+    let next = "GET /b HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert read_head(mut r, "GET $TARGET HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n\r\n$next", 4096) is .Complete
+    let _ = r.take()
+    assert r.advance() is .Complete
+    let head = r.take()
+    assert head.target.view_of().eq("/b") && !head.close
+    assert r.advance() is .Partial
+}
+
+test "only HTTP/1.1 GET requests for a channel are recognized" {
+    for line in ["POST $TARGET HTTP/1.1", "GET $TARGET HTTP/1.0", "GET $TARGET HTTP/2.0", "GET $TARGET", "GET a.jp2?cnew=http HTTP/1.1", "GET *?cnew=http&target=a.jp2 HTTP/1.1"] {
+        let r = HeadReader.new()
+        assert read_head(mut r, "$line\r\nHost: x\r\n\r\n", 4096) is .Malformed
+        assert !r.is_recognized()
+    }
+    let r = HeadReader.new()
+    assert read_head(mut r, "GET /status HTTP/1.1\r\nHost: x\r\n\r\n", 4096) is .Complete
+    assert !r.is_recognized()
+    let other = HeadReader.new()
+    let _ = read_head(mut other, "PO", 4096)
+    assert !other.is_plausible()
+}
+
+test "one empty line may precede the request line" {
+    let request = "GET $TARGET HTTP/1.1\r\nHost: x\r\n\r\n"
+    for step in 1u64..=4 {
+        let r = HeadReader.new()
+        assert read_head(mut r, "\r\n$request", step) is .Complete && r.is_recognized()
+    }
+    for bad in ["\n", "\r", "\r\r\n", "\n\n", "\r\n\r\n", "\r\n\n"] {
+        let r = HeadReader.new()
+        assert read_head(mut r, "$bad$request", 4096) is .Malformed
+        assert !r.is_recognized()
+    }
+    for (start, plausible) in [("\r", true), ("\r\n", true), ("\r\nGE", true), ("\r\r", false), ("\r\nPO", false)] {
+        let r = HeadReader.new()
+        assert read_head(mut r, start, 4096) is .Partial && r.is_plausible() == plausible
+    }
+    let flood = HeadReader.new()
+    assert read_head(mut flood, "\r\n".repeat(LINE_LIMIT), 100) is .Malformed
+    assert flood.input.len() <= 100 && !flood.is_recognized()
+}
+
+test "header sections" {
+    let line = "GET $TARGET HTTP/1.1\r\n"
+    for bad in [
+        "", "Host:\r\n", "Host: x\r\nHost: x\r\n", "Host: x\r\nNo colon\r\n", "Host: x\r\nA : b\r\n",
+        "Host: x\r\n folded\r\n", "Host: x\nA: b\r\n", "Host: x\r\nContent-Length: 0\r\nContent-Length: 0\r\n",
+        "Host: x\r\nContent-Length:\r\n", "Host: x\r\nContent-Length: 1x\r\n", "Host: x\r\nA: \u{1}\r\n",
+    ] { assert status_of("$line$bad\r\n") is .Malformed }
+    assert status_of("${line}Host: x\r\nContent-Length: 0\r\n\r\n") is .Complete
+}
+
+test "a request with a body is noted" {
+    for field in ["Content-Length: 5", "Transfer-Encoding: chunked"] {
+        let r = HeadReader.new()
+        assert read_head(mut r, "GET $TARGET HTTP/1.1\r\nHost: x\r\n$field\r\n\r\n", 4096) is .Complete
+        assert r.take().body
+    }
+}
+
+test "the request line and the headers have separate limits" {
+    let filler = "a".repeat(LINE_LIMIT - "GET $TARGET& HTTP/1.1\r\n".len())
+    let line = "GET $TARGET&$filler HTTP/1.1\r\n"
+    assert line.len() == LINE_LIMIT
+    let field = "b".repeat(HEADERS_LIMIT - "Host: x\r\nA: \r\n\r\n".len())
+    assert status_of("${line}Host: x\r\nA: $field\r\n\r\n") is .Complete
+    assert status_of("${line}Host: x\r\nA: b$field\r\n\r\n") is .TooLarge
+    let r = HeadReader.new()
+    assert read_head(mut r, "GET $TARGET&a$filler HTTP/1.1\r\n", 100) is .TooLarge
+    assert r.is_recognized() && r.target().starts_with(TARGET)
+    // The empty line counts.
+    assert status_of("\r\n$line") is .TooLarge
+}
+
+test "a head never takes more than its limits, wherever it is split" {
+    let line = "GET $TARGET&${"a".repeat(LINE_LIMIT - "GET $TARGET& HTTP/1.1\r\n".len())} HTTP/1.1\r\n"
+    let host = "Host: x\r\n"
+    let field = "A: ${"b".repeat(HEADERS_LIMIT - "${host}A: \r\n\r\n".len())}"
+    let whole = "$line$host$field\r\n\r\n"
+    let limit = LINE_LIMIT + HEADERS_LIMIT
+    assert whole.len() == limit
+    for (text, length, expected) in [
+        (whole.clone(), limit, HeadStatus.Complete), (whole[..limit - 1].clone(), limit - 1, .Partial),
+        // Without a blank line in the last byte, the limit is enough to tell.
+        ("$line$host${field}b\r\n\r\n", limit, .TooLarge), ("$line$host${field}bb\r\n", limit, .TooLarge),
+        ("$line$host${field}bbbb", limit, .TooLarge), ("$line$host$field${"b".repeat(9000)}", limit, .TooLarge),
+        (line[..LINE_LIMIT - 1].clone(), LINE_LIMIT - 1, .Partial), ("${line[..LINE_LIMIT - 1]}a", LINE_LIMIT, .TooLarge),
+        ("GET $TARGET&${"a".repeat(9000)}", LINE_LIMIT, .TooLarge),
+        ("GET $TARGET HTTP/1.1\r\n$host$field\r\n\r\n", "GET $TARGET HTTP/1.1\r\n".len() + HEADERS_LIMIT, .Complete),
+    ] {
+        for step in [1u64, 100, LINE_LIMIT, HEADERS_LIMIT, 8192] {
+            let r = HeadReader.new()
+            let bytes: [u8] = text
+            let status = r.advance()
+            let at: u64 = 0
+            while status is .Partial && at < bytes.len() {
+                assert r.room() > 0
+                let end = std.num.min(at + std.num.min(step, r.room()), bytes.len())
+                r.input.push_bytes(bytes[at..end])
+                at = end
+                status = r.advance()
+            }
+            assert status == expected && r.input.len() == length
+        }
+    }
+}
+
+test "an overlong request line is recognized only with HTTP/1.1 within the limit, wherever it is split" {
+    let room = LINE_LIMIT - "GET $TARGET& HTTP/1.1".len()
+    for (length, end, recognized) in [
+        (room, " HTTP/1.1\r\n", true), (room - 1, " HTTP/1.1\r\n", true), (room - 1, " HTTP/1.1xx\r\n", false),
+        (room, " HTTP/1.0\r\n", false), (room - 1, " HTTP/1.0\r\n", false), (room, " HTTP/2.0\r\n", false),
+        (room + 1, " HTTP/1.1\r\n", false), (LINE_LIMIT, " HTTP/1.1\r\n", false),
+        (LINE_LIMIT, " HTTP/1.0\r\n", false), (LINE_LIMIT, "\r\n", false), (room - 2, " x HTTP/1.1\r\n", false),
+    ] {
+        for step in [1u64, 100, LINE_LIMIT, 8192] {
+            let r = HeadReader.new()
+            assert read_head(mut r, "GET $TARGET&${"a".repeat(length)}$end", step) is .TooLarge
+            assert r.is_recognized() == recognized && r.target().len() < LINE_LIMIT
+        }
+    }
+}
+
+test "the target of an overlong request line counts only if a space ends it within the limit" {
+    let before = "GET /jpip?cid=1&"
+    for (length, whole) in [(1u64, true), (0, false)] {
+        let target = "/jpip?cid=1&${"a".repeat(LINE_LIMIT - before.len() - length)}"
+        assert "GET $target".len() == LINE_LIMIT - length
+        for end in [" HTTP/1.1\r\n", "&cid=2 HTTP/1.1\r\n", "z HTTP/1.1\r\n", "\r\n", "\u{1}"] {
+            for step in [1u64, 100, LINE_LIMIT, 8192] {
+                let r = HeadReader.new()
+                // What follows does not change the status.
+                assert read_head(mut r, "GET $target$end${"b".repeat(100)}", step) is .TooLarge
+                assert r.target().eq(if whole && end.starts_with(" ") { target } else { "" })
+            }
+        }
+    }
+    let r = HeadReader.new()
+    assert read_head(mut r, "GET /jpip?cid=1 HTTP/1.1\r\nA: ${"b".repeat(HEADERS_LIMIT)}", 4096) is .TooLarge
+    assert r.target().eq("/jpip?cid=1")
+}
+
+test "gzip is accepted unless its weight is 0" {
+    for (value, accepted) in [
+        ("gzip", true), ("br, GZIP;q=0.5", true), ("gzip;q=0,gzip", true), ("", false), ("*", false),
+        ("gzip;q=0", false), ("gzip ; Q = 0.000", false), ("xgzip", false),
+    ] { assert accepts_gzip(value) == accepted }
+}

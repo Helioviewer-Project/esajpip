@@ -1,0 +1,88 @@
+/// Starts the server as `server.ini` in the current directory sets it.
+namespace esajpip
+
+priv const SERVER: str = "ESA JPIP Server 2.0-rc1"
+priv const CONFIG_FILE: str = "server.ini"
+priv const FAILURE: u8 = 255
+
+/// Why the server did not start, for the standard error output.
+priv struct StartFault { text: str }
+
+pub fn main() needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads,
+} {
+    // A closed output is an error that ends logging, not the server.
+    std.sys.Process.ignore_sigpipe()
+    serve() catch {
+        StartFault { text } => {
+            std.sys.Stdio.eprintln(text)
+            std.sys.Process.exit(FAILURE)
+        }
+    }
+}
+
+/// Runs the server.
+priv fn serve() needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Threads,
+} fails { StartFault } {
+    if std.sys.Env.arg(0).is_some() { fail StartFault { text: "Invalid command" } }
+    let config = load_config()?
+    let banner = "\n$SERVER\n\n${config.summary()}"
+    std.sys.Stdio.write_out_no_sigpipe(banner) ?? ()
+    let address = resolve(config)?
+    // Threads take the handling of signals from the one that starts them.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        e => fail StartFault { text: "Cannot watch signals: $e" },
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let name = if config.address.is_empty() { "0.0.0.0" } else { config.address.clone() }
+    let prefix: Option<str> = if config.log_to_file {
+        .Some("${config.log_directory}esajpip.$name.${config.port}")
+    } else { .None }
+    let (log, writer) = Log.open(prefix) catch {
+        e => fail StartFault { text: "Cannot open the log: $e" },
+    }
+    log.note("$SERVER started (PID = ${std.sys.Process.pid()})")
+    let result = try run(move config, address, signals, log)
+    if result is .Err(e) { log.note("ERROR: The server can not be initialized: $e") }
+    log.release()
+    writer.join()
+    // The log may be a file, so the reason goes to the error output too.
+    if result is .Err(e) { fail StartFault { text: "The server can not be initialized: $e" } }
+}
+
+priv fn load_config() -> Config needs { std.sys.Fs } fails { StartFault } {
+    let text = std.sys.Fs.read_text(CONFIG_FILE) catch {
+        _ => fail StartFault { text: "Configuration error in '$CONFIG_FILE': can not read the file" },
+    }
+    Config.parse(text) catch {
+        ConfigFault { text } => fail StartFault { text: "Configuration error in '$CONFIG_FILE': $text" },
+    }
+}
+
+/// The address to listen at: IPv4 only.
+priv fn resolve(config: Config) -> std.sys.SocketAddr needs { std.sys.Dns } fails { StartFault } {
+    if config.address.is_empty() { return std.sys.SocketAddr.unspecified(config.port) }
+    let hosts = std.sys.Dns.resolve(config.address) ?? []
+    let addresses = std.sys.SocketAddr.from_dns(hosts, config.port) ?? []
+    for address in addresses { if address.is_v4() { return address } }
+    fail StartFault { text: "The listen address '${config.address}' can not be resolved" }
+}
+
+priv fn run(
+    move config: Config,
+    address: std.sys.SocketAddr,
+    signals: std.sys.SignalWatcher,
+    log: Log,
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Threads,
+} fails { std.sys.IoError } {
+    let control = provide { std.tasks.PoolTasks } {
+        Control.open(move config, address, signals, log.share())?
+    }
+    let result = try control.run(signals)
+    control.close()
+    result?
+}

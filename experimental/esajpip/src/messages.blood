@@ -1,0 +1,153 @@
+/// What the threads of the server send one another. They share nothing else.
+namespace esajpip
+
+/// A channel's state, lent to a connection for one response.
+pub linear struct Loan {
+    pub channel: u64
+    pub session: jpip.Session
+    pub view: jpip.View
+    /// Whether the response ends the channel. It is then only `head`.
+    pub ends: bool
+    /// The head of a successful response.
+    pub head: std.bytes.Bytes
+    /// The optional headers of an error response.
+    pub optional: str
+    pub gzip: bool
+    /// Whether the response closes its connection.
+    pub close: bool
+}
+
+/// From the control thread to an I/O thread. Connections and channels go by
+/// their place in the control thread's tables.
+pub linear enum Command {
+    /// `deadline` is that of the first request line, from when the server took the
+    /// connection.
+    Accept { connection: u64, socket: std.os.Fd, deadline: u64 }
+    /// Send a complete response and close. `late` replaces `text`, if it is there,
+    /// once the request has waited too long.
+    Reply { connection: u64, text: std.bytes.Bytes, late: Option<std.bytes.Bytes> }
+    Respond { connection: u64, loan: Loan }
+    Abort { connection: u64 }
+    /// Free the state of an ended channel.
+    Discard { channel: u64, session: jpip.Session }
+    Stop
+}
+
+/// From the control thread to an open thread, which ends with the queue.
+pub struct OpenJob {
+    pub channel: u64
+    pub path: std.path.OsPath
+}
+
+/// To the control thread. A connection sends nothing after `Closed`.
+pub linear enum Event {
+    Request { connection: u64, head: Head }
+    /// The request head for `target` has a fault.
+    Unreadable { connection: u64, status: HeadStatus, target: Vec<u8> }
+    /// No answer to a request for as long as the connection waits.
+    Blocked { connection: u64 }
+    Closed { connection: u64 }
+    Opened { channel: u64, opener: u64, session: jpip.Session }
+    Unopened { channel: u64, opener: u64, fault: jpip.OpenFault }
+    /// The end of a loan.
+    Returned { channel: u64, session: jpip.Session }
+    /// The end of a loan that was not used: the client left or waited too long.
+    Declined { channel: u64, session: jpip.Session }
+    /// Why the response of a channel failed, for the log.
+    Faulted { channel: u64, text: std.bytes.Bytes }
+    /// The state is freed: the response failed or ended the channel, or the
+    /// channel had ended.
+    Freed { channel: u64 }
+}
+
+/// The sending end of a thread's queue. Sending wakes the thread.
+pub linear struct CommandPort {
+    priv commands: std.sync.Sink<Command>
+    priv waker: std.sys.Waker
+}
+
+pub linear struct EventPort {
+    priv events: std.sync.Sink<Event>
+    priv waker: std.sys.Waker
+}
+
+pub fn CommandPort.new(move commands: std.sync.Sink<Command>, move waker: std.sys.Waker) -> CommandPort {
+    CommandPort { commands: move commands, waker: move waker }
+}
+
+/// The queue has no limit, and a thread reads it until `Stop`.
+pub fn CommandPort.send(p: CommandPort, move command: Command) needs { std.sys.Net } {
+    match move p.commands.try_send(move command) {
+        .Ok(_) => p.waker.wake(),
+        .Err(.Full { item }) => item.discard(),
+        .Err(.Closed { item }) => item.discard(),
+    }
+}
+
+pub fn CommandPort.release(move p: CommandPort) {
+    let CommandPort { commands, waker } = move p
+    commands.release()
+    waker.release()
+}
+
+/// Frees what an undeliverable command holds.
+pub fn Command.discard(move c: Command) needs { std.sys.Net } {
+    match move c {
+        .Accept { socket, .. } => std.sys.Net.close_quiet(move socket),
+        .Respond { loan, .. } => loan.discard(),
+        .Discard { session, .. } => session.close(),
+        .Reply | .Abort | .Stop => {}
+    }
+}
+
+pub fn Loan.discard(move loan: Loan) {
+    let Loan { session, .. } = move loan
+    session.close()
+}
+
+/// Frees the state of a loan whose response is not complete.
+pub fn Loan.fail(move loan: Loan, control: EventPort) {
+    let channel = loan.channel
+    loan.discard()
+    control.send(.Freed(channel))
+}
+
+/// Gives back a loan that no response has used.
+pub fn Loan.decline(move loan: Loan, control: EventPort) {
+    let Loan { channel, session, .. } = move loan
+    control.send(.Declined { channel, session: move session })
+}
+
+pub fn EventPort.new(move events: std.sync.Sink<Event>, move waker: std.sys.Waker) -> EventPort {
+    EventPort { events: move events, waker: move waker }
+}
+
+pub fn EventPort.share(p: EventPort) -> EventPort {
+    EventPort { events: p.events.share(), waker: p.waker.share() }
+}
+
+/// The control thread reads its queue, which has no limit, until every other
+/// thread has ended.
+pub fn EventPort.send(p: EventPort, move event: Event) {
+    match move p.events.try_send(move event) {
+        .Ok(_) => p.waker.wake(),
+        .Err(.Full { item }) => item.discard(),
+        .Err(.Closed { item }) => item.discard(),
+    }
+}
+
+pub fn EventPort.release(move p: EventPort) {
+    let EventPort { events, waker } = move p
+    events.release()
+    waker.release()
+}
+
+pub fn Event.discard(move e: Event) {
+    match move e {
+        .Opened { session, .. } => session.close(),
+        .Returned { session, .. } => session.close(),
+        .Declined { session, .. } => session.close(),
+        .Request | .Unreadable | .Blocked | .Closed | .Unopened | .Faulted
+            | .Freed => {}
+    }
+}

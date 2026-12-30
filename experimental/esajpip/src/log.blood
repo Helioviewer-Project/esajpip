@@ -1,0 +1,183 @@
+/// The server log. Its thread alone waits for the output: when the queue is
+/// full, messages are dropped and counted.
+namespace esajpip
+
+priv const QUEUE_RECORDS: u64 = 512
+priv const MESSAGE_LIMIT: u64 = 1900
+priv const ROTATE_BYTES: u64 = 1_073_741_824
+
+priv struct LogRecord {
+    text: std.bytes.Bytes
+    at: std.time.Timestamp
+    /// Messages dropped before this one.
+    lost: u64
+}
+
+/// A sender of messages to the log.
+pub linear struct Log {
+    priv records: std.sync.Sink<LogRecord>
+    priv lost: u64
+}
+
+priv linear struct LogFile {
+    /// `.None` for the standard output, and once writing has failed.
+    fd: Option<std.os.Fd>
+    path: str
+    size: u64
+}
+
+/// Starts a log on the standard output, or in a new file `prefix.<time>.log`.
+/// Its thread ends once every sender is released.
+pub fn Log.open(prefix: Option<str>) -> (Log, std.sys.Thread<()>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads,
+} fails { std.sys.IoError } {
+    let file = if prefix is .Some(name) { create_file(name)? } else { LogFile { fd: .None, path: "", size: 0 } }
+    let channel = std.sync.Channel.new<LogRecord>(QUEUE_RECORDS)
+    let records = channel.sink()
+    let options = std.sys.Thread.Options { name: .Some("log") }
+    match move std.sys.Thread.spawn((move channel, move file), options, { move job => write_records(move job) }) {
+        .Ok(thread) => (Log { records: move records, lost: 0 }, move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let (channel, file) = move arg
+            channel.release()
+            records.release()
+            file.close()
+            fail error
+        }
+    }
+}
+
+pub fn Log.share(log: Log) -> Log { Log { records: log.records.share(), lost: 0 } }
+
+pub fn Log.release(move log: Log) {
+    let Log { records, .. } = move log
+    records.release()
+}
+
+pub fn Log.write(mut log: Log, move text: std.bytes.Bytes) needs { std.sys.Clock } {
+    if text.len() > MESSAGE_LIMIT {
+        text.truncate(MESSAGE_LIMIT)
+        text.push_str("...")
+    }
+    let record = LogRecord { text: move text, at: std.sys.Clock.wall(), lost: log.lost }
+    match log.records.try_send(move record) {
+        .Ok(_) => log.lost = 0,
+        .Err(_) => log.lost += 1,
+    }
+}
+
+pub fn Log.note(mut log: Log, text: str) needs { std.sys.Clock } {
+    let message = std.bytes.Bytes.new()
+    message.push_str(text)
+    log.write(move message)
+}
+
+/// Appends `text` with the escapes of a C string, so that it stays on one line.
+pub fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    for c in text {
+        match c {
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            0x0B => out.push_str("\\v"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => if c < 0x20 || c >= 0x7F {
+                out.push_byte('\\')
+                out.push_byte('0' + (c >> 6))
+                out.push_byte('0' + ((c >> 3) & 7))
+                out.push_byte('0' + (c & 7))
+            } else { out.push_byte(c) },
+        }
+    }
+}
+
+priv fn create_file(prefix: str) -> LogFile needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.time.local(std.sys.Clock.wall())?
+    let stamp = std.bytes.Bytes.new()
+    push_padded(mut stamp, now.date.year.to_u64(), 4)
+    push_padded(mut stamp, now.date.month.to_u64(), 2)
+    push_padded(mut stamp, now.date.day.to_u64(), 2)
+    stamp.push_byte('.')
+    push_padded(mut stamp, now.time.hour.to_u64(), 2)
+    push_padded(mut stamp, now.time.minute.to_u64(), 2)
+    push_padded(mut stamp, now.time.second.to_u64(), 2)
+    let path = "$prefix.${stamp.into_str_lossy()}.log"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o644)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    LogFile { fd: .Some(move fd), path, size }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    for _ in std.text.decimal_len(value)..width { out.push_byte('0') }
+    out.push_u64(value)
+}
+
+priv fn write_records(move job: (std.sync.Channel<LogRecord>, LogFile)) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio,
+} {
+    let (channel, file) = move job
+    let working = true
+    // After a failure the records are read and discarded, so that no sender
+    // finds the queue full.
+    while (try channel.recv()).ok() is .Some(record) {
+        if !working { continue }
+        working = (try file.write_record(record)) is .Ok(_)
+    }
+    channel.release()
+    file.close()
+}
+
+priv fn LogFile.write_record(mut f: LogFile, r: LogRecord) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    if r.lost != 0 {
+        push_time(mut line, r.at)?
+        line.push_u64(r.lost)
+        line.push_str(if r.lost == 1 { " log message dropped\n" } else { " log messages dropped\n" })
+    }
+    push_time(mut line, r.at)?
+    line.push_bytes(r.text.view_of())
+    line.push_byte('\n')
+    let .Some(fd) = f.fd else { return std.sys.Stdio.write_out_no_sigpipe(line.view_of())? }
+    std.sys.Fs.write_all(fd, line.view_of())?
+    f.size += line.len()
+    if f.size >= ROTATE_BYTES { f.rotate()? }
+}
+
+priv fn push_time(mut out: std.bytes.Bytes, at: std.time.Timestamp) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.time.local(at)?
+    push_padded(mut out, t.date.year.to_u64(), 4)
+    out.push_byte('-')
+    push_padded(mut out, t.date.month.to_u64(), 2)
+    out.push_byte('-')
+    push_padded(mut out, t.date.day.to_u64(), 2)
+    out.push_byte(' ')
+    push_padded(mut out, t.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    push_padded(mut out, t.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    push_padded(mut out, t.time.second.to_u64(), 2)
+    out.push_byte(',')
+    push_padded(mut out, t.time.nano.to_u64() / 1_000_000, 3)
+    out.push_str(": ")
+}
+
+/// Keeps the full file as `.1` and starts another.
+priv fn LogFile.rotate(mut f: LogFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.OsPath.from_str(f.path)
+    std.sys.Fs.rename_os(path, std.path.OsPath.from_str("${f.path}.1"))?
+    let fd = std.sys.Fs.open_mode_os(path, .Append, 0o644)?
+    if std.mem.replace(mut f.fd, .Some(move fd)) is .Some(full) { std.sys.Fs.close_quiet(move full) }
+    f.size = 0
+}
+
+priv fn LogFile.close(move f: LogFile) needs { std.sys.Fs } {
+    let LogFile { fd, .. } = move f
+    if move fd is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
