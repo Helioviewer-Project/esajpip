@@ -45,6 +45,8 @@ priv fn Pair.open(images: str) -> Pair needs { std.sys.Fs, std.sys.Net, std.sys.
     }
     let control = Control {
         config,
+        initial_timeout_ns: SECOND_NS,
+        timeout_ns: SECOND_NS,
         log: move log,
         poller: move poller,
         events: move events,

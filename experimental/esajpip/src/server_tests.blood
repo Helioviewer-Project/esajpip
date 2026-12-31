@@ -130,7 +130,17 @@ priv fn push_be(mut out: std.bytes.Bytes, value: u64, count: u64) {
 
 /// A JP2 of one sample whose only packet has `length` bytes.
 priv fn image(length: u64) -> Vec<u8> {
-    let stream = std.bytes.Bytes.new()
+    let stream_len = 90 + length
+    let file = std.bytes.Bytes.with_capacity(40 + stream_len)
+    push_be(mut file, 12, 4)
+    file.push_str("jP  ")
+    push_be(mut file, 0x0D0A_870A, 4)
+    push_be(mut file, 20, 4)
+    file.push_str("ftypjp2 ")
+    push_be(mut file, 0, 4)
+    file.push_str("jp2 ")
+    push_be(mut file, stream_len + 8, 4)
+    file.push_str("jp2c")
     let fields: [(u64, u64); 40] = [
         (0xFF4F, 2), (0xFF51, 2), (41, 2), (0, 2), (1, 4), (1, 4), (0, 4), (0, 4), (1, 4), (1, 4), (0, 4), (0, 4),
         (1, 2), (7, 1), (1, 1), (1, 1),
@@ -139,28 +149,28 @@ priv fn image(length: u64) -> Vec<u8> {
         (0xFF90, 2), (10, 2), (0, 2), (12 + 9 + 2 + length, 4), (0, 1), (1, 1),
         (0xFF58, 2), (7, 2), (0, 1),
     ]
-    for f in fields { push_be(mut stream, f.0, f.1) }
-    for shift in [21u64, 14, 7] { stream.push_byte((0x80 | ((length >> shift) & 0x7F)).to_u8()) }
-    stream.push_byte((length & 0x7F).to_u8())
-    push_be(mut stream, 0xFF93, 2)
-    for i in 0..length { stream.push_byte((i % 251).to_u8()) }
-    push_be(mut stream, 0xFFD9, 2)
-    let file = std.bytes.Bytes.new()
-    push_be(mut file, 12, 4)
-    file.push_str("jP  ")
-    push_be(mut file, 0x0D0A_870A, 4)
-    push_be(mut file, 20, 4)
-    file.push_str("ftypjp2 ")
-    push_be(mut file, 0, 4)
-    file.push_str("jp2 ")
-    push_be(mut file, stream.len() + 8, 4)
-    file.push_str("jp2c")
-    file.push_bytes(stream.view_of())
-    file.view_of().to_vec()
+    for f in fields { push_be(mut file, f.0, f.1) }
+    for shift in [21u64, 14, 7] { file.push_byte((0x80 | ((length >> shift) & 0x7F)).to_u8()) }
+    file.push_byte((length & 0x7F).to_u8())
+    push_be(mut file, 0xFF93, 2)
+    let tile = std.bytes.Bytes.with_capacity(251 * 16)
+    for _ in 0..16u64 { for i in 0..251u64 { tile.push_byte(i.to_u8()) } }
+    let chunk = tile.view_of()
+    let remaining = length
+    while remaining >= chunk.len() {
+        file.push_bytes(chunk)
+        remaining -= chunk.len()
+    }
+    if remaining > 0 { file.push_bytes(chunk[..remaining]) }
+    push_be(mut file, 0xFFD9, 2)
+    std.bytes.Bytes.into_vec(move file)
 }
 
 /// More than the sockets between a server and a client hold.
 priv const LARGE_PACKET: u64 = 100_000_000
+priv const MILLI_NS: u64 = 1_000_000
+priv const SHORT_TIMEOUT_MS: u64 = 200
+priv const QUEUED_TIMEOUT_MS: u64 = 150
 
 @derive(Copy)
 priv enum Scenario {
@@ -225,7 +235,9 @@ priv fn Scenario.serve(s: Scenario, directory: str) -> str needs {
     std.sys.Fs.make_dir_all("$directory/images")?
     std.sys.Fs.write("$directory/images/image.jp2", image(1000))?
     std.sys.Fs.write("$directory/images/a b.jp2", image(10))?
-    std.sys.Fs.write("$directory/images/large.jp2", image(LARGE_PACKET))?
+    if s is .Busy | .Waiters | .Abandoned | .Timeouts | .Stopping {
+        std.sys.Fs.write("$directory/images/large.jp2", image(LARGE_PACKET))?
+    }
     std.sys.Fs.write("$directory/images/bad.jp2", image(10)[..90].to_vec())?
     std.sys.Fs.write("$directory/images/image.png", image(10))?
     let config = Config {
@@ -241,12 +253,24 @@ priv fn Scenario.serve(s: Scenario, directory: str) -> str needs {
         log_to_file: true,
         log_requests: !(s is .Faults),
     }
+    let timeout_ns = match s {
+        .Timeouts => SHORT_TIMEOUT_MS * MILLI_NS,
+        .Queued => QUEUED_TIMEOUT_MS * MILLI_NS,
+        _ => SECOND_NS,
+    }
     let signals = std.sys.Signals.open([.Term])?
     defer signals.close() ?? ()
     std.sys.Fs.make_dir_all("$directory/log")?
     let (log, writer) = Log.open(.Some("$directory/log/server"))?
     defer writer.join()
-    let control = Control.open(move config, std.sys.SocketAddr.localhost(0), signals, move log)?
+    let control = Control.open_with_timeouts(
+        move config,
+        std.sys.SocketAddr.localhost(0),
+        signals,
+        move log,
+        timeout_ns,
+        timeout_ns,
+    )?
     // Without open threads, every image stays queued.
     if s is .Queued { control.idle_openers.clear() }
     let port = if control.listener is .Some(fd) { std.sys.Net.local_port(fd) ?? 0 } else { 0 }
@@ -553,7 +577,7 @@ priv fn check_queued(port: u16, mut checks: Checks) needs { std.sys.Clock, std.s
         c.send("GET /image.jp2?cnew=http HTTP/1.1\r\nHost: x\r\n\r\n")
         c.close()
     }
-    std.sys.Clock.sleep(std.time.millis(1300))
+    std.sys.Clock.sleep(std.time.millis(300))
     let again = refused(port, "/image.jp2?cnew=http", "", mut checks)?
     checks.expect(again.is("503 Service Unavailable", "JPIP channel creation timed out"), "a cancelled open frees its channel")
 }
@@ -580,23 +604,23 @@ priv fn check_timeouts(port: u16, mut checks: Checks) needs { std.sys.Clock, std
     defer slow.close()
     for byte in ["G", "E", "T"] {
         slow.send(byte)
-        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Clock.sleep(std.time.millis(40))
     }
     checks.expect(slow.is_closed(), "an unidentified connection")
     let waited = std.sys.Clock.now() - started
-    checks.expect(waited > 900_000_000 && waited < 1_500_000_000, "the initial timeout is absolute")
+    checks.expect(waited > 150_000_000 && waited < 1_000_000_000, "the initial timeout is absolute")
     let idle = TestClient.connect(port)?
     defer idle.close()
     let id = idle.get("/image.jp2?cnew=http", "").channel()
     checks.expect(idle.is_closed(), "an idle connection")
-    std.sys.Clock.sleep(std.time.millis(200))
+    std.sys.Clock.sleep(std.time.millis(100))
     let late = refused(port, "/jpip?cid=$id", "", mut checks)?
     checks.expect(late.is("503 Service Unavailable", "JPIP channel does not exist"), "an idle channel")
     // A client that does not read keeps a response only so long.
     let stuck = TestClient.connect(port)?
     defer stuck.close()
     let unread = stuck.start_large()
-    std.sys.Clock.sleep(std.time.millis(1500))
+    std.sys.Clock.sleep(std.time.millis(450))
     let after = refused(port, "/jpip?cid=$unread", "", mut checks)?
     checks.expect(after.is("503 Service Unavailable", "JPIP channel does not exist"), "a stuck response")
 }

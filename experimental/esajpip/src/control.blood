@@ -55,6 +55,8 @@ priv linear struct Crew {
 
 pub linear struct Control {
     priv config: Config
+    priv initial_timeout_ns: u64
+    priv timeout_ns: u64
     priv log: Log
     priv poller: std.sys.Poller
     priv events: std.sync.Channel<Event>
@@ -90,6 +92,22 @@ pub fn Control.open(
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Threads,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
+    let initial_timeout_ns = config.initial_timeout * SECOND_NS
+    let timeout_ns = config.timeout * SECOND_NS
+    Control.open_with_timeouts(move config, address, signals, move log, initial_timeout_ns, timeout_ns)?
+}
+
+pub fn Control.open_with_timeouts(
+    move config: Config,
+    address: std.sys.SocketAddr,
+    signals: std.sys.SignalWatcher,
+    move log: Log,
+    initial_timeout_ns: u64,
+    timeout_ns: u64,
+) -> Control needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Threads,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
     errdefer log.release()
     let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
     let options = std.sys.ListenOptions { reuse_addr: true, backlog: LISTEN_BACKLOG }
@@ -108,7 +126,7 @@ pub fn Control.open(
     let port = EventPort.new(events.sink(), poller.waker(std.sys.WAKE_TOKEN)?)
     defer port.release()
     let settings = Settings {
-        timeout_ns: config.timeout * SECOND_NS,
+        timeout_ns,
         chunk: config.chunk,
     }
     let crew = Crew { workers: Vec.new_linear(), openers: Vec.new_linear(), threads: Vec.new_linear() }
@@ -119,6 +137,8 @@ pub fn Control.open(
     for i in 0..OPENERS { crew.add_opener(i, port)? }
     Control {
         config,
+        initial_timeout_ns,
+        timeout_ns,
         log: move log,
         poller: move poller,
         events: move events,
@@ -299,7 +319,7 @@ pub fn Control.admit(mut c: Control, move socket: std.os.Fd) needs { std.sys.Clo
     if place == c.clients.len() { c.clients.push(client) } else { c.clients[place] = client }
     c.log.note("Accepted connection [${c.accepted}]")
     // The worker may take the command late.
-    let deadline = std.sys.Clock.now() + c.config.initial_timeout * SECOND_NS
+    let deadline = std.sys.Clock.now() + c.initial_timeout_ns
     c.crew.workers[worker].send(.Accept { connection: place, socket: move socket, deadline })
 }
 
@@ -583,7 +603,7 @@ priv fn Control.finish_response(mut c: Control, channel: u64) needs { std.sys.Cl
     if c.channels[channel].waiting.take() is .Some(exchange) {
         c.start(channel, move exchange)
     } else {
-        let due = std.sys.Clock.now() + c.config.timeout * SECOND_NS
+        let due = std.sys.Clock.now() + c.timeout_ns
         c.timers.set(CHANNEL_TIMERS + channel, .Some(due))
     }
 }
