@@ -61,6 +61,9 @@ esajpip_add_test(client_converter COMMAND ${Python3_EXECUTABLE}
 add_dependencies(client_tests hvc_jpp2j2k)
 
 # Build and exercise the actual module when its toolchain is available.
+# WASM modules are cross-compiled by Zig without host sanitizers; normal
+# builds cover both scalar and SIMD variants.
+if(NOT ESAJPIP_SANITIZE)
 find_program(ESAJPIP_ZIG zig)
 find_program(ESAJPIP_NODE node)
 foreach(variant IN ITEMS scalar simd)
@@ -95,3 +98,4 @@ foreach(variant IN ITEMS scalar simd)
         set_tests_properties(${wasm_test} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP:")
     endif()
 endforeach()
+endif()

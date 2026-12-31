@@ -115,6 +115,8 @@ bool Config::Load(const char *file_name, string &error_message) {
         image_directory_ += '/';
     if (!log_directory_.empty() && log_directory_.back() != '/')
         log_directory_ += '/';
+    initial_timeout_ms_ = chrono::seconds(initial_timeout_);
+    connection_timeout_ms_ = chrono::seconds(connection_timeout_);
 
     return true;
 }

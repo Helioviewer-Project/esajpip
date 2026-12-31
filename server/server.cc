@@ -244,7 +244,8 @@ class Server {
     void Accept() {
         uint64_t id = next_client++;
         shared_ptr<Connection> connection = make_shared<Connection>(
-                io, cfg.initial_timeout(), cfg.connection_timeout(),
+                io, cfg.initial_timeout_duration(),
+                cfg.connection_timeout_duration(),
                 cfg.max_chunk_size(), ConnectionEvents(id));
         acceptor.async_accept(connection->Socket(),
                               [this, connection, id](error_code error) {
@@ -516,7 +517,7 @@ class Server {
     void StartIdleTimer(Channel &channel) {
         uint64_t epoch = ++channel.timer_epoch;
         string id = channel.id;
-        channel.timer.expires_after(chrono::seconds(cfg.connection_timeout()));
+        channel.timer.expires_after(cfg.connection_timeout_duration());
         channel.timer.async_wait([this, id, epoch](error_code) {
             auto found = channels.find(id);
             if (found == channels.end() || found->second->timer_epoch != epoch)

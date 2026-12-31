@@ -80,8 +80,8 @@ private:
     asio::steady_timer timer;
     RequestHeadParser parser;
     const Events events;
-    const int initial_timeout;
-    const int connection_timeout;
+    const std::chrono::milliseconds initial_timeout;
+    const std::chrono::milliseconds connection_timeout;
     const int chunk_size;
     char incoming[4096];
     // The bytes of `incoming` after a complete request head. They are parsed
@@ -121,7 +121,8 @@ private:
     void CloseGracefully();
 
 public:
-    Connection(asio::io_context &io, int initial_timeout, int connection_timeout,
+    Connection(asio::io_context &io, std::chrono::milliseconds initial_timeout,
+               std::chrono::milliseconds connection_timeout,
                int chunk_size, Events events);
 
     // For accepting into; not to be used after Start().

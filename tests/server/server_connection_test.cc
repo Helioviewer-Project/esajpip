@@ -58,7 +58,8 @@ struct Fixture {
     function<void()> on_blocked;
     uint16_t port = 0;
 
-    Fixture(int initial_timeout, int connection_timeout, int chunk_size = 16)
+    Fixture(chrono::milliseconds initial_timeout,
+            chrono::milliseconds connection_timeout, int chunk_size = 16)
         : work(asio::make_work_guard(io)),
           acceptor(io, asio::ip::tcp::endpoint(
                   asio::ip::address_v4::loopback(), 0)) {
@@ -230,7 +231,7 @@ void Reset(int fd) {
 void WaitUntilStalled(const atomic<int> &generated) {
     Clock::time_point deadline = Clock::now() + chrono::seconds(3);
     for (int previous = 0;;) {
-        this_thread::sleep_for(chrono::milliseconds(50));
+        this_thread::sleep_for(chrono::milliseconds(20));
         int current = generated.load();
         if (current > 0 && current == previous)
             return;
@@ -242,7 +243,7 @@ void WaitUntilStalled(const atomic<int> &generated) {
 const char REQUEST[] = "GET /image?cnew=http HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
 void CheckPipelinedResponses() {
-    Fixture fixture(1, 3);
+    Fixture fixture(chrono::milliseconds(150), chrono::milliseconds(1500));
     fixture.on_request = [&fixture](const string &target) {
         if (target == "/first?cnew=http")
             fixture.connection->Respond(Scripted(fixture, "H1\r\n\r\n", {
@@ -256,7 +257,7 @@ void CheckPipelinedResponses() {
     int fd = Connect(fixture.port);
     Send(fd, "GET /first?cnew=http HTTP/1.1\r\n");
     // A complete JPIP request line ends the identification deadline.
-    this_thread::sleep_for(chrono::milliseconds(1500));
+    this_thread::sleep_for(chrono::milliseconds(250));
     Send(fd, "Host: localhost\r\n\r\n"
              "GET /second?cnew=http HTTP/1.1\r\nHost: localhost\r\n\r\n");
     Check(ReadAll(fd) == "H1\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"
@@ -270,7 +271,7 @@ void CheckPipelinedResponses() {
 
 void CheckEmptyFinalChunks() {
     for (bool empty_response : {false, true}) {
-        Fixture fixture(1, 3);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
         fixture.on_request = [&fixture, empty_response](const string &) {
             vector<Step> steps;
             if (!empty_response)
@@ -292,7 +293,7 @@ void CheckEmptyFinalChunks() {
 }
 
 void CheckBurstYields() {
-    Fixture fixture(1, 3);
+    Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
     atomic<int> generated(0);
     fixture.on_request = [&fixture, &generated](const string &) {
         Connection::Response response = Endless(fixture, &generated);
@@ -314,7 +315,7 @@ void CheckBurstYields() {
 }
 
 void CheckBackpressureRecovery() {
-    Fixture fixture(1, 5, 65536);
+    Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(5000), 65536);
     const int chunks = 96;
     atomic<int> generated(0);
     fixture.on_request = [&fixture, &generated](const string &) {
@@ -336,7 +337,7 @@ void CheckBackpressureRecovery() {
     Clock::time_point deadline = Clock::now() + chrono::seconds(3);
     int previous = 0;
     for (;;) {
-        this_thread::sleep_for(chrono::milliseconds(50));
+        this_thread::sleep_for(chrono::milliseconds(20));
         int current = generated.load();
         Check(current < chunks, "The response did not exercise backpressure");
         if (current > 0 && current == previous)
@@ -363,7 +364,7 @@ void CheckBackpressureRecovery() {
 
 void CheckRequestHeadLimits() {
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
         fixture.on_read_failed = [&fixture] {
             fixture.connection->Reply(
                     "HTTP/1.1 431 Too Large\r\nConnection: close\r\n\r\n");
@@ -377,7 +378,7 @@ void CheckRequestHeadLimits() {
               "The oversized request head was not reported once");
     }
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
         int fd = Connect(fixture.port);
         Send(fd, "GET /" + string(2050, 'a'));
         Check(ReadAll(fd).empty() && fixture.Reported({"closed"}),
@@ -387,35 +388,35 @@ void CheckRequestHeadLimits() {
 
 void CheckReadDeadlines() {
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(150), chrono::milliseconds(1500));
         int fd = Connect(fixture.port);
         Clock::time_point start = Clock::now();
         Send(fd, "GET /partial");
         Check(ReadAll(fd).empty() && fixture.Reported({"closed"}),
               "The identification timeout wrote a response or a report");
         long elapsed = ElapsedMs(start);
-        Check(elapsed >= 800 && elapsed < 1900,
+        Check(elapsed >= 100 && elapsed < 1200,
               "The identification deadline was not enforced");
     }
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(150), chrono::milliseconds(400));
         int fd = Connect(fixture.port);
         Clock::time_point start = Clock::now();
         Send(fd, "GET /partial?cnew=http HTTP/1.1\r\nHost: l");
-        this_thread::sleep_for(chrono::milliseconds(750));
+        this_thread::sleep_for(chrono::milliseconds(150));
         Send(fd, "o");
-        this_thread::sleep_for(chrono::milliseconds(750));
+        this_thread::sleep_for(chrono::milliseconds(150));
         Send(fd, "c");
         Check(ReadAll(fd).empty() && fixture.Reported({"closed"}),
               "The request-head timeout wrote a response or a report");
         long elapsed = ElapsedMs(start);
-        Check(elapsed >= 1700 && elapsed < 3000,
+        Check(elapsed >= 350 && elapsed < 1500,
               "Incoming header bytes extended the request-head deadline");
     }
 }
 
 void CheckBlockedRequest() {
-    Fixture fixture(1, 1);
+    Fixture fixture(chrono::milliseconds(150), chrono::milliseconds(150));
     fixture.on_blocked = [&fixture] {
         fixture.connection->Reply("HTTP/1.1 503 Busy\r\n\r\n");
     };
@@ -424,7 +425,7 @@ void CheckBlockedRequest() {
     Send(fd, REQUEST);
     Check(ReadAll(fd) == "HTTP/1.1 503 Busy\r\n\r\n",
           "The reply to a blocked request was not delivered");
-    Check(ElapsedMs(start) >= 800 &&
+    Check(ElapsedMs(start) >= 100 &&
                   fixture.Reported({"request /image?cnew=http", "blocked",
                                     "closed"}),
           "An unanswered request was not reported as blocked once");
@@ -432,7 +433,7 @@ void CheckBlockedRequest() {
 
 void CheckResponseFailures() {
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
         fixture.on_request = [&fixture](const string &) {
             fixture.connection->Respond(Scripted(fixture, "H\r\n\r\n", {
                     {Connection::Chunk::FAILED, "", "HTTP/1.1 500 Failed\r\n\r\n"}}, false));
@@ -446,7 +447,7 @@ void CheckResponseFailures() {
               "An early failure was not reported before its response");
     }
     {
-        Fixture fixture(1, 2);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(2000));
         fixture.on_request = [&fixture](const string &) {
             fixture.connection->Respond(Scripted(fixture, "H\r\n\r\n", {
                     {Connection::Chunk::MORE, "abc", ""},
@@ -463,7 +464,7 @@ void CheckResponseFailures() {
 }
 
 void CheckBackpressure() {
-    Fixture fixture(1, 1, 65536);
+    Fixture fixture(chrono::milliseconds(150), chrono::milliseconds(200), 65536);
     atomic<int> generated(0);
     fixture.on_request = [&fixture, &generated](const string &) {
         fixture.connection->Respond(Endless(fixture, &generated));
@@ -476,7 +477,7 @@ void CheckBackpressure() {
     fixture.WaitFor("closed");
     long elapsed = ElapsedMs(start);
     int count = generated.load();
-    Check(elapsed >= 800 && elapsed < 3000,
+    Check(elapsed >= 150 && elapsed < 2000,
           "A stalled response was not ended by the write deadline");
     Check(count >= 2 && count <= 256,
           "Generation was not bounded by the unread socket");
@@ -489,14 +490,15 @@ void CheckBackpressure() {
 // callback, not from the generation loop.
 void CheckLargeFinalChunk() {
     const size_t size = 4 * 1024 * 1024;
-    Fixture fixture(1, 5, static_cast<int>(size));
+    Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(5000),
+                    static_cast<int>(size));
     fixture.on_request = [&fixture](const string &) {
         fixture.connection->Respond(Scripted(fixture, "H\r\n\r\n", {
                 {Connection::Chunk::COMPLETE, string(size, 'z'), ""}}, true));
     };
     int fd = Connect(fixture.port, 4096);
     Send(fd, REQUEST);
-    this_thread::sleep_for(chrono::milliseconds(200));
+    this_thread::sleep_for(chrono::milliseconds(50));
     Check(fixture.Count("done complete") == 0,
           "A response completed before the socket accepted it");
     Check(ReadAll(fd) == "H\r\n\r\n400000\r\n" + string(size, 'z') + "\r\n0\r\n\r\n",
@@ -509,7 +511,8 @@ void CheckLargeFinalChunk() {
 // writes of a response it is draining.
 void CheckPeerReset() {
     for (bool draining : {false, true}) {
-        Fixture fixture(1, 5, 65536);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(5000),
+                        65536);
         atomic<int> generated(0);
         fixture.on_request = [&fixture, &generated](const string &) {
             fixture.connection->Respond(Endless(fixture, &generated));
@@ -538,14 +541,14 @@ void CheckPeerReset() {
 // the connection, or when the connection is aborted.
 void CheckInterruptedReply() {
     for (bool abort : {false, true}) {
-        Fixture fixture(1, 5);
+        Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(5000));
         fixture.on_request = [&fixture](const string &) {
             fixture.connection->Reply(string(4 * 1024 * 1024, 'r'));
         };
         int fd = Connect(fixture.port, 4096);
         Send(fd, REQUEST);
         fixture.WaitFor("request /image?cnew=http");
-        this_thread::sleep_for(chrono::milliseconds(100));
+        this_thread::sleep_for(chrono::milliseconds(30));
         Check(fixture.Count("closed") == 0,
               "A reply larger than the socket completed unread");
         if (abort)
@@ -561,7 +564,7 @@ void CheckInterruptedReply() {
 }
 
 void CheckAbort() {
-    Fixture fixture(1, 5, 65536);
+    Fixture fixture(chrono::milliseconds(500), chrono::milliseconds(5000), 65536);
     atomic<int> generated(0);
     fixture.on_request = [&fixture, &generated](const string &) {
         fixture.connection->Respond(Endless(fixture, &generated));

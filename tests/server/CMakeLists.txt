@@ -43,4 +43,3 @@ server_add_test(executable_test server_executable live executable_test.cc)
 target_compile_definitions(executable_test PRIVATE
     ESAJPIP_EXECUTABLE="$<TARGET_FILE:esajpip>")
 add_dependencies(executable_test esajpip)
-set_tests_properties(server server_overlap server_connection server_executable PROPERTIES RESOURCE_LOCK server_ports)

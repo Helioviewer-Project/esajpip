@@ -27,8 +27,10 @@ namespace server {
 
 using asio::ip::tcp;
 
-Connection::Connection(asio::io_context &io, int _initial_timeout,
-                       int _connection_timeout, int _chunk_size, Events _events)
+Connection::Connection(asio::io_context &io,
+                       chrono::milliseconds _initial_timeout,
+                       chrono::milliseconds _connection_timeout,
+                       int _chunk_size, Events _events)
     : socket(io), strand(asio::make_strand(io)), timer(io),
       events(std::move(_events)), initial_timeout(_initial_timeout),
       connection_timeout(_connection_timeout), chunk_size(_chunk_size) {
@@ -75,9 +77,9 @@ void Connection::SetDeadline(Deadline reason) {
     deadline = reason;
     if (reason == Deadline::NONE)
         return;
-    deadline_at = Clock::now() + chrono::seconds(
-            reason == Deadline::IDENTIFICATION ? initial_timeout
-                                               : connection_timeout);
+    deadline_at = Clock::now() +
+            (reason == Deadline::IDENTIFICATION ? initial_timeout
+                                                : connection_timeout);
     ArmTimer();
 }
 
@@ -231,7 +233,7 @@ void Connection::Produce() {
         }
         headers_sent = true;
         deadline = Deadline::WRITE;
-        deadline_at = now + chrono::seconds(connection_timeout);
+        deadline_at = now + connection_timeout;
         ArmTimer();
 
         array<asio::const_buffer, 3> buffers = {{
@@ -265,8 +267,7 @@ void Connection::Produce() {
                     self->DoAbort();
                     return;
                 }
-                self->deadline_at = Clock::now() +
-                        chrono::seconds(self->connection_timeout);
+                self->deadline_at = Clock::now() + self->connection_timeout;
                 if (self->final)
                     self->ResponseCompleted();
                 else

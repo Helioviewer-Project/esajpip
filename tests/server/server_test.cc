@@ -55,6 +55,7 @@ int main() {
     string error;
     Check(config.Load((directory + "/server.ini").c_str(), error),
           "Could not load the server test configuration");
+    config.SetTimeouts(chrono::milliseconds(150), chrono::milliseconds(250));
 
     pid_t primary_server = StartServer(config, directory + "/server");
     CheckJPPResponses(port, directory);
@@ -548,6 +549,8 @@ int main() {
     server::Config descriptor_config;
     Check(descriptor_config.Load((directory + "/descriptors.ini").c_str(), error),
           "Could not load the descriptor-limit configuration");
+    descriptor_config.SetTimeouts(chrono::milliseconds(150),
+                                  chrono::milliseconds(200));
     rlimit descriptors;
     Check(getrlimit(RLIMIT_NOFILE, &descriptors) == 0,
           "Could not read the descriptor limit");
@@ -598,12 +601,14 @@ int main() {
     Check(open_timeout_config.Load((directory + "/open-timeout.ini").c_str(),
                                    error),
           "Could not load the image-open timeout configuration");
+    open_timeout_config.SetTimeouts(chrono::milliseconds(150),
+                                    chrono::milliseconds(200));
     pid_t open_timeout_server = StartServer(
             open_timeout_config, directory + "/server-open-timeout", 2);
     int opening = Connect(open_timeout_port);
     Check(opening >= 0, "Image-open timeout server did not start");
     SendRequest(opening, "/blocked.jp2?cnew=http&len=128");
-    this_thread::sleep_for(chrono::milliseconds(50));
+    this_thread::sleep_for(chrono::milliseconds(20));
     int queued = Connect(open_timeout_port);
     Check(queued >= 0, "Could not queue a second image-open request");
     SendRequest(queued, "/image.jp2?cnew=http&len=128");

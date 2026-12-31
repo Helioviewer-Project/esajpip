@@ -249,7 +249,7 @@ static void CheckWaitingTimeout(uint16_t port, const string &directory,
     // Halfway to the waiting request's deadline, read more than the socket
     // buffers hold: the server must then have written again. What is left
     // of the response still exceeds those buffers, so it stays in progress.
-    this_thread::sleep_for(chrono::seconds(1));
+    this_thread::sleep_for(chrono::milliseconds(200));
     size_t burst_end = active_input.size() + 4 * 1024 * 1024;
     while (active_input.size() < burst_end)
         Check(ReceiveMore(active, &active_input),
@@ -403,6 +403,8 @@ int main() {
     server::Config timeout_config;
     Check(timeout_config.Load((directory + "/timeout.ini").c_str(), error),
           "Could not load overlap timeout config");
+    timeout_config.SetTimeouts(chrono::milliseconds(2000),
+                               chrono::milliseconds(500));
     pid = StartServer(timeout_config, directory + "/server-overlap-timeout");
     try {
         CheckWaitingTimeout(timeout_port, directory, expected);

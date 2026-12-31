@@ -146,7 +146,7 @@ int Connect(uint16_t port, int timeout_ms = 5000) {
             return -1;
         if (error != ECONNREFUSED && error != EINTR)
             return -1;
-        this_thread::sleep_for(chrono::milliseconds(20));
+        this_thread::sleep_for(chrono::milliseconds(5));
     }
 }
 
@@ -347,7 +347,7 @@ int WaitForServer(pid_t pid) {
             break;
         Check(result == 0 || (result < 0 && errno == EINTR),
               "Could not wait for the server");
-        this_thread::sleep_for(chrono::milliseconds(20));
+        this_thread::sleep_for(chrono::milliseconds(5));
     } while (Clock::now() < deadline);
     Check(result == pid, "Server did not exit before the deadline");
     for (volatile sig_atomic_t &child : child_pids)

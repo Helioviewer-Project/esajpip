@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -16,6 +17,8 @@ private:
     int max_channels_ = 0;
     int initial_timeout_ = 0;
     int connection_timeout_ = 0;
+    std::chrono::milliseconds initial_timeout_ms_{0};
+    std::chrono::milliseconds connection_timeout_ms_{0};
     std::string log_directory_;
     bool file_logging_ = false;
     bool log_requests_ = false;
@@ -82,6 +85,20 @@ public:
 
     int connection_timeout() const {
         return connection_timeout_;
+    }
+
+    std::chrono::milliseconds initial_timeout_duration() const {
+        return initial_timeout_ms_;
+    }
+
+    std::chrono::milliseconds connection_timeout_duration() const {
+        return connection_timeout_ms_;
+    }
+
+    void SetTimeouts(std::chrono::milliseconds initial,
+                     std::chrono::milliseconds connection) {
+        initial_timeout_ms_ = initial;
+        connection_timeout_ms_ = connection;
     }
 
 };
