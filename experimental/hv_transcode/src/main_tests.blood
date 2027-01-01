@@ -3,7 +3,7 @@ namespace hv_transcode
 
 test "the options come before the two names" {
     let plain = parse(["in", "out"])?
-    assert plain.input == "in" && plain.output == "out" && plain.precincts == transcode.DEFAULT_PRECINCTS
+    assert plain.input == "in" && plain.output == "out" && plain.precincts == transcode.Precincts.default()
     let sized = parse(["-p", "64,64", "-p", "256,512", "-", "-p"])?
     assert sized.input == "-" && sized.output == "-p"
     assert transcode.Precincts.parse("256,512") is .Some(p) && sized.precincts == p

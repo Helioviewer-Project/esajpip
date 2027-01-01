@@ -140,6 +140,6 @@ priv fn parse(words: [str]) -> Job fails { Stop } {
         output,
         linked,
         validate,
-        transcode: if transcoded { .Some(precincts ?? transcode.DEFAULT_PRECINCTS) } else { .None },
+        transcode: if transcoded { .Some(precincts ?? transcode.Precincts.default()) } else { .None },
     }
 }

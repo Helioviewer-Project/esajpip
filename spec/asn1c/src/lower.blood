@@ -668,7 +668,7 @@ priv fn calc_entry_max_bits(model: ResolvedModel, idx: u64) -> u64 {
 
 @derive(Copy, Eq, Show)
 priv enum ExpectedCalling {
-    None
+    Absent
     Standard
     DetBool
     PrmUInt
@@ -701,10 +701,10 @@ priv fn entry_calling_form(model: ResolvedModel, idx: u64) -> ExpectedCalling {
                     if is_fixed_octet_string(size).is_some() {
                         .Standard
                     } else {
-                        .None
+                        .Absent
                     }
                 },
-                _ => .None,
+                _ => .Absent,
             }
         },
     }

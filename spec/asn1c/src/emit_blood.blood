@@ -1420,6 +1420,13 @@ priv fn find_seq_fields(prog: LoweredProgram, idx: u64) -> Vec<LoweredField> {
 // Per-type declaration, default, validator, and codec printer
 // ============================================================================
 
+priv fn b_default_base_idx(prog: LoweredProgram, idx: u64) -> u64 {
+    match prog.types[idx].decl {
+        .Alias { base_idx, .. } => b_default_base_idx(prog, base_idx),
+        _ => idx,
+    }
+}
+
 priv fn emit_b_type(prog: LoweredProgram, idx: u64, mut out: std.bytes.Bytes) fails { CompileError } {
     let t = prog.types[idx]
     let tname = b_type_ident(t.name)
@@ -1584,81 +1591,81 @@ priv fn emit_b_type(prog: LoweredProgram, idx: u64, mut out: std.bytes.Bytes) fa
     }
     b_push(mut out, "}")
 
-    // 3. Default constructor (sets OPTIONAL fields to .None and CHOICE to its first variant)
-    b_push(mut out, "pub fn ${tname}_default() -> $repr {")
-    match t.decl {
-        .Int { signed, init_val, .. } => {
-            b_push(mut out, "    ${b_int_lit(init_val, signed)}")
-        },
-        .Bool => b_push(mut out, "    false"),
-        .Null => b_push(mut out, "    ()"),
-        .FixedBytes { len } => b_push(mut out, "    Vec.filled<u8>($len, 0)"),
-        .VarBytes { min, .. } => {
-            if min > 0 {
-                b_push(mut out, "    Vec.filled<u8>($min, 0)")
-            } else {
-                b_push(mut out, "    []")
-            }
-        },
-        .Alias { base_idx, .. } => {
-            let base_c = b_type_ident(prog.types[base_idx].name)
-            b_push(mut out, "    ${base_c}_default()")
-        },
-        .Seq { fields, .. } => {
-            // Prepare non-trivial Vec/SeqOf defaults before struct literal
-            for f in fields {
-                if !f.optional {
-                    let fn_raw = b_raw_ident(f.name)
-                    if f.kind is .SeqOf { elem_idx, min, .. } {
-                        let ec = b_type_ident(prog.types[elem_idx].name)
-                        let er = b_repr_type(prog, elem_idx)
-                        let elem_copy = b_is_copy_type(prog, elem_idx)
-                        let mv = if elem_copy { "" } else { "move " }
-                        b_push(mut out, "    let d_$fn_raw: Vec<$er> = []")
-                        if min > 0 {
-                            b_push(mut out, "    for _ in 0..$min { let e = ${ec}_default(); d_$fn_raw.push(${mv}e) }")
+    // 3. Default constructor (sets OPTIONAL fields to .None and CHOICE to its first variant).
+    // Aliases share their base type's default constructor instead of emitting a trivial wrapper.
+    if !(t.decl is .Alias) {
+        b_push(mut out, "pub fn ${tname}_default() -> $repr {")
+        match t.decl {
+            .Int { signed, init_val, .. } => {
+                b_push(mut out, "    ${b_int_lit(init_val, signed)}")
+            },
+            .Bool => b_push(mut out, "    false"),
+            .Null => b_push(mut out, "    ()"),
+            .FixedBytes { len } => b_push(mut out, "    Vec.filled<u8>($len, 0)"),
+            .VarBytes { min, .. } => {
+                if min > 0 {
+                    b_push(mut out, "    Vec.filled<u8>($min, 0)")
+                } else {
+                    b_push(mut out, "    []")
+                }
+            },
+            .Alias => {},
+            .Seq { fields, .. } => {
+                // Prepare non-trivial Vec/SeqOf defaults before struct literal
+                for f in fields {
+                    if !f.optional {
+                        let fn_raw = b_raw_ident(f.name)
+                        if f.kind is .SeqOf { elem_idx, min, .. } {
+                            let ec = b_type_ident(prog.types[b_default_base_idx(prog, elem_idx)].name)
+                            let er = b_repr_type(prog, elem_idx)
+                            let elem_copy = b_is_copy_type(prog, elem_idx)
+                            let mv = if elem_copy { "" } else { "move " }
+                            b_push(mut out, "    let d_$fn_raw: Vec<$er> = []")
+                            if min > 0 {
+                                b_push(mut out, "    for _ in 0..$min { let e = ${ec}_default(); d_$fn_raw.push(${mv}e) }")
+                            }
                         }
                     }
                 }
-            }
-            b_push(mut out, "    $tname {")
-            for f in fields {
-                let fn_id = b_ident(f.name)
-                let fn_raw = b_raw_ident(f.name)
-                if f.optional {
-                    b_push(mut out, "        $fn_id: .None,")
-                } else {
-                    let init_e = match f.kind {
-                        .InlineInt { signed, init_val, .. } => b_int_lit(init_val, signed),
-                        .Bool => "false",
-                        .Null => "()",
-                        .FixedBytes { len } => "Vec.filled<u8>($len, 0)",
-                        .VarBytes { min, .. } => {
-                            if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
-                        },
-                        .Ia5String { min, .. } => {
-                            if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
-                        },
-                        .SeqOf => "move d_$fn_raw",
-                        .Named { target_idx } => {
-                            let tc = b_type_ident(prog.types[target_idx].name)
-                            "${tc}_default()"
-                        },
+                b_push(mut out, "    $tname {")
+                for f in fields {
+                    let fn_id = b_ident(f.name)
+                    let fn_raw = b_raw_ident(f.name)
+                    if f.optional {
+                        b_push(mut out, "        $fn_id: .None,")
+                    } else {
+                        let init_e = match f.kind {
+                            .InlineInt { signed, init_val, .. } => b_int_lit(init_val, signed),
+                            .Bool => "false",
+                            .Null => "()",
+                            .FixedBytes { len } => "Vec.filled<u8>($len, 0)",
+                            .VarBytes { min, .. } => {
+                                if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
+                            },
+                            .Ia5String { min, .. } => {
+                                if min > 0 { "Vec.filled<u8>($min, 0)" } else { "[]" }
+                            },
+                            .SeqOf => "move d_$fn_raw",
+                            .Named { target_idx } => {
+                                let tc = b_type_ident(prog.types[b_default_base_idx(prog, target_idx)].name)
+                                "${tc}_default()"
+                            },
+                        }
+                        b_push(mut out, "        $fn_id: $init_e,")
                     }
-                    b_push(mut out, "        $fn_id: $init_e,")
                 }
-            }
-            b_push(mut out, "    }")
-        },
-        .Choice { alts } => {
-            if alts.len() > 0 {
-                let vname = b_variant_name(alts[0].name)
-                let tc = b_type_ident(prog.types[alts[0].target_idx].name)
-                b_push(mut out, "    .$vname(${tc}_default())")
-            }
-        },
+                b_push(mut out, "    }")
+            },
+            .Choice { alts } => {
+                if alts.len() > 0 {
+                    let vname = b_variant_name(alts[0].name)
+                    let tc = b_type_ident(prog.types[b_default_base_idx(prog, alts[0].target_idx)].name)
+                    b_push(mut out, "    .$vname(${tc}_default())")
+                }
+            },
+        }
+        b_push(mut out, "}")
     }
-    b_push(mut out, "}")
 
     // 4. ACN Encode / Decode
     if t.codec is .Some(codec) {

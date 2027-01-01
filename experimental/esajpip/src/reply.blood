@@ -26,18 +26,18 @@ priv fn Status.text(s: Status) -> str {
 /// The JPIP and exposed headers that depend on the request, for a response that
 /// does not create a channel (T.808 D.3).
 pub fn optional_headers(route: jpip.Route) -> str {
-    headers_for(route.tid, route.handled, false)
+    headers_for(route, false)
 }
 
-priv fn headers_for(tid: bool, handled: bool, creates: bool) -> str {
+priv fn headers_for(route: jpip.Route, creates: bool) -> str {
     let headers = ""
     let exposed = ""
     if creates { exposed = "JPIP-cnew,JPIP-tid" }
-    else if tid {
+    else if route.tid {
         headers = "JPIP-tid: 0\r\n"
         exposed = "JPIP-tid"
     }
-    if handled {
+    if route.handled {
         headers = "${headers}JPIP-handled: tid,cid,cnew=http,stream,len,handled\r\n"
         exposed = if exposed.is_empty() { "JPIP-handled" } else { "$exposed,JPIP-handled" }
     }
@@ -77,7 +77,7 @@ pub fn stream_head(route: jpip.Route, created: Option<str>, options: StreamOptio
     if created is .Some(id) {
         out.push_str("JPIP-cnew: cid=$id,path=jpip,transport=http\r\nJPIP-tid: 0\r\n")
     }
-    out.push_str(headers_for(route.tid, route.handled, created.is_some()))
+    out.push_str(headers_for(route, created.is_some()))
     out.push_str(COMMON_HEADERS)
     out.push_str("Transfer-Encoding: chunked\r\nContent-Type: image/jpp-stream\r\n")
     if options.gzip { out.push_str("Content-Encoding: gzip\r\n") }

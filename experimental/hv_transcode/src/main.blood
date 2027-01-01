@@ -13,7 +13,7 @@ priv struct Job {
 
 /// The job the `words` of the command line give, or why there is none.
 priv fn parse(words: [str]) -> Job fails { j2k.Failed } {
-    let precincts = transcode.DEFAULT_PRECINCTS
+    let precincts = transcode.Precincts.default()
     let i: u64 = 0
     while i < words.len() && words[i].starts_with("-") && words[i] != "-" {
         if words[i] != "-p" || i + 1 == words.len() { fail j2k.Failed { message: USAGE } }

@@ -9,7 +9,11 @@ pub struct Precincts {
 }
 
 /// Precincts of 128 by 128 samples.
-pub const DEFAULT_PRECINCTS: Precincts = Precincts { ppx: 7, ppy: 7 }
+impl std.Default for Precincts {
+    fn default() -> Precincts {
+        Precincts { ppx: 7, ppy: 7 }
+    }
+}
 
 /// The exponent of a power of two from 2 to 32,768 written in decimal.
 priv fn exponent(digits: str) -> Option<u64> {

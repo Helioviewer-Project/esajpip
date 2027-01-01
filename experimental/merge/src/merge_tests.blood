@@ -82,7 +82,7 @@ priv fn merged(files: [Vec<u8>], mode: Mode) -> Result<Vec<u8>, str>
         output: "$at/out.jpx",
         linked: mode == .Linked,
         validate: mode == .Validated,
-        transcode: if mode == .Transcoded { .Some(transcode.DEFAULT_PRECINCTS) } else { .None },
+        transcode: if mode == .Transcoded { .Some(transcode.Precincts.default()) } else { .None },
     }
     let result = try merge(job)
     let left = std.sys.Fs.list(at)?.len() - files.len()
@@ -280,7 +280,7 @@ test "transcoding first or while merging is the same" {
         let ready: Vec<Vec<u8>> = []
         for name in [RGB, GRAY] {
             let file = std.sys.Fs.read("../tests/transcode/fixtures/input/$name.jp2")?
-            ready.push(transcode.transcode_file(file, transcode.DEFAULT_PRECINCTS, .Jpip)?)
+            ready.push(transcode.transcode_file(file, transcode.Precincts.default(), .Jpip)?)
             inputs.push(move file)
         }
         let result = merged(inputs, .Transcoded)?

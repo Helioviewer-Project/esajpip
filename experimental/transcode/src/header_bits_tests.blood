@@ -37,9 +37,9 @@ test "headers that end early or are not stuffed are refused" {
 }
 
 test "precinct sizes are powers of two" {
-    assert Precincts.parse("128,128") == .Some(DEFAULT_PRECINCTS)
+    assert Precincts.parse("128,128") == .Some(Precincts.default())
     assert Precincts.parse("2,032768") == .Some(Precincts { ppx: 1, ppy: 15 })
-    assert Precincts.parse("0000000000000000000000128,128") == .Some(DEFAULT_PRECINCTS)
+    assert Precincts.parse("0000000000000000000000128,128") == .Some(Precincts.default())
     let wrong = [
         "", ",", "128", "128,", ",128", "1,128", "128,65536", "100,128", " 128,128", "128, 128", "+128,128",
         "128,128,", "0,0", "18446744073709551744,128", "128,+128", "+,128",

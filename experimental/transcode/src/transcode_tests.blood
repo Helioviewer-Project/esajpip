@@ -29,7 +29,7 @@ priv fn whole(data: [u8]) -> j2k.Extent { j2k.Extent { start: 0, end: data.len()
 priv fn result(stream: [u8]) -> Result<Vec<u8>, str> {
     let w = j2k_wire.BitWriter.new()
     try {
-        transcode_codestream(stream, whole(stream), DEFAULT_PRECINCTS, .Jpeg2000, mut w)?
+        transcode_codestream(stream, whole(stream), Precincts.default(), .Jpeg2000, mut w)?
         .Ok(w.into_bytes())
     } catch {
         j2k.Failed { message } => .Err(message)
@@ -88,8 +88,8 @@ test "files come out as Kakadu writes them" {
         for name in SERVED {
             let input = load("input", name)?
             let expected = load("kakadu", name)?
-            let output = transcode_file(input, DEFAULT_PRECINCTS, .Jpip)?
-            assert output == transcode_file(input, DEFAULT_PRECINCTS, .Jpeg2000)?
+            let output = transcode_file(input, Precincts.default(), .Jpip)?
+            assert output == transcode_file(input, Precincts.default(), .Jpeg2000)?
             j2k.check_jp2_header(output, j2k.read_jp2(output, .Jpip)?)?
             let boxes = j2k.Siblings.top_level(output.len())
             let theirs = j2k.Siblings.top_level(expected.len())
@@ -120,9 +120,9 @@ test "files come out as Kakadu writes them" {
 test "only general output takes an image with another origin" {
     provide { std.sys.SystemFs } {
         let input = load("input", SHIFTED)?
-        let r = try transcode_file(input, DEFAULT_PRECINCTS, .Jpip)
+        let r = try transcode_file(input, Precincts.default(), .Jpip)
         assert r is .Err(e) && e.message.starts_with("siz.zero-origin at ")
-        let output = transcode_file(input, DEFAULT_PRECINCTS, .Jpeg2000)?
+        let output = transcode_file(input, Precincts.default(), .Jpeg2000)?
         assert without_comments(stream_of(output)?) == without_comments(stream_of(load("kakadu", SHIFTED)?)?)
     }
 }
@@ -288,7 +288,7 @@ test "damaged files are refused or come out sound" (seed: u64, mut t: std.Tape) 
             let data = input.clone()
             for _ in 0..=t.pick(3) { data[t.pick(data.len())] = t.pick(256).to_u8() }
             if t.pick(4) == 0 { data = data[..t.pick(data.len())].to_vec() }
-            let r = try transcode_file(data, DEFAULT_PRECINCTS, .Jpip)
+            let r = try transcode_file(data, Precincts.default(), .Jpip)
             if r is .Ok(output) {
                 let jp2c = j2k.read_jp2(output, .Jpip)?
                 j2k.check_jp2_header(output, jp2c)?
@@ -308,7 +308,7 @@ test "boxes keep their order and their bytes" {
         let file = spliced(input, jp2c.start, jp2c.start, long)
         file.push_bytes(xml)
         file.push_bytes(open)
-        let output = transcode_file(file, DEFAULT_PRECINCTS, .Jpip)?
+        let output = transcode_file(file, Precincts.default(), .Jpip)?
         assert output[jp2c.start..jp2c.start + long.len()] == long
         let tail = b"\x00\x00\x00\x0Cxml <a/>\x00\x00\x00\x00uuid0123456789abcdef"
         assert output[output.len() - tail.len()..] == tail

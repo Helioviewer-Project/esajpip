@@ -102,9 +102,6 @@ pub fn SizFixed_Profile_is_valid(val: SizFixed) -> bool {
     }
     ok
 }
-pub fn SizFixed_Profile_default() -> SizFixed {
-    SizFixed_default()
-}
 pub const SizFixed_Profile_MAX_BYTES: u64 = 36
 pub const SizFixed_Profile_MAX_BITS: u64 = 288
 pub fn SizFixed_Profile_encode(val: SizFixed, mut w: BitWriter, mode: CheckMode) fails { CodecError } {

@@ -25,7 +25,7 @@ test "names add up in order" {
     assert job.linked && job.validate && job.transcode.is_none()
     let plain = parse(["-i", "", "-o", "out", "--transcode"])?
     assert plain.inputs.is_empty() && !plain.linked && !plain.validate
-    assert plain.transcode == .Some(transcode.DEFAULT_PRECINCTS)
+    assert plain.transcode == .Some(transcode.Precincts.default())
     let sized = parse(["-p", "64,32", "-i", "a", "-o", "out", "--transcode"])?
     assert sized.transcode == transcode.Precincts.parse("64,32")
 }
